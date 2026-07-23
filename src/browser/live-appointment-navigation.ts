@@ -1,0 +1,1540 @@
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { performance } from "node:perf_hooks";
+
+import type {
+  APIResponse,
+  Locator,
+  Page,
+  Request,
+  Response,
+} from "playwright";
+
+import {
+  CommitReconciler,
+  type AppointmentCandidate,
+  type BaselineSnapshot,
+  type ReconciliationDecision,
+} from "../booking/index.js";
+import {
+  AppointmentIntent,
+  BookingCaseStatus,
+  PageState,
+  type BookingCase,
+} from "../domain/index.js";
+import type { ErrorEvidence } from "../errors/index.js";
+import { ExistingAppointmentExtractor } from "../extraction/index.js";
+import {
+  bookingProcedureTargets,
+  findSemanticControl,
+  findUniqueSelectByContext,
+  requireSemanticControl,
+  selectAnyOfficeOrRandomUsableOption,
+  selectAnyOfficeOption,
+  selectOptionBySemanticTarget,
+  waitForPreferredSemanticControl,
+  waitForUniqueSelectContainingTarget,
+  waitForSemanticControl,
+  type RandomIndex,
+  type SemanticControlSpec,
+} from "../handlers/index.js";
+import {
+  CAPABILITY_NAMES,
+  CapabilityExtractor,
+  PageRecognizer,
+  hasCapability,
+  normalizeText,
+  type PageCapabilities,
+} from "../recognition/index.js";
+import type { PageChangeObserver } from "../observability/index.js";
+import {
+  BrowserActionSequence,
+  LIVE_BROWSER_CLICK_DELAY_MS,
+  type BrowserActionKind,
+  type BrowserActionSleep,
+  type RunBoundBrowserContext,
+} from "../runtime/index.js";
+
+export type LiveNavigationErrorCode =
+  | "DEADLINE_EXCEEDED"
+  | "TRANSITION_LIMIT"
+  | "DWELL_EXCEEDED"
+  | "NO_PROGRESS"
+  | "POSTCONDITION_FAILED"
+  | "NAVIGATION_FAILED"
+  | "UNSAFE_OPTIONS_ACTION"
+  | "UNRECOGNIZED_RESULT"
+  | "AMBIGUOUS_RESULT"
+  | "EMPTY_RESULT_WITHOUT_PROOF"
+  | "RECEIPT_UNCONFIRMED"
+  | "RECEIPT_ENTRY_NOT_UNIQUE"
+  | "RECEIPT_CROSS_ORIGIN"
+  | "RECEIPT_OVERSIZE"
+  | "RECEIPT_FORMAT_INVALID"
+  | "RECEIPT_FETCH_FAILED"
+  | "INTERACTION_REQUIRED"
+  | "RATE_LIMITED"
+  | "BLOCKED"
+  | "PROCEDURE_UNAVAILABLE"
+  | "NO_SLOTS";
+
+/** Contains a bounded category only; page text and URLs are deliberately excluded. */
+export class LiveNavigationError extends Error {
+  public constructor(readonly code: LiveNavigationErrorCode) {
+    super(code);
+    this.name = "LiveNavigationError";
+  }
+}
+
+export interface LiveAppointmentNavigatorOptions {
+  readonly publicEntryUrl: string;
+  readonly actionDelayMs?: number;
+  readonly actionSleep?: BrowserActionSleep;
+  /** Reuse one run-level sequence when navigation and adapter actions share a Page. */
+  readonly actionSequence?: BrowserActionSequence;
+  readonly deadlineMs?: number;
+  readonly transitionDwellMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly maxTransitions?: number;
+  readonly maxNoProgressPolls?: number;
+  readonly maxReceiptBytes?: number;
+  readonly maxReceiptRedirects?: number;
+  /** Optional 32+ byte runtime secret; otherwise an in-memory key is generated. */
+  readonly fingerprintKey?: Uint8Array;
+  readonly clock?: () => Date;
+  /** Monotonic deadline clock, deliberately separate from proof timestamps. */
+  readonly monotonicNow?: () => number;
+  readonly capabilityExtractor?: Pick<CapabilityExtractor, "extract">;
+  readonly pageRecognizer?: Pick<PageRecognizer, "recognize">;
+  readonly appointmentExtractor?: Pick<ExistingAppointmentExtractor, "extract">;
+  readonly commitReconciler?: Pick<CommitReconciler, "reconcile">;
+  readonly pageChangeObserver?: PageChangeObserver;
+  readonly randomOfficeIndex?: RandomIndex;
+  readonly beforeProcedureSubmit?: (page: Page, procedure: Locator) => Promise<void>;
+}
+
+export interface BoundNavigationInput {
+  readonly session: RunBoundBrowserContext;
+  readonly bookingCase: BookingCase;
+  readonly runId: string;
+  /** The browser loaded the exact public entry before Playwright attached. */
+  readonly preloadedEntry?: boolean;
+}
+
+export interface NavigationProof {
+  readonly state: PageState.OPTIONS;
+  readonly fingerprint: string;
+  readonly observedAt: string;
+  readonly transitions: number;
+}
+
+export interface AuthoritativeLookupProof {
+  readonly state:
+    | PageState.CONFIRMED
+    | PageState.RECEIPT
+    | PageState.UNKNOWN_PAGE;
+  readonly fingerprint: string;
+  readonly checkedAt: string;
+  readonly candidates: readonly AppointmentCandidate[];
+  readonly explicitEmpty: boolean;
+}
+
+export interface CreateResetProof {
+  readonly state: PageState.PROVINCE;
+  readonly fingerprint: string;
+  readonly observedAt: string;
+  readonly slotMarkerCleared: true;
+}
+
+export type AuthoritativeBaselineOutcome =
+  | {
+      readonly kind: "AUTHORITATIVE";
+      readonly proof: AuthoritativeLookupProof;
+      readonly reset?: CreateResetProof;
+    }
+  | { readonly kind: "ACTION_REQUIRED"; readonly reason: "RESET_UNPROVEN" };
+
+export interface PostSubmitReconciliationResult {
+  readonly proof: AuthoritativeLookupProof;
+  readonly decision: ReconciliationDecision;
+}
+
+export interface ReceiptFetchInput extends BoundNavigationInput {
+  readonly locator: string;
+  readonly maxBytes?: number;
+}
+
+export interface ReceiptBrowserDownloaderOptions extends BoundNavigationInput {
+  readonly navigator: LiveAppointmentNavigator;
+  readonly maxBytes?: number;
+}
+
+interface NavigationBudget {
+  readonly deadlineAt: number;
+  readonly now: () => number;
+  readonly actions: BrowserActionSequence;
+  transitions: number;
+}
+
+interface PageObservation {
+  readonly state: PageState;
+  readonly capabilities: PageCapabilities;
+  readonly fingerprint: string;
+  readonly explicitEmpty: boolean;
+  readonly appointmentRecordCount: number;
+  readonly documentReadyState: DocumentReadyState;
+}
+
+const PROVINCE: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Seleccione provincia", "Provincia"],
+  labels: ["Seleccione provincia", "Provincia"],
+  names: ["province", "provincia", "form"],
+  ids: ["province", "provincia", "form"],
+};
+
+const PROCEDURE_GROUP: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Grupo de trámites", "Grupo de tramites", "Grupo", "Familia"],
+  labels: ["Grupo de trámites", "Grupo de tramites", "Grupo", "Familia"],
+  names: ["procedureGroup", "grupo", "familia"],
+  ids: ["procedureGroup", "grupo", "familia"],
+};
+
+const PROCEDURE: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Trámite", "Tramite", "Seleccione trámite", "Seleccione tramite"],
+  labels: ["Trámite", "Tramite", "Seleccione trámite", "Seleccione tramite"],
+  names: ["tramite", "procedure"],
+  ids: ["tramite", "procedure"],
+};
+
+const OFFICE: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Oficina", "Seleccione oficina", "Selecciona Oficina"],
+  labels: ["Oficina", "Seleccione oficina", "Selecciona Oficina"],
+  names: ["office", "oficina", "sede"],
+  ids: ["office", "oficina", "sede"],
+};
+
+const ACCEPT: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Aceptar", "Continuar", "Siguiente"],
+  names: ["accept", "aceptar", "continuar", "btnAceptar"],
+  ids: ["accept", "aceptar", "continuar", "btnAceptar"],
+  texts: ["Aceptar", "Continuar", "Siguiente"],
+};
+
+const ENTER: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Entrar", "Continuar"],
+  names: ["entrar", "continuar"],
+  ids: ["entrar", "continuar"],
+  texts: ["Entrar", "Continuar"],
+};
+
+const ACCESS_WITHOUT_CERTIFICATE: SemanticControlSpec = {
+  texts: [
+    "Presentación sin Cl@ve",
+    "Presentación sin Clave",
+    "Sin certificado",
+    "Acceso sin certificado",
+  ],
+  textSelector: "p, button, a[role=button], [role=button]",
+};
+
+const DOCUMENT_TYPE: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Tipo de documento"],
+  labels: ["Tipo de documento"],
+  names: ["documentType", "tipoDocumento"],
+  ids: ["documentType", "tipoDocumento"],
+};
+
+const DOCUMENT_NUMBER: SemanticControlSpec = {
+  role: "textbox",
+  roleNames: ["Número de documento", "Numero de documento", "NIE", "DNI", "Pasaporte"],
+  labels: ["Número de documento", "Numero de documento", "NIE", "DNI", "Pasaporte"],
+  names: ["documentNumber", "numeroDocumento", "nie", "dni", "pasaporte", "txtIdCitado"],
+  ids: ["documentNumber", "numeroDocumento", "nie", "dni", "pasaporte", "txtIdCitado"],
+};
+
+const FULL_NAME: SemanticControlSpec = {
+  role: "textbox",
+  roleNames: ["Nombre completo", "Nombre y apellidos"],
+  labels: ["Nombre completo", "Nombre y apellidos"],
+  names: ["fullName", "nombre", "nombreCompleto", "txtDesCitado"],
+  ids: ["fullName", "nombre", "nombreCompleto", "txtDesCitado"],
+};
+
+const NATIONALITY: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["País de nacionalidad", "Nacionalidad"],
+  labels: ["País de nacionalidad", "Nacionalidad"],
+  names: ["nationality", "nacionalidad", "pais", "txtPaisNac"],
+  ids: ["nationality", "nacionalidad", "pais", "txtPaisNac"],
+};
+
+const CONSULT_APPOINTMENT: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Consultar cita"],
+  names: ["consultarCita"],
+  ids: ["consultarCita"],
+  texts: ["Consultar cita"],
+};
+
+const RECEIPT_CONTROL_TEXT = [
+  "justificante",
+  "descargar justificante",
+  "resguardo",
+  "descargar resguardo",
+  "imprimir cita",
+];
+
+const EXPLICIT_EMPTY_PATTERNS = [
+  /\bno existe ninguna cita concertada\b/,
+  /\bno existen citas concertadas\b/,
+  /\bno tiene ninguna cita concertada\b/,
+  /\bno tiene citas concertadas\b/,
+  /\bno hay ninguna cita concertada\b/,
+  /\bno se han encontrado citas concertadas\b/,
+];
+
+const SAFE_PROXY_ERROR_CODES = new Set([
+  "ERR_PROXY_AUTH_UNSUPPORTED",
+  "ERR_PROXY_CONNECTION_FAILED",
+  "ERR_TUNNEL_CONNECTION_FAILED",
+  "PROXY_DNS_FAILED",
+  "PROXY_HANDSHAKE_FAILED",
+]);
+
+const SAFE_NAVIGATION_ERROR_CODES = new Set([
+  "ERR_ABORTED",
+  "ERR_ADDRESS_INVALID",
+  "ERR_ADDRESS_UNREACHABLE",
+  "ERR_CONNECTION_ABORTED",
+  "ERR_CONNECTION_CLOSED",
+  "ERR_CONNECTION_FAILED",
+  "ERR_CONNECTION_REFUSED",
+  "ERR_CONNECTION_RESET",
+  "ERR_CONNECTION_TIMED_OUT",
+  "ERR_EMPTY_RESPONSE",
+  "ERR_FAILED",
+  "ERR_INTERNET_DISCONNECTED",
+  "ERR_NAME_NOT_RESOLVED",
+  "ERR_NETWORK_CHANGED",
+  "ERR_TIMED_OUT",
+  ...SAFE_PROXY_ERROR_CODES,
+]);
+
+function positiveInteger(value: number, field: string): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new TypeError(`${field} must be a positive integer`);
+  }
+  return value;
+}
+
+function httpUrl(value: string): URL {
+  const url = new URL(value);
+  if (
+    !/^https?:$/.test(url.protocol) ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.search !== "" ||
+    url.hash !== ""
+  ) {
+    throw new TypeError("publicEntryUrl must be an HTTP(S) URL without credentials or query data");
+  }
+  return url;
+}
+
+function assertPreloadedEntry(value: string, expected: URL): void {
+  const actual = new URL(value);
+  const actualPath = actual.pathname.replace(/;[^/]+/g, "").toLocaleLowerCase("en");
+  if (
+    actual.origin !== expected.origin ||
+    actualPath !== expected.pathname.toLocaleLowerCase("en")
+  ) throw new Error("preloaded entry does not match the configured public entry");
+}
+
+function sha256(value: string): string {
+  return `sha256:${createHash("sha256").update(value).digest("hex")}`;
+}
+
+function authoritativeCandidateFingerprint(
+  key: Uint8Array,
+  surfaceFingerprint: string,
+  candidates: readonly AppointmentCandidate[],
+): string {
+  const canonicalCandidates = candidates.map((candidate) => JSON.stringify([
+    candidate.locator,
+    candidate.documentType,
+    candidate.documentNumber,
+    candidate.procedure,
+    candidate.office,
+    candidate.date,
+    candidate.time,
+  ])).sort();
+  return `sha256:${createHmac("sha256", key)
+    .update(JSON.stringify({ surfaceFingerprint, canonicalCandidates }))
+    .digest("hex")}`;
+}
+
+function remainingMs(budget: NavigationBudget): number {
+  return budget.deadlineAt - budget.now();
+}
+
+function requireRemaining(budget: NavigationBudget): number {
+  const remaining = remainingMs(budget);
+  if (remaining <= 0) throw new LiveNavigationError("DEADLINE_EXCEEDED");
+  return remaining;
+}
+
+function boundTimeout(budget: NavigationBudget, requested: number): number {
+  return Math.max(1, Math.min(requireRemaining(budget), requested));
+}
+
+function isBrowserTimeout(value: unknown): boolean {
+  return value instanceof Error &&
+    (value.name === "TimeoutError" || /timeout/i.test(value.name));
+}
+
+function browserControlText(value: {
+  readonly text: string;
+  readonly value: string;
+}): string {
+  return normalizeText(value.value || value.text);
+}
+
+function validClock(clock: () => Date): string {
+  const value = clock();
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw new TypeError("clock returned an invalid Date");
+  }
+  return value.toISOString();
+}
+
+function safeReceiptMediaType(value: string | undefined): string {
+  return (value ?? "").split(";", 1)[0]!.trim().toLowerCase();
+}
+
+function safeContentLength(headers: Record<string, string>): number | undefined {
+  const raw = headers["content-length"];
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw)) throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
+  }
+  return value;
+}
+
+function validPdf(buffer: Buffer): boolean {
+  return buffer.length >= 5 && buffer.subarray(0, 5).toString("ascii") === "%PDF-";
+}
+
+function validHtml(buffer: Buffer): boolean {
+  const prefix = buffer.subarray(0, Math.min(buffer.length, 1_024))
+    .toString("utf8")
+    .replace(/^\uFEFF/, "")
+    .trimStart()
+    .toLowerCase();
+  return prefix.startsWith("<!doctype html") || prefix.startsWith("<html");
+}
+
+function isTransientObservationError(error: unknown): boolean {
+  return error instanceof Error &&
+    /execution context was destroyed|cannot find context with specified id|most likely because of a navigation/i
+      .test(error.message);
+}
+
+async function findProcedureOffice(page: Page): Promise<Locator | null> {
+  return await findSemanticControl(page, OFFICE) ??
+    await findUniqueSelectByContext(page, [
+      "oficina",
+      "seleccione oficina",
+      "selecciona oficina",
+      "sede",
+    ]);
+}
+
+type PerformBrowserAction = <T>(
+  action: () => Promise<T>,
+  kind: BrowserActionKind,
+  target?: Locator,
+) => Promise<T>;
+
+async function prepareProcedureSelection(
+  page: Page,
+  bookingCase: BookingCase,
+  waitMs: number,
+  perform: PerformBrowserAction,
+): Promise<Locator | null> {
+  const targets = bookingProcedureTargets(bookingCase);
+  const office = await findProcedureOffice(page);
+  if (!office) {
+    return waitForUniqueSelectContainingTarget(page, targets, 0);
+  }
+  await perform(
+    () => bookingCase.acceptableOffices.length === 0
+      ? selectAnyOfficeOption(office)
+      : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
+    "select",
+    office,
+  );
+  return waitForUniqueSelectContainingTarget(page, targets, waitMs);
+}
+
+export class LiveAppointmentNavigator {
+  readonly #publicEntryUrl: URL;
+  readonly #deadlineMs: number;
+  readonly #transitionDwellMs: number;
+  readonly #pollIntervalMs: number;
+  readonly #maxTransitions: number;
+  readonly #maxNoProgressPolls: number;
+  readonly #maxReceiptBytes: number;
+  readonly #maxReceiptRedirects: number;
+  readonly #fingerprintKey: Buffer;
+  readonly #clock: () => Date;
+  readonly #monotonicNow: () => number;
+  readonly #capabilityExtractor: Pick<CapabilityExtractor, "extract">;
+  readonly #pageRecognizer: Pick<PageRecognizer, "recognize">;
+  readonly #appointmentExtractor: Pick<ExistingAppointmentExtractor, "extract">;
+  readonly #commitReconciler: Pick<CommitReconciler, "reconcile">;
+  readonly #pageChangeObserver: PageChangeObserver | undefined;
+  readonly #beforeProcedureSubmit:
+    | ((page: Page, procedure: Locator) => Promise<void>)
+    | undefined;
+  readonly #actions: BrowserActionSequence;
+  readonly #randomOfficeIndex: RandomIndex | undefined;
+
+  public constructor(options: LiveAppointmentNavigatorOptions) {
+    this.#publicEntryUrl = httpUrl(options.publicEntryUrl);
+    this.#actions = options.actionSequence ?? new BrowserActionSequence({
+      delayMs: options.actionDelayMs ?? 0,
+      ...(options.actionSleep === undefined ? {} : { sleep: options.actionSleep }),
+    });
+    this.#deadlineMs = positiveInteger(options.deadlineMs ?? 60_000, "deadlineMs");
+    this.#transitionDwellMs = positiveInteger(
+      options.transitionDwellMs ?? 15_000,
+      "transitionDwellMs",
+    );
+    this.#pollIntervalMs = positiveInteger(options.pollIntervalMs ?? 50, "pollIntervalMs");
+    this.#maxTransitions = positiveInteger(options.maxTransitions ?? 8, "maxTransitions");
+    this.#maxNoProgressPolls = positiveInteger(
+      options.maxNoProgressPolls ?? 200,
+      "maxNoProgressPolls",
+    );
+    this.#maxReceiptBytes = positiveInteger(
+      options.maxReceiptBytes ?? 5 * 1024 * 1024,
+      "maxReceiptBytes",
+    );
+    this.#maxReceiptRedirects = positiveInteger(
+      options.maxReceiptRedirects ?? 3,
+      "maxReceiptRedirects",
+    );
+    if (options.fingerprintKey !== undefined && options.fingerprintKey.byteLength < 32) {
+      throw new TypeError("fingerprintKey must contain at least 32 bytes");
+    }
+    this.#fingerprintKey = options.fingerprintKey === undefined
+      ? randomBytes(32)
+      : Buffer.from(options.fingerprintKey);
+    this.#clock = options.clock ?? (() => new Date());
+    this.#monotonicNow = options.monotonicNow ?? (() => performance.now());
+    this.#capabilityExtractor = options.capabilityExtractor ?? new CapabilityExtractor();
+    this.#pageRecognizer = options.pageRecognizer ?? new PageRecognizer();
+    this.#appointmentExtractor = options.appointmentExtractor ?? new ExistingAppointmentExtractor();
+    this.#commitReconciler = options.commitReconciler ?? new CommitReconciler();
+    this.#pageChangeObserver = options.pageChangeObserver;
+    this.#beforeProcedureSubmit = options.beforeProcedureSubmit;
+    this.#randomOfficeIndex = options.randomOfficeIndex;
+  }
+
+  public async navigateToOptions(input: BoundNavigationInput): Promise<NavigationProof> {
+    this.#assertBinding(input);
+    const page = await input.session.page();
+    const budget = this.#budget();
+    const observation = await this.#navigateToOptions(
+      page,
+      input.bookingCase,
+      budget,
+      input.preloadedEntry ?? false,
+    );
+    return {
+      state: PageState.OPTIONS,
+      fingerprint: observation.fingerprint,
+      observedAt: validClock(this.#clock),
+      transitions: budget.transitions,
+    };
+  }
+
+  public async readCurrentAuthoritativeResult(
+    input: BoundNavigationInput,
+  ): Promise<AuthoritativeLookupProof> {
+    this.#assertBinding(input);
+    return this.#readAuthoritative(await input.session.page());
+  }
+
+  public async runAuthoritativeBaseline(
+    input: BoundNavigationInput,
+  ): Promise<AuthoritativeBaselineOutcome> {
+    this.#assertBinding(input);
+    const page = await input.session.page();
+    const budget = this.#budget();
+    await this.#navigateToOptions(page, input.bookingCase, budget);
+    return this.#queryAuthoritativeFromOptions(
+      page,
+      input.session,
+      input.bookingCase,
+      budget,
+    );
+  }
+
+  /**
+   * Queries the appointment status from the OPTIONS page already reached by
+   * this run. CREATE_NEW is reset back to the public entry after a verified
+   * empty result so the adapter never continues from the lookup surface.
+   */
+  public async queryAuthoritativeFromOptions(
+    input: BoundNavigationInput,
+  ): Promise<AuthoritativeBaselineOutcome> {
+    this.#assertBinding(input);
+    const page = await input.session.page();
+    const budget = this.#budget();
+    const observation = await this.#observe(page);
+    if (observation.state !== PageState.OPTIONS) {
+      throw new LiveNavigationError("POSTCONDITION_FAILED");
+    }
+    return this.#queryAuthoritativeFromOptions(
+      page,
+      input.session,
+      input.bookingCase,
+      budget,
+    );
+  }
+
+  async #queryAuthoritativeFromOptions(
+    page: Page,
+    session: RunBoundBrowserContext,
+    bookingCase: BookingCase,
+    budget: NavigationBudget,
+  ): Promise<AuthoritativeBaselineOutcome> {
+    const proof = await this.#queryExisting(page, budget);
+    if (bookingCase.appointmentIntent !== AppointmentIntent.CREATE_NEW) {
+      return { kind: "AUTHORITATIVE", proof };
+    }
+    try {
+      const reset = await this.#resetCreateNew(page, session, budget);
+      return { kind: "AUTHORITATIVE", proof, reset };
+    } catch {
+      return { kind: "ACTION_REQUIRED", reason: "RESET_UNPROVEN" };
+    }
+  }
+
+  public async reconcilePostSubmit(input: BoundNavigationInput & {
+    readonly baseline: BaselineSnapshot;
+  }): Promise<PostSubmitReconciliationResult> {
+    this.#assertBinding(input);
+    const page = await input.session.page();
+    const budget = this.#budget();
+    await this.#navigateToOptions(page, input.bookingCase, budget);
+    const proof = await this.#queryExisting(page, budget);
+    return {
+      proof,
+      decision: this.#commitReconciler.reconcile({
+        bookingCase: input.bookingCase,
+        baseline: input.baseline,
+        current: proof.candidates,
+        queryAuthoritative: true,
+        // Slot-loss is never inferred from an appointment-query page. Without
+        // a separate DOM proof, UNKNOWN is the only safe zero-candidate result.
+        originalSlotStillValid: true,
+      }),
+    };
+  }
+
+  public async fetchReceipt(input: ReceiptFetchInput): Promise<Buffer> {
+    this.#assertBinding(input);
+    if (
+      ![BookingCaseStatus.CONFIRMED, BookingCaseStatus.COMPLETED].includes(
+        input.bookingCase.status,
+      ) ||
+      input.bookingCase.confirmation === null ||
+      input.locator !== input.bookingCase.confirmation.confirmationId
+    ) {
+      throw new LiveNavigationError("RECEIPT_UNCONFIRMED");
+    }
+    const page = await input.session.page();
+    const observation = await this.#observe(page);
+    if (observation.state !== PageState.RECEIPT) {
+      throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
+    }
+    const target = await this.#uniqueReceiptTarget(page);
+    const pageOrigin = new URL(page.url()).origin;
+    if (target.origin !== pageOrigin) {
+      throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
+    }
+    const maxBytes = positiveInteger(input.maxBytes ?? this.#maxReceiptBytes, "maxBytes");
+    return this.#fetchReceiptTarget(page, target, pageOrigin, maxBytes);
+  }
+
+  #budget(): NavigationBudget {
+    const now = (): number => {
+      const value = this.#monotonicNow();
+      if (!Number.isFinite(value)) throw new TypeError("monotonicNow returned an invalid value");
+      return value;
+    };
+    return {
+      deadlineAt: now() + this.#deadlineMs,
+      now,
+      actions: this.#actions,
+      transitions: 0,
+    };
+  }
+
+  #assertBinding(input: BoundNavigationInput): void {
+    input.session.assertBinding(input.bookingCase.caseId, input.runId);
+  }
+
+  #consumeTransition(budget: NavigationBudget): void {
+    requireRemaining(budget);
+    if (budget.transitions >= this.#maxTransitions) {
+      throw new LiveNavigationError("TRANSITION_LIMIT");
+    }
+    budget.transitions += 1;
+  }
+
+  async #navigateToOptions(
+    page: Page,
+    bookingCase: BookingCase,
+    budget: NavigationBudget,
+    preloadedEntry = false,
+  ): Promise<PageObservation> {
+    let timeoutWasDeadlineBound = false;
+    try {
+      await budget.actions.perform(
+        page,
+        async () => {
+          const remaining = requireRemaining(budget);
+          timeoutWasDeadlineBound = remaining <= this.#transitionDwellMs;
+          const timeout = Math.max(1, Math.min(remaining, this.#transitionDwellMs));
+          if (preloadedEntry) {
+            assertPreloadedEntry(page.url(), this.#publicEntryUrl);
+            await page.waitForLoadState("domcontentloaded", { timeout });
+            return;
+          }
+          await page.goto(this.#publicEntryUrl.href, {
+            waitUntil: "domcontentloaded",
+            timeout,
+          });
+        },
+        "goto",
+      );
+    } catch (error) {
+      if (
+        (timeoutWasDeadlineBound && isBrowserTimeout(error)) ||
+        remainingMs(budget) <= 0
+      ) throw new LiveNavigationError("DEADLINE_EXCEEDED");
+      throw new LiveNavigationError("NAVIGATION_FAILED");
+    }
+    let observation = await this.#waitForState(
+      page,
+      budget,
+      new Set([PageState.PROVINCE]),
+      undefined,
+    );
+    await this.#observePageChange(page, observation, "BEFORE", budget.transitions);
+    while (observation.state !== PageState.OPTIONS) {
+      const allowed = this.#allowedAfter(observation.state);
+      if (allowed.length === 0) throw new LiveNavigationError("POSTCONDITION_FAILED");
+      this.#consumeTransition(budget);
+      await this.#executeState(page, bookingCase, observation, budget);
+      observation = await this.#waitForState(
+        page,
+        budget,
+        new Set(allowed),
+        observation,
+      );
+      await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+    }
+    return observation;
+  }
+
+  #allowedAfter(state: PageState): readonly PageState[] {
+    switch (state) {
+      case PageState.PROVINCE:
+        return [
+          PageState.PROCEDURE,
+          PageState.OFFICE,
+          PageState.INFORMATION,
+          PageState.ACCESS_BRANCH,
+          PageState.IDENTITY,
+          PageState.OPTIONS,
+        ];
+      case PageState.OFFICE:
+        return [
+          PageState.OFFICE,
+          PageState.PROCEDURE,
+          PageState.INFORMATION,
+          PageState.ACCESS_BRANCH,
+          PageState.IDENTITY,
+          PageState.OPTIONS,
+        ];
+      case PageState.PROCEDURE:
+        return [
+          PageState.OFFICE,
+          PageState.INFORMATION,
+          PageState.ACCESS_BRANCH,
+          PageState.IDENTITY,
+          PageState.OPTIONS,
+        ];
+      case PageState.INFORMATION:
+        return [PageState.ACCESS_BRANCH, PageState.IDENTITY, PageState.OPTIONS];
+      case PageState.ACCESS_BRANCH:
+        return [PageState.IDENTITY, PageState.OPTIONS];
+      case PageState.IDENTITY:
+        return [PageState.OPTIONS];
+      default:
+        return [];
+    }
+  }
+
+  async #executeState(
+    page: Page,
+    bookingCase: BookingCase,
+    observation: PageObservation,
+    budget: NavigationBudget,
+  ): Promise<void> {
+    const timeout = boundTimeout(budget, this.#transitionDwellMs);
+    const state = observation.state;
+    const perform: PerformBrowserAction = (action, kind, target) =>
+      target === undefined
+        ? budget.actions.perform(page, action, kind)
+        : budget.actions.performAt(
+            page,
+            target,
+            action,
+            kind as Exclude<BrowserActionKind, "goto" | "custom">,
+          );
+    switch (state) {
+      case PageState.PROVINCE: {
+        const province = await requireSemanticControl(page, PROVINCE, "province");
+        await perform(
+          () => selectOptionBySemanticTarget(
+            province,
+            [bookingCase.provincePreference],
+          ),
+          "select",
+          province,
+        );
+        const office = await findProcedureOffice(page);
+        if (office) {
+          await perform(
+            () => bookingCase.acceptableOffices.length === 0
+              ? selectAnyOfficeOption(office)
+              : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
+            "select",
+            office,
+          );
+        }
+        const group = await findSemanticControl(page, PROCEDURE_GROUP);
+        if (group) {
+          await perform(
+            () => selectOptionBySemanticTarget(
+                group,
+                ["POLICIA", bookingCase.procedure],
+                true,
+              ),
+            "select",
+            group,
+          );
+        }
+        const procedure =
+          await waitForUniqueSelectContainingTarget(
+            page,
+            bookingProcedureTargets(bookingCase),
+            office ? Math.min(3_000, requireRemaining(budget)) : 0,
+          ) ?? await findSemanticControl(page, PROCEDURE);
+        if (procedure) {
+          await perform(
+            () => selectOptionBySemanticTarget(
+                procedure,
+                bookingProcedureTargets(bookingCase),
+              ),
+            "select",
+            procedure,
+          );
+          await this.#beforeProcedureSubmit?.(page, procedure);
+        }
+        const accept = await requireSemanticControl(page, ACCEPT, "province continue");
+        await perform(
+          () => accept.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+          "click",
+          accept,
+        );
+        return;
+      }
+      case PageState.PROCEDURE: {
+        const procedure = await prepareProcedureSelection(
+          page,
+          bookingCase,
+          Math.min(3_000, requireRemaining(budget)),
+          perform,
+        );
+        if (!procedure) throw new LiveNavigationError("PROCEDURE_UNAVAILABLE");
+        await perform(
+          () => selectOptionBySemanticTarget(
+              procedure,
+              bookingProcedureTargets(bookingCase),
+            ),
+          "select",
+          procedure,
+        );
+        await this.#beforeProcedureSubmit?.(page, procedure);
+        const accept = await requireSemanticControl(page, ACCEPT, "procedure continue");
+        await perform(
+          () => accept.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+          "click",
+          accept,
+        );
+        return;
+      }
+      case PageState.OFFICE: {
+        const office = await findProcedureOffice(page);
+        if (!office) throw new LiveNavigationError("POSTCONDITION_FAILED");
+        const recoveringFromEmptyOffice = hasCapability(
+          observation.capabilities,
+          "noSlotsBody",
+        );
+        if (recoveringFromEmptyOffice) {
+          throw new LiveNavigationError("NO_SLOTS");
+        } else {
+          await perform(
+            () => bookingCase.acceptableOffices.length === 0
+              ? selectAnyOfficeOrRandomUsableOption(
+                  office,
+                  this.#randomOfficeIndex,
+                )
+              : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
+            "select",
+            office,
+          );
+        }
+        const procedure = await waitForUniqueSelectContainingTarget(
+          page,
+          bookingProcedureTargets(bookingCase),
+          Math.min(3_000, requireRemaining(budget)),
+        );
+        if (procedure) {
+          await perform(
+            () => selectOptionBySemanticTarget(
+                procedure,
+                bookingProcedureTargets(bookingCase),
+              ),
+            "select",
+            procedure,
+          );
+          await this.#beforeProcedureSubmit?.(page, procedure);
+        }
+        const accept = await requireSemanticControl(page, ACCEPT, "office continue");
+        await perform(
+          () => accept.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+          "click",
+          accept,
+        );
+        return;
+      }
+      case PageState.INFORMATION: {
+        // Some provinces show both an Entrar button that redirects to Cl@ve
+        // and a direct "sin Cl@ve" route. Prefer the direct appointment route.
+        const control = await waitForPreferredSemanticControl(
+          page,
+          ACCESS_WITHOUT_CERTIFICATE,
+          ENTER,
+          "information continue",
+          timeout,
+        );
+        await perform(
+          () => control.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+          "click",
+          control,
+        );
+        return;
+      }
+      case PageState.ACCESS_BRANCH: {
+        const access = await requireSemanticControl(
+          page,
+          ACCESS_WITHOUT_CERTIFICATE,
+          "access without certificate",
+        );
+        await perform(
+          () => access.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+          "click",
+          access,
+        );
+        return;
+      }
+      case PageState.IDENTITY: {
+        const documentType = await findSemanticControl(page, DOCUMENT_TYPE);
+        if (documentType) {
+          await perform(
+            () => selectOptionBySemanticTarget(
+              documentType,
+              [bookingCase.documentType],
+            ),
+            "select",
+            documentType,
+          );
+        }
+        const documentNumber = await waitForSemanticControl(
+          page,
+          DOCUMENT_NUMBER,
+          "document number",
+          timeout,
+        );
+        await budget.actions.fill(
+          page,
+          documentNumber,
+          bookingCase.documentNumber,
+          { timeout },
+        );
+        const fullName = await waitForSemanticControl(
+          page,
+          FULL_NAME,
+          "full name",
+          timeout,
+        );
+        await budget.actions.fill(page, fullName, bookingCase.fullName, {
+          timeout,
+        });
+        const nationality = await findSemanticControl(page, NATIONALITY);
+        if (nationality) {
+          await perform(
+            () => selectOptionBySemanticTarget(
+                nationality,
+                [bookingCase.nationality],
+                bookingCase.nationality.trim().length === 0,
+              ),
+            "select",
+            nationality,
+          );
+        }
+        const accept = await requireSemanticControl(page, ACCEPT, "identity continue");
+        await perform(
+          () => accept.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+          "click",
+          accept,
+        );
+        return;
+      }
+      default:
+        throw new LiveNavigationError("POSTCONDITION_FAILED");
+    }
+  }
+
+  async #queryExisting(
+    page: Page,
+    budget: NavigationBudget,
+  ): Promise<AuthoritativeLookupProof> {
+    this.#consumeTransition(budget);
+    const control = await requireSemanticControl(
+      page,
+      CONSULT_APPOINTMENT,
+      "consult appointment",
+    );
+    const label = await control.evaluate((element) => ({
+      text: element.textContent ?? "",
+      value: element instanceof HTMLInputElement ? element.value : "",
+    }));
+    const normalized = browserControlText(label);
+    if (
+      normalized !== "consultar cita" ||
+      /\b(solicitar|confirmar|grabar)\b/.test(normalized)
+    ) {
+      throw new LiveNavigationError("UNSAFE_OPTIONS_ACTION");
+    }
+    const before = await this.#observe(page);
+    await budget.actions.performAt(
+      page,
+      control,
+      () => control.click({
+        timeout: boundTimeout(budget, this.#transitionDwellMs),
+        delay: LIVE_BROWSER_CLICK_DELAY_MS,
+      }),
+      "click",
+    );
+    const startedAt = budget.now();
+    let previous = before.fingerprint;
+    let noProgress = 0;
+    while (true) {
+      requireRemaining(budget);
+      let observation: PageObservation;
+      try {
+        observation = await this.#observe(page);
+      } catch (error) {
+        if (!isTransientObservationError(error)) throw error;
+        await page.waitForTimeout(Math.min(this.#pollIntervalMs, requireRemaining(budget)));
+        continue;
+      }
+      if (
+        observation.explicitEmpty ||
+        observation.state === PageState.CONFIRMED ||
+        observation.state === PageState.RECEIPT
+      ) {
+        return this.#proofFromObservation(page, observation);
+      }
+      if (observation.state === PageState.AMBIGUOUS_PAGE) {
+        throw new LiveNavigationError("AMBIGUOUS_RESULT");
+      }
+      if (
+        observation.state !== PageState.UNKNOWN_PAGE &&
+        observation.state !== PageState.UNKNOWN &&
+        observation.state !== PageState.OPTIONS
+      ) {
+        throw new LiveNavigationError("UNRECOGNIZED_RESULT");
+      }
+      if (observation.fingerprint === previous) noProgress += 1;
+      else noProgress = 0;
+      previous = observation.fingerprint;
+      if (noProgress >= this.#maxNoProgressPolls) {
+        throw new LiveNavigationError("NO_PROGRESS");
+      }
+      if (budget.now() - startedAt >= this.#transitionDwellMs) {
+        throw new LiveNavigationError("DWELL_EXCEEDED");
+      }
+      await page.waitForTimeout(Math.min(this.#pollIntervalMs, requireRemaining(budget)));
+    }
+  }
+
+  async #readAuthoritative(page: Page): Promise<AuthoritativeLookupProof> {
+    return this.#proofFromObservation(page, await this.#observe(page));
+  }
+
+  async #proofFromObservation(
+    page: Page,
+    observation: PageObservation,
+  ): Promise<AuthoritativeLookupProof> {
+    if (observation.state === PageState.AMBIGUOUS_PAGE) {
+      throw new LiveNavigationError("AMBIGUOUS_RESULT");
+    }
+    if (observation.explicitEmpty) {
+      if (
+        observation.appointmentRecordCount !== 0 ||
+        observation.state === PageState.CONFIRMED ||
+        observation.state === PageState.RECEIPT
+      ) {
+        throw new LiveNavigationError("AMBIGUOUS_RESULT");
+      }
+      return {
+        state: PageState.UNKNOWN_PAGE,
+        fingerprint: observation.fingerprint,
+        checkedAt: validClock(this.#clock),
+        candidates: [],
+        explicitEmpty: true,
+      };
+    }
+    if (
+      observation.state !== PageState.CONFIRMED &&
+      observation.state !== PageState.RECEIPT
+    ) {
+      throw new LiveNavigationError("UNRECOGNIZED_RESULT");
+    }
+    const candidates = await this.#appointmentExtractor.extract(page);
+    if (candidates.length === 0) {
+      throw new LiveNavigationError("EMPTY_RESULT_WITHOUT_PROOF");
+    }
+    return {
+      state: observation.state,
+      fingerprint: authoritativeCandidateFingerprint(
+        this.#fingerprintKey,
+        observation.fingerprint,
+        candidates,
+      ),
+      checkedAt: validClock(this.#clock),
+      candidates: structuredClone(candidates),
+      explicitEmpty: false,
+    };
+  }
+
+  async #resetCreateNew(
+    page: Page,
+    session: RunBoundBrowserContext,
+    budget: NavigationBudget,
+  ): Promise<CreateResetProof> {
+    this.#consumeTransition(budget);
+    await budget.actions.perform(
+      page,
+      () => page.goto(this.#publicEntryUrl.href, {
+          waitUntil: "domcontentloaded",
+          timeout: boundTimeout(budget, this.#transitionDwellMs),
+        }),
+      "goto",
+    );
+    const observation = await this.#waitForState(
+      page,
+      budget,
+      new Set([PageState.PROVINCE]),
+      undefined,
+    );
+    if ((await session.page()) !== page || session.selectedSlot !== null) {
+      throw new LiveNavigationError("POSTCONDITION_FAILED");
+    }
+    return {
+      state: PageState.PROVINCE,
+      fingerprint: observation.fingerprint,
+      observedAt: validClock(this.#clock),
+      slotMarkerCleared: true,
+    };
+  }
+
+  async #waitForState(
+    page: Page,
+    budget: NavigationBudget,
+    allowed: ReadonlySet<PageState>,
+    before: PageObservation | undefined,
+  ): Promise<PageObservation> {
+    let startedAt = budget.now();
+    let previous = before?.fingerprint;
+    let noProgress = 0;
+    let observedLoadingDocument = false;
+    while (true) {
+      requireRemaining(budget);
+      let observation: PageObservation;
+      try {
+        observation = await this.#observe(page);
+      } catch (error) {
+        if (!isTransientObservationError(error)) throw error;
+        await page.waitForTimeout(Math.min(this.#pollIntervalMs, requireRemaining(budget)));
+        continue;
+      }
+      if (observation.state === PageState.NO_SLOTS) {
+        if (
+          allowed.has(PageState.OFFICE) &&
+          hasCapability(observation.capabilities, "officeSelection")
+        ) {
+          return { ...observation, state: PageState.OFFICE };
+        }
+        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        throw new LiveNavigationError("NO_SLOTS");
+      }
+      if (observation.state === PageState.INTERACTION_GATE) {
+        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        throw new LiveNavigationError("INTERACTION_REQUIRED");
+      }
+      if (hasCapability(observation.capabilities, "rateLimitedPage")) {
+        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        throw new LiveNavigationError("RATE_LIMITED");
+      }
+      if (observation.state === PageState.BLOCKED) {
+        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        throw new LiveNavigationError("BLOCKED");
+      }
+      if (allowed.has(observation.state)) return observation;
+      if (observation.state === PageState.AMBIGUOUS_PAGE) {
+        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        throw new LiveNavigationError("POSTCONDITION_FAILED");
+      }
+      // A slow server-rendered response can leave a committed document in the
+      // loading state with an empty body for several seconds. That is active
+      // navigation, not a stable unknown page. The overall deadline remains
+      // the hard bound; no-progress/dwell bounds begin applying once parsing
+      // has reached interactive/complete.
+      if (observation.documentReadyState === "loading") {
+        observedLoadingDocument = true;
+      } else {
+        // Capability extraction and readyState are separate browser reads. If
+        // parsing finished between them, grant one stable observation instead
+        // of applying a dwell timeout to that mixed loading/complete sample.
+        if (observedLoadingDocument) {
+          observedLoadingDocument = false;
+          startedAt = budget.now();
+          previous = undefined;
+          noProgress = 0;
+        }
+        if (previous !== undefined && observation.fingerprint === previous) noProgress += 1;
+        else noProgress = 0;
+        previous = observation.fingerprint;
+        if (noProgress >= this.#maxNoProgressPolls) {
+          await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+          throw new LiveNavigationError("NO_PROGRESS");
+        }
+        if (budget.now() - startedAt >= this.#transitionDwellMs) {
+          await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+          throw new LiveNavigationError("DWELL_EXCEEDED");
+        }
+      }
+      await page.waitForTimeout(Math.min(this.#pollIntervalMs, requireRemaining(budget)));
+    }
+  }
+
+  async #observe(page: Page): Promise<PageObservation> {
+    const capabilities = await this.#capabilityExtractor.extract(page);
+    const state = this.#pageRecognizer.recognize(capabilities);
+    const structural = await page.evaluate(() => {
+      return {
+        bodyText: document.body?.innerText ?? "",
+        documentReadyState: document.readyState,
+        appointmentRecordCount: Array.from(
+          document.querySelectorAll("[data-appointment-record]"),
+        ).filter((element) => {
+          if (!(element instanceof HTMLElement)) return false;
+          const style = getComputedStyle(element);
+          return element.getClientRects().length > 0 &&
+            style.display !== "none" &&
+            style.visibility !== "hidden" &&
+            style.opacity !== "0";
+        }).length,
+      };
+    });
+    const normalizedBody = normalizeText(structural.bodyText);
+    const explicitEmpty = EXPLICIT_EMPTY_PATTERNS.some((pattern) =>
+      pattern.test(normalizedBody)
+    );
+    const capabilityNames = CAPABILITY_NAMES.filter((name) =>
+      hasCapability(capabilities, name)
+    );
+    const fingerprint = sha256(JSON.stringify({
+      state,
+      path: capabilities.path,
+      capabilityNames,
+      appointmentRecordCount: structural.appointmentRecordCount,
+      explicitEmpty,
+    }));
+    return {
+      state,
+      capabilities,
+      fingerprint,
+      explicitEmpty,
+      appointmentRecordCount: structural.appointmentRecordCount,
+      documentReadyState: structural.documentReadyState,
+    };
+  }
+
+  async #observePageChange(
+    page: Page,
+    observation: PageObservation,
+    phase: "BEFORE" | "AFTER",
+    transition: number,
+  ): Promise<void> {
+    if (!this.#pageChangeObserver) return;
+    await this.#pageChangeObserver.observe({
+      phase,
+      transition,
+      state: observation.state,
+      page,
+      capabilities: observation.capabilities,
+    });
+  }
+
+  async #uniqueReceiptTarget(page: Page): Promise<URL> {
+    const controls = page.locator(
+      "a, button, input[type=button], input[type=submit]",
+    );
+    const candidates: string[] = [];
+    for (let index = 0; index < await controls.count(); index += 1) {
+      const control = controls.nth(index);
+      if (!(await control.isVisible())) continue;
+      const value = await control.evaluate((element) => ({
+        label: element instanceof HTMLInputElement
+          ? element.value
+          : element.textContent ?? "",
+        href: element.getAttribute("href") ?? "",
+        dataHref: element.getAttribute("data-receipt-href") ?? "",
+        formAction: element.getAttribute("formaction") ?? "",
+        formMethod:
+          element.getAttribute("formmethod") ??
+          element.closest("form")?.getAttribute("method") ??
+          "get",
+      }));
+      const label = normalizeText(value.label);
+      const target = value.href || value.dataHref ||
+        (normalizeText(value.formMethod) === "get" ? value.formAction : "");
+      if (
+        target.trim() !== "" &&
+        RECEIPT_CONTROL_TEXT.some((marker) => label === marker || label.includes(marker))
+      ) {
+        candidates.push(target);
+      }
+    }
+    if (candidates.length !== 1) {
+      throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
+    }
+    const target = new URL(candidates[0]!, page.url());
+    if (!/^https?:$/.test(target.protocol) || target.username !== "" || target.password !== "") {
+      throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
+    }
+    return target;
+  }
+
+  async #fetchReceiptTarget(
+    page: Page,
+    initialTarget: URL,
+    origin: string,
+    maxBytes: number,
+  ): Promise<Buffer> {
+    let target = initialTarget;
+    let response: APIResponse | undefined;
+    try {
+      for (let redirects = 0; redirects <= this.#maxReceiptRedirects; redirects += 1) {
+        if (target.origin !== origin) {
+          throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
+        }
+        response = await page.context().request.get(target.href, {
+          failOnStatusCode: false,
+          maxRedirects: 0,
+          timeout: this.#transitionDwellMs,
+        });
+        if (response.status() >= 300 && response.status() <= 399) {
+          const location = response.headers()["location"];
+          await response.dispose();
+          response = undefined;
+          if (!location || redirects === this.#maxReceiptRedirects) {
+            throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+          }
+          target = new URL(location, target);
+          continue;
+        }
+        if (!response.ok()) throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+        const headers = response.headers();
+        const contentLength = safeContentLength(headers);
+        if (contentLength !== undefined && contentLength > maxBytes) {
+          throw new LiveNavigationError("RECEIPT_OVERSIZE");
+        }
+        const body = await response.body();
+        if (body.length > maxBytes) throw new LiveNavigationError("RECEIPT_OVERSIZE");
+        const mediaType = safeReceiptMediaType(headers["content-type"]);
+        const valid = mediaType === "application/pdf"
+          ? validPdf(body)
+          : mediaType === "text/html"
+            ? validHtml(body)
+            : false;
+        if (!valid) throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
+        return Buffer.from(body);
+      }
+      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    } catch (error) {
+      if (error instanceof LiveNavigationError) throw error;
+      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    } finally {
+      await response?.dispose().catch(() => undefined);
+    }
+  }
+}
+
+export function createReceiptBrowserDownloader(
+  options: ReceiptBrowserDownloaderOptions,
+): (locator: string) => Promise<Buffer> {
+  return (locator) => options.navigator.fetchReceipt({
+    session: options.session,
+    bookingCase: options.bookingCase,
+    runId: options.runId,
+    locator,
+    ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+  });
+}
+
+export interface RawErrorEvidence {
+  readonly httpStatus?: unknown;
+  readonly navigationError?: unknown;
+  readonly browserError?: unknown;
+  readonly proxyErrorCode?: unknown;
+  readonly sessionExpired?: unknown;
+  readonly validationError?: unknown;
+  readonly semanticText?: unknown;
+  readonly retryAfter?: unknown;
+}
+
+function safeErrorCode(
+  value: unknown,
+  allowlist: ReadonlySet<string> = SAFE_NAVIGATION_ERROR_CODES,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  for (const match of value.toUpperCase().matchAll(/\b(?:NET::)?((?:ERR_|PROXY_)[A-Z0-9_]+)\b/g)) {
+    const code = match[1];
+    if (code !== undefined && allowlist.has(code)) return code;
+  }
+  return undefined;
+}
+
+function safeBrowserCategory(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (isBrowserTimeout(value)) return "BROWSER_TIMEOUT";
+  return "BROWSER_ERROR";
+}
+
+/**
+ * Collects only stable categories. It never stores response text, request URLs,
+ * headers, cookies, tokens, or arbitrary Error messages.
+ */
+export class SanitizedErrorEvidenceCollector {
+  readonly #page: Page | undefined;
+  #httpStatus: number | null | undefined;
+  #navigationError: string | undefined;
+  readonly #onResponse: (response: Response) => void;
+  readonly #onRequestFailed: (request: Request) => void;
+
+  public constructor(page?: Page) {
+    this.#page = page;
+    this.#onResponse = (response) => {
+      if (
+        response.request().resourceType() === "document" &&
+        response.frame() === response.frame().page().mainFrame()
+      ) this.#httpStatus = response.status();
+    };
+    this.#onRequestFailed = (request) => {
+      if (
+        request.resourceType() === "document" &&
+        request.frame() === request.frame().page().mainFrame()
+      ) this.#navigationError = safeErrorCode(request.failure()?.errorText);
+    };
+    page?.on("response", this.#onResponse);
+    page?.on("requestfailed", this.#onRequestFailed);
+  }
+
+  public static sanitize(input: RawErrorEvidence): ErrorEvidence {
+    const result: {
+      httpStatus?: number | null;
+      navigationError?: string | null;
+      browserError?: string | null;
+      proxyErrorCode?: string | null;
+      sessionExpired?: boolean;
+      validationError?: boolean;
+    } = {};
+    if (input.httpStatus === null) result.httpStatus = null;
+    else if (
+      typeof input.httpStatus === "number" &&
+      Number.isInteger(input.httpStatus) &&
+      input.httpStatus >= 100 &&
+      input.httpStatus <= 599
+    ) result.httpStatus = input.httpStatus;
+    const navigationError = safeErrorCode(input.navigationError);
+    if (navigationError !== undefined) result.navigationError = navigationError;
+    const browserError = safeBrowserCategory(input.browserError);
+    if (browserError !== undefined) result.browserError = browserError;
+    const proxyErrorCode = safeErrorCode(input.proxyErrorCode, SAFE_PROXY_ERROR_CODES);
+    if (proxyErrorCode !== undefined) {
+      result.proxyErrorCode = proxyErrorCode;
+    }
+    if (typeof input.sessionExpired === "boolean") {
+      result.sessionExpired = input.sessionExpired;
+    }
+    if (typeof input.validationError === "boolean") {
+      result.validationError = input.validationError;
+    }
+    return result;
+  }
+
+  public capture(input: RawErrorEvidence = {}): ErrorEvidence {
+    return SanitizedErrorEvidenceCollector.sanitize({
+      ...input,
+      ...(input.httpStatus === undefined ? { httpStatus: this.#httpStatus } : {}),
+      ...(input.navigationError === undefined
+        ? { navigationError: this.#navigationError }
+        : {}),
+    });
+  }
+
+  public dispose(): void {
+    this.#page?.off("response", this.#onResponse);
+    this.#page?.off("requestfailed", this.#onRequestFailed);
+  }
+}

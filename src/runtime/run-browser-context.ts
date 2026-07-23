@@ -1,0 +1,279 @@
+import type {
+  Browser,
+  BrowserContext,
+  BrowserContextOptions,
+  Page,
+} from "playwright";
+
+import { createMaximizedPage } from "../browser/maximized-page.js";
+import { createRandomizedLiveBrowserContext } from "../browser/randomized-live-context.js";
+
+export interface RunContextBinding {
+  readonly caseId: string;
+  readonly runId: string;
+}
+
+export class BrowserContextBindingError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "BrowserContextBindingError";
+  }
+}
+
+const bindings = new WeakMap<BrowserContext, RunContextBinding>();
+
+function requireIdentity(value: string, field: string): string {
+  const normalized = value.trim();
+  if (normalized.length === 0) {
+    throw new BrowserContextBindingError(`${field} must be a non-empty string`);
+  }
+  return normalized;
+}
+
+/**
+ * Owns all browser state for one booking case run. The context is deliberately
+ * never rebound, so cookies, local/session storage and selected slots cannot be
+ * carried into another run.
+ */
+export class RunBoundBrowserContext {
+  readonly #context: BrowserContext;
+  readonly #binding: RunContextBinding;
+  #pagePromise: Promise<Page> | null = null;
+  #selectedSlot: string | null = null;
+  #closed = false;
+
+  private constructor(
+    context: BrowserContext,
+    binding: RunContextBinding,
+    initialPage?: Page,
+  ) {
+    const normalized = {
+      caseId: requireIdentity(binding.caseId, "caseId"),
+      runId: requireIdentity(binding.runId, "runId"),
+    };
+    bindings.set(context, normalized);
+    this.#context = context;
+    this.#binding = normalized;
+    this.#pagePromise = initialPage === undefined
+      ? null
+      : Promise.resolve(initialPage);
+  }
+
+  public static async bindFresh(
+    context: BrowserContext,
+    binding: RunContextBinding,
+  ): Promise<RunBoundBrowserContext> {
+    if (context.pages().length !== 0) {
+      throw new BrowserContextBindingError(
+        "a run must start from a fresh BrowserContext with no existing pages",
+      );
+    }
+    const existing = bindings.get(context);
+    if (existing) {
+      throw new BrowserContextBindingError(
+        `BrowserContext is already bound to ${existing.caseId}/${existing.runId}`,
+      );
+    }
+    const state = await context.storageState();
+    if (state.cookies.length !== 0 || state.origins.length !== 0) {
+      throw new BrowserContextBindingError(
+        "a run must start from a fresh BrowserContext without cookies or origin storage",
+      );
+    }
+    return new RunBoundBrowserContext(context, binding);
+  }
+
+  public static async bindFreshBlankPage(
+    context: BrowserContext,
+    binding: RunContextBinding,
+    page: Page,
+  ): Promise<RunBoundBrowserContext> {
+    const pages = context.pages();
+    if (
+      pages.length !== 1 ||
+      pages[0] !== page ||
+      page.url() !== "about:blank"
+    ) {
+      throw new BrowserContextBindingError(
+        "an adopted run context must contain exactly one fresh about:blank page",
+      );
+    }
+    const existing = bindings.get(context);
+    if (existing) {
+      throw new BrowserContextBindingError(
+        `BrowserContext is already bound to ${existing.caseId}/${existing.runId}`,
+      );
+    }
+    const state = await context.storageState();
+    if (state.cookies.length !== 0 || state.origins.length !== 0) {
+      throw new BrowserContextBindingError(
+        "a run must start from a fresh BrowserContext without cookies or origin storage",
+      );
+    }
+    return new RunBoundBrowserContext(context, binding, page);
+  }
+
+  public static async bindPreloadedEntry(
+    context: BrowserContext,
+    binding: RunContextBinding,
+    page: Page,
+    expectedEntryUrl: string,
+  ): Promise<RunBoundBrowserContext> {
+    const expected = strictEntryUrl(expectedEntryUrl);
+    const pages = context.pages();
+    if (
+      pages.length !== 1 ||
+      pages[0] !== page ||
+      !matchesEntryUrl(page.url(), expected)
+    ) {
+      throw new BrowserContextBindingError(
+        "a preloaded run must contain exactly its expected public entry page",
+      );
+    }
+    const existing = bindings.get(context);
+    if (existing) {
+      throw new BrowserContextBindingError(
+        `BrowserContext is already bound to ${existing.caseId}/${existing.runId}`,
+      );
+    }
+    const state = await context.storageState();
+    if (
+      state.origins.some(({ origin }) => origin !== expected.origin) ||
+      state.cookies.some(({ domain }) => !cookieDomainMatches(expected.hostname, domain))
+    ) {
+      throw new BrowserContextBindingError(
+        "a preloaded run may contain state only for its expected public entry",
+      );
+    }
+    return new RunBoundBrowserContext(context, binding, page);
+  }
+
+  public get binding(): RunContextBinding {
+    return { ...this.#binding };
+  }
+
+  public get selectedSlot(): string | null {
+    return this.#selectedSlot;
+  }
+
+  public get browserContext(): BrowserContext {
+    return this.#context;
+  }
+
+  public assertBinding(caseId: string, runId: string): void {
+    if (
+      requireIdentity(caseId, "caseId") !== this.#binding.caseId ||
+      requireIdentity(runId, "runId") !== this.#binding.runId
+    ) {
+      throw new BrowserContextBindingError(
+        `run binding mismatch; expected ${this.#binding.caseId}/${this.#binding.runId}`,
+      );
+    }
+    if (this.#closed) {
+      throw new BrowserContextBindingError("BrowserContext is already closed");
+    }
+  }
+
+  public async page(): Promise<Page> {
+    if (this.#closed) {
+      throw new BrowserContextBindingError("BrowserContext is already closed");
+    }
+    this.#pagePromise ??= createMaximizedPage(this.#context);
+    return this.#pagePromise;
+  }
+
+  public rememberSelectedSlot(slot: string): void {
+    if (this.#closed) {
+      throw new BrowserContextBindingError("BrowserContext is already closed");
+    }
+    this.#selectedSlot = requireIdentity(slot, "slot");
+  }
+
+  public async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#selectedSlot = null;
+    try {
+      await this.#context.clearCookies();
+    } finally {
+      await this.#context.close();
+    }
+  }
+}
+
+export function bindFreshRunContext(
+  context: BrowserContext,
+  binding: RunContextBinding,
+): Promise<RunBoundBrowserContext> {
+  return RunBoundBrowserContext.bindFresh(context, binding);
+}
+
+export function bindFreshRunContextWithBlankPage(
+  context: BrowserContext,
+  binding: RunContextBinding,
+  page: Page,
+): Promise<RunBoundBrowserContext> {
+  return RunBoundBrowserContext.bindFreshBlankPage(context, binding, page);
+}
+
+export function bindPreloadedRunContext(
+  context: BrowserContext,
+  binding: RunContextBinding,
+  page: Page,
+  expectedEntryUrl: string,
+): Promise<RunBoundBrowserContext> {
+  return RunBoundBrowserContext.bindPreloadedEntry(
+    context,
+    binding,
+    page,
+    expectedEntryUrl,
+  );
+}
+
+export async function createFreshRunContext(
+  browser: Browser,
+  binding: RunContextBinding,
+  options: BrowserContextOptions = {},
+): Promise<RunBoundBrowserContext> {
+  if (options.storageState !== undefined) {
+    throw new BrowserContextBindingError(
+      "storageState import is forbidden for isolated booking runs",
+    );
+  }
+  const context = await createRandomizedLiveBrowserContext(browser, options);
+  try {
+    return await bindFreshRunContext(context, binding);
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+function strictEntryUrl(value: string): URL {
+  const url = new URL(value);
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) throw new BrowserContextBindingError("expectedEntryUrl is invalid");
+  return url;
+}
+
+function matchesEntryUrl(value: string, expected: URL): boolean {
+  try {
+    const actual = new URL(value);
+    return actual.origin === expected.origin &&
+      actual.pathname.replace(/;[^/]+/g, "").toLocaleLowerCase("en") ===
+        expected.pathname.toLocaleLowerCase("en");
+  } catch {
+    return false;
+  }
+}
+
+function cookieDomainMatches(hostname: string, rawDomain: string): boolean {
+  const domain = rawDomain.replace(/^\./, "").toLocaleLowerCase("en");
+  const host = hostname.toLocaleLowerCase("en");
+  return domain.length > 0 && (host === domain || host.endsWith(`.${domain}`));
+}

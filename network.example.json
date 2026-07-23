@@ -1,0 +1,5 @@
+{
+  "_说明": "这里只改联网方式。省份自动读取 applicant.local.json；代理放在 proxies.local.txt，一行一个。",
+  "networkMode": "smart-auto",
+  "proxyFile": "proxies.local.txt"
+}

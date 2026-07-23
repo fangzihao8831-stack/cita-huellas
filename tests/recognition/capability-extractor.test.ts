@@ -1,0 +1,167 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  inferCapabilities,
+  type PageSurface,
+} from "../../src/recognition/capability-extractor.js";
+import { hasCapability } from "../../src/recognition/capabilities.js";
+
+function surface(overrides: Partial<PageSurface>): PageSurface {
+  return {
+    title: "Cita previa",
+    path: "/icpplus/index.html",
+    headings: [],
+    labels: [],
+    buttons: [],
+    interactiveTexts: [],
+    selectOptions: [],
+    controls: [],
+    bodyText: "",
+    ...overrides,
+  };
+}
+
+describe("inferCapabilities", () => {
+  it("finds province selection from semantic labels", () => {
+    const result = inferCapabilities(
+      surface({
+        labels: ["Seleccione provincia"],
+        controls: [{ tag: "select", label: "Seleccione provincia" }],
+      }),
+    );
+    expect(hasCapability(result, "provinceSelection")).toBe(true);
+  });
+
+  it("handles accents and discovers the target procedure", () => {
+    const result = inferCapabilities(
+      surface({
+        labels: ["Trámite"],
+        selectOptions: ["POLICÍA – TOMA DE HUELLAS"],
+        controls: [{ tag: "select", label: "Trámite", name: "tramite" }],
+      }),
+    );
+    expect(hasCapability(result, "subProcedure")).toBe(true);
+  });
+
+  it("does not copy arbitrary body text into persisted semantic evidence", () => {
+    const document = `X${"1234567"}Z`;
+    const result = inferCapabilities(
+      surface({
+        bodyText: `Persona Privada ${document} correo@example.test no hay citas disponibles`,
+      }),
+    );
+    expect(result.semanticText).toEqual(["no hay citas disponibles"]);
+    expect(JSON.stringify(result)).not.toContain("Persona Privada");
+    expect(JSON.stringify(result)).not.toContain("correo@example.test");
+  });
+
+  it("detects interaction gates without storing challenge payloads", () => {
+    const result = inferCapabilities(
+      surface({ bodyText: "Complete el CAPTCHA para continuar: secret-payload" }),
+    );
+    expect(hasCapability(result, "interactionGate")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("secret-payload");
+  });
+
+  it("detects a rejected-request block page without storing its support id", () => {
+    const supportId = "987654321012345678";
+    const result = inferCapabilities(surface({
+      title: "Request Rejected",
+      bodyText:
+        `The requested URL was rejected. Please consult with your administrator. Your support ID is ${supportId}`,
+    }));
+
+    expect(hasCapability(result, "blockedPage")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(supportId);
+  });
+
+  it("detects a too-many-requests page as rate limited", () => {
+    const result = inferCapabilities(surface({
+      title: "Too Many Requests",
+      bodyText: "The user has sent too many requests in a given amount of time.",
+    }));
+
+    expect(hasCapability(result, "rateLimitedPage")).toBe(true);
+  });
+
+  it("persists only fixed semantic markers and a templated path", () => {
+    const privateFragment = `private-${"12345678"}`;
+    const result = inferCapabilities(
+      surface({
+        title: `Cita ${privateFragment}`,
+        path: `/icpplus/citar/${privateFragment};jsessionid=${"a".repeat(32)}`,
+        headings: [`Localizador ${privateFragment} 12:45`],
+        labels: [`Provincia ${privateFragment}`],
+        controls: [{
+          tag: "select",
+          label: `Provincia ${privateFragment}`,
+          id: `province-${privateFragment}`,
+        }],
+      }),
+    );
+
+    const persisted = JSON.stringify(result);
+    expect(result.title).toBe("");
+    expect(result.headings).toEqual([]);
+    expect(result.path).toBe("/icpplus/citar/{redacted}");
+    expect(result.evidence.provinceSelection).toEqual(["control:province-select"]);
+    expect(persisted).not.toContain(privateFragment);
+    expect(persisted).not.toContain("12:45");
+  });
+
+  it("ignores explanatory footer words when recognizing the entry page", () => {
+    const result = inferCapabilities(surface({
+      title: "Cita previa",
+      bodyText: "Información sobre Cl@ve, oficinas y cómo imprimir una cita",
+      labels: ["PROVINCIAS DISPONIBLES"],
+      controls: [{ tag: "select", label: "PROVINCIAS DISPONIBLES", name: "form" }],
+    }));
+
+    expect(hasCapability(result, "provinceSelection")).toBe(true);
+    expect(hasCapability(result, "informationPage")).toBe(false);
+    expect(hasCapability(result, "accessMethod")).toBe(false);
+    expect(hasCapability(result, "receiptEntry")).toBe(false);
+  });
+
+  it("does not mistake a procedure label mentioning province for the province selector", () => {
+    const result = inferCapabilities(surface({
+      title: "Selección de trámite",
+      labels: ["MÁS TRÁMITES EN LA PROVINCIA"],
+      selectOptions: ["POLICÍA-TOMA DE HUELLAS"],
+      controls: [{
+        tag: "select",
+        label: "MÁS TRÁMITES EN LA PROVINCIA",
+        name: "subtramite",
+      }],
+    }));
+
+    expect(hasCapability(result, "provinceSelection")).toBe(false);
+    expect(hasCapability(result, "subProcedure")).toBe(true);
+  });
+
+  it("recognizes an unlabeled combined office/procedure surface", () => {
+    const result = inferCapabilities(surface({
+      bodyText: "Selecciona Oficina: Selecciona tramite TRAMITES POLICIA NACIONAL",
+      controls: [
+        { tag: "select", id: "opaque-a" },
+        { tag: "select", id: "opaque-b" },
+      ],
+    }));
+
+    expect(hasCapability(result, "officeSelection")).toBe(true);
+    expect(hasCapability(result, "subProcedure")).toBe(true);
+  });
+
+  it("uses actionable text instead of instructions to recognize menu and receipt states", () => {
+    const result = inferCapabilities(surface({
+      title: "Información del trámite",
+      bodyText: "Después podrá solicitar cita e imprimir cita. Presentación sin Cl@ve",
+      interactiveTexts: ["Inicio"],
+    }));
+
+    expect(hasCapability(result, "informationPage")).toBe(true);
+    expect(hasCapability(result, "accessMethod")).toBe(true);
+    expect(hasCapability(result, "actionMenu")).toBe(false);
+    expect(hasCapability(result, "receiptEntry")).toBe(false);
+  });
+});

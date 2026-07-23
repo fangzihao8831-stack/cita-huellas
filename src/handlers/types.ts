@@ -1,0 +1,57 @@
+import type { Page } from "playwright";
+
+import type { BookingCase, PageState } from "../domain/index.js";
+import type {
+  HandlerContext,
+  HandlerResult,
+  PageCapabilities,
+  PageHandler,
+} from "../recognition/index.js";
+import type {
+  BrowserActionSequence,
+  BrowserActionSleep,
+  FinalSubmitDispatcher,
+} from "../runtime/index.js";
+import type { RandomIndex } from "./semantic-locator.js";
+
+interface SelectedSlotSink {
+  remember(marker: string): void;
+}
+
+export interface TomaDeHuellasHandlerDependencies {
+  readonly page: Page;
+  readonly bookingCase: BookingCase;
+  readonly runId: string;
+  readonly selectedSlot: SelectedSlotSink;
+  readonly finalSubmitDispatcher: FinalSubmitDispatcher;
+  readonly randomOfficeIndex?: RandomIndex;
+  readonly actionSequence?: BrowserActionSequence;
+  readonly actionDelayMs?: number;
+  readonly actionSleep?: BrowserActionSleep;
+}
+
+export interface HandlerPostconditionContext {
+  readonly before: HandlerContext;
+  readonly afterState: PageState;
+  readonly afterCapabilities: PageCapabilities;
+  readonly result: HandlerResult;
+}
+
+export interface VerifiedPageHandler extends PageHandler {
+  verifyPrecondition(context: HandlerContext): Promise<boolean>;
+  verifyPostcondition(context: HandlerPostconditionContext): Promise<boolean>;
+}
+
+export class HandlerConditionError extends Error {
+  public constructor(
+    readonly phase: "PRECONDITION" | "POSTCONDITION",
+    readonly handlerId: string,
+    readonly observedState?: PageState,
+  ) {
+    super(
+      `${phase.toLowerCase()} failed for handler ${handlerId}` +
+        (observedState === undefined ? "" : `; observed state ${observedState}`),
+    );
+    this.name = "HandlerConditionError";
+  }
+}

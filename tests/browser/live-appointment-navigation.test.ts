@@ -1,0 +1,1323 @@
+import { createServer, type RequestListener, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { chromium, type Browser } from "playwright";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+  LiveAppointmentNavigator,
+  LiveNavigationError,
+  SanitizedErrorEvidenceCollector,
+  createReceiptBrowserDownloader,
+} from "../../src/browser/live-appointment-navigation.js";
+import {
+  AppointmentIntent,
+  BookingCaseStatus,
+  ConfirmationSource,
+  PageState,
+  createBookingCase,
+  type BookingCase,
+} from "../../src/domain/index.js";
+import { sanitizeBaseline } from "../../src/booking/index.js";
+import {
+  bindFreshRunContext,
+  type RunBoundBrowserContext,
+} from "../../src/runtime/index.js";
+
+let browser: Browser;
+
+beforeAll(async () => {
+  try {
+    browser = await chromium.launch({ headless: true });
+  } catch {
+    browser = await chromium.launch({ headless: true, channel: "chrome" });
+  }
+});
+
+afterAll(async () => {
+  await browser.close();
+});
+
+async function localServer(listener: RequestListener): Promise<{
+  origin: string;
+  close: () => Promise<void>;
+}> {
+  const server: Server = createServer(listener);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    origin: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+    }),
+  };
+}
+
+function bookingCase(
+  intent: AppointmentIntent,
+  locator: string | null = null,
+): BookingCase {
+  return createBookingCase({
+    caseId: "case-browser-fixture",
+    documentType: "NIE",
+    documentNumber: "FIXTURE-DOCUMENT",
+    fullName: "FIXTURE PERSON",
+    nationality: "FIXTURE NATIONALITY",
+    phone: "+34-FIXTURE-PHONE",
+    email: "fixture-person@example.invalid",
+    provincePreference: "ASTURIAS",
+    procedure: "POLICIA - TOMA DE HUELLAS",
+    acceptableOffices: ["OVIEDO"],
+    acceptableDates: ["2026-08-01"],
+    acceptableTimeRanges: [{ start: "09:00", end: "10:00" }],
+    appointmentIntent: intent,
+    existingAppointmentLocator: locator,
+    authorizationRecord: null,
+    status: BookingCaseStatus.READY,
+    nextRunAt: null,
+    now: "2026-07-20T10:00:00.000Z",
+  });
+}
+
+async function freshSession(
+  record: BookingCase,
+  runId = "run-browser-fixture",
+): Promise<RunBoundBrowserContext> {
+  const context = await browser.newContext();
+  return bindFreshRunContext(context, { caseId: record.caseId, runId });
+}
+
+function appointmentRecord(locator: string): string {
+  return `
+    <section data-appointment-record>
+      <span data-field="localizador">${locator}</span>
+      <span data-field="tipo de documento">NIE</span>
+      <span data-field="numero de documento">FIXTURE-DOCUMENT</span>
+      <span data-field="tramite">POLICIA - TOMA DE HUELLAS</span>
+      <span data-field="oficina">OVIEDO</span>
+      <span data-field="fecha">01/08/2026</span>
+      <span data-field="hora">09:30</span>
+    </section>
+  `;
+}
+
+type ResultMode = "empty" | "unique" | "multiple";
+
+interface FlowCounts {
+  entry: number;
+  consult: number;
+  solicitar: number;
+  confirmar: number;
+  grabar: number;
+}
+
+async function appointmentFlowServer(options: {
+  result: ResultMode;
+  stallAtProvince?: boolean;
+  brokenReset?: boolean;
+  realAsturiasLayout?: boolean;
+}): Promise<{
+  origin: string;
+  counts: FlowCounts;
+  close: () => Promise<void>;
+}> {
+  const counts: FlowCounts = {
+    entry: 0,
+    consult: 0,
+    solicitar: 0,
+    confirmar: 0,
+    grabar: 0,
+  };
+  const server = await localServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://fixture.invalid");
+    response.setHeader("content-type", "text/html; charset=utf-8");
+    if (url.pathname === "/danger/solicitar") counts.solicitar += 1;
+    if (url.pathname === "/danger/confirmar") counts.confirmar += 1;
+    if (url.pathname === "/danger/grabar") counts.grabar += 1;
+    if (url.pathname.startsWith("/danger/")) {
+      response.end("must not be reached");
+      return;
+    }
+    if (url.pathname === "/icpplus/index.html") {
+      counts.entry += 1;
+      if (options.brokenReset && counts.entry > 1) {
+        response.end("<main></main>");
+        return;
+      }
+      response.end(`
+        <main>
+          <h1>Seleccione provincia</h1>
+          <label for="provincia">Provincia</label>
+          <select id="provincia" name="provincia">
+            <option value="">Seleccione</option>
+            <option value="ASTURIAS">ASTURIAS</option>
+          </select>
+          <button id="aceptar" type="button"
+            onclick="${options.stallAtProvince ? "void 0" : "location.href='/procedure'"}">Aceptar</button>
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/procedure") {
+      if (options.realAsturiasLayout) {
+        response.end(`
+          <main>
+            <h1>Selección de trámite</h1>
+            <label for="sede">Oficina</label>
+            <select id="sede" name="sede"><option value="OVIEDO">OVIEDO</option></select>
+            <label for="grupo0">Otros trámites</label>
+            <select id="grupo0" name="tramiteGrupo[0]"><option value="OTRO">OTRO TRÁMITE</option></select>
+            <label for="grupo1">Trámites Cuerpo Nacional de Policía</label>
+            <select id="grupo1" name="tramiteGrupo[1]">
+              <option value="">Seleccione</option>
+              <option value="HUELLAS">POLICÍA-TOMA DE HUELLAS (EXPEDICIÓN DE TARJETA)</option>
+            </select>
+            <label for="subtramite">Más trámites en la provincia</label>
+            <select id="subtramite" name="subtramite"><option value="OTRO">OTRO</option></select>
+            <button type="button" onclick="location.href='/information'">Aceptar</button>
+          </main>
+        `);
+        return;
+      }
+      response.end(`
+        <main>
+          <h1>Tramite</h1>
+          <label for="tramite">Tramite</label>
+          <select id="tramite" name="tramite">
+            <option value="">Seleccione</option>
+            <option value="POLICIA - TOMA DE HUELLAS">POLICIA - TOMA DE HUELLAS</option>
+          </select>
+          <button type="button" onclick="location.href='/information'">Aceptar</button>
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/information") {
+      if (options.realAsturiasLayout) {
+        response.end(`
+          <main>
+            <h1>Información del trámite</h1>
+            <p>Lea los requisitos antes de solicitar cita o imprimir su cita.</p>
+            <button type="button" onclick="location.href='/clave-trap'">Entrar</button>
+            <p onclick="location.href='/identity'">Presentación sin Cl@ve</p>
+          </main>
+        `);
+        return;
+      }
+      response.end(`
+        <main>
+          <h1>Informacion</h1>
+          <p>Informacion del tramite seleccionado.</p>
+          <button type="button" onclick="location.href='/identity'">Entrar</button>
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/identity") {
+      if (options.realAsturiasLayout) {
+        response.end(`
+          <main>
+            <h1>Entrada</h1>
+            <label for="txtIdCitado">N.I.E.</label>
+            <input id="txtIdCitado" name="txtIdCitado">
+            <label for="txtDesCitado">Nombre y apellidos</label>
+            <input id="txtDesCitado" name="txtDesCitado">
+            <label for="txtPaisNac">País de nacionalidad</label>
+            <select id="txtPaisNac" name="txtPaisNac">
+              <option value="FIXTURE NATIONALITY">FIXTURE NATIONALITY</option>
+            </select>
+            <button id="btnEnviar" type="button" onclick="location.href='/options'">Aceptar</button>
+          </main>
+        `);
+        return;
+      }
+      response.end(`
+        <main>
+          <h1>Identidad</h1>
+          <label for="documentType">Tipo de documento</label>
+          <select id="documentType" name="documentType"><option value="NIE">NIE</option></select>
+          <label for="documentNumber">Numero de documento</label>
+          <input id="documentNumber" name="documentNumber">
+          <label for="fullName">Nombre completo</label>
+          <input id="fullName" name="fullName">
+          <button type="button" onclick="location.href='/options'">Aceptar</button>
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/options") {
+      response.end(`
+        <main>
+          <h1>Opciones de cita</h1>
+          <button type="button" onclick="fetch('/danger/solicitar', {method:'POST'})">Solicitar cita</button>
+          <button type="button" onclick="location.href='/existing'">Consultar cita</button>
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/existing") {
+      counts.consult += 1;
+      if (options.result === "empty") {
+        response.end(`
+          <main data-existing-appointment-empty>
+            No existe ninguna cita concertada para los datos indicados.
+          </main>
+        `);
+        return;
+      }
+      response.end(`
+        <main>
+          <h1>Consulta de cita - Localizador</h1>
+          ${appointmentRecord("FIXTURE-LOCATOR-1")}
+          ${options.result === "multiple" ? appointmentRecord("FIXTURE-LOCATOR-2") : ""}
+        </main>
+      `);
+      return;
+    }
+    response.statusCode = 404;
+    response.end("not found");
+  });
+  return { ...server, counts };
+}
+
+function navigator(
+  publicEntryUrl: string,
+  overrides: Partial<ConstructorParameters<typeof LiveAppointmentNavigator>[0]> = {},
+): LiveAppointmentNavigator {
+  return new LiveAppointmentNavigator({
+    publicEntryUrl,
+    clock: () => new Date("2026-07-20T10:00:01.000Z"),
+    deadlineMs: 12_000,
+    transitionDwellMs: 2_000,
+    pollIntervalMs: 10,
+    maxTransitions: 8,
+    maxNoProgressPolls: 20,
+    ...overrides,
+  });
+}
+
+describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, () => {
+  it("continues from an exact public entry loaded before Playwright attached", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-preloaded-entry");
+    try {
+      await (await session.page()).goto(`${server.origin}/icpplus/index.html`);
+      const result = await navigator(`${server.origin}/icpplus/index.html`)
+        .navigateToOptions({
+          session,
+          bookingCase: record,
+          runId: "run-preloaded-entry",
+          preloadedEntry: true,
+        });
+
+      expect(result.state).toBe(PageState.OPTIONS);
+      expect(server.counts.entry).toBe(1);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("waits the configured interval between successive browser actions", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-action-pacing");
+    const delays: number[] = [];
+    const consultCountsAtSleep: number[] = [];
+    try {
+      const liveNavigator = navigator(`${server.origin}/icpplus/index.html`, {
+        actionDelayMs: 1_000,
+        actionSleep: async (_page, milliseconds) => {
+          delays.push(milliseconds);
+          consultCountsAtSleep.push(server.counts.consult);
+        },
+      });
+      const input = {
+        session,
+        bookingCase: record,
+        runId: session.binding.runId,
+      };
+      const proof = await liveNavigator.navigateToOptions(input);
+
+      expect(proof.state).toBe(PageState.OPTIONS);
+      expect(delays.length).toBeGreaterThanOrEqual(4);
+      expect(new Set(delays)).toEqual(new Set([1_000]));
+
+      const delaysAfterNavigation = delays.length;
+      const lookup = await liveNavigator.queryAuthoritativeFromOptions(input);
+      expect(lookup.kind).toBe("AUTHORITATIVE");
+      expect(delays.length).toBeGreaterThan(delaysAfterNavigation);
+      // The lookup click runs first and then receives its own full one-second
+      // delay before any following action can begin.
+      expect(consultCountsAtSleep[delaysAfterNavigation]).toBe(1);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("adapts to the real Asturias-style multi-select and identity controls", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-real-layout");
+    try {
+      const result = await navigator(`${server.origin}/icpplus/index.html`)
+        .runAuthoritativeBaseline({
+          session,
+          bookingCase: record,
+          runId: "run-real-layout",
+        });
+
+      expect(result.kind).toBe("AUTHORITATIVE");
+      expect(server.counts.consult).toBe(1);
+      expect(server.counts.solicitar).toBe(0);
+      expect(new URL((await session.page()).url()).pathname).toBe("/icpplus/index.html");
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("always selects Cualquier oficina when the office is unconstrained", async () => {
+    let selectedOffice: string | null = null;
+    const server = await localServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://fixture.invalid");
+      const path = url.pathname;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (path === "/entry") {
+        response.end(`<main>
+          <label for="province">Provincia</label>
+          <select id="province"><option value="ASTURIAS">ASTURIAS</option></select>
+          <button onclick="location.href='/procedure'">Aceptar</button>
+        </main>`);
+        return;
+      }
+      if (path === "/procedure") {
+        response.end(`<main>
+          <h1>Cita previa extranjeria</h1>
+          <p>Selecciona Oficina:</p>
+          <select id="opaque-a" name="opaque-a" onchange="const s=document.getElementById('opaque-b');s.replaceChildren();const p=document.createElement('option');p.value=this.value==='ANY'?'HUELLAS':'OTHER';p.textContent=this.value==='ANY'?'POLICIA - TOMA DE HUELLAS':'OTRO TRAMITE';s.append(p)">
+            <option value="">Seleccione</option>
+            <option value="ANY">Cualquier oficina</option>
+            <option value="COMPATIBLE">OFICINA DOS</option>
+            <option value="INCOMPATIBLE">OFICINA UNO</option>
+          </select>
+          <p>Selecciona tramite</p>
+          <select id="opaque-b" name="opaque-b"><option value="">Seleccione</option></select>
+          <button onclick="location.href='/information?office='+encodeURIComponent(document.getElementById('opaque-a').value)">Aceptar</button>
+        </main>`);
+        return;
+      }
+      if (path === "/information") {
+        selectedOffice = url.searchParams.get("office");
+        response.end(`<main><h1>Informacion</h1><button onclick="location.href='/identity'">Entrar</button></main>`);
+        return;
+      }
+      if (path === "/identity") {
+        response.end(`<main>
+          <label for="documentNumber">NIE</label><input id="documentNumber">
+          <label for="fullName">Nombre completo</label><input id="fullName">
+          <button onclick="location.href='/options'">Aceptar</button>
+        </main>`);
+        return;
+      }
+      response.end(`<main><button>Solicitar cita</button><button>Consultar cita</button></main>`);
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    record.acceptableOffices = [];
+    const session = await freshSession(record, "run-dependent-office");
+    const observedStates: PageState[] = [];
+    const randomUpperBounds: number[] = [];
+    try {
+      const result = await navigator(`${server.origin}/entry`, {
+        deadlineMs: 10_000,
+        randomOfficeIndex: (upperExclusive) => {
+          randomUpperBounds.push(upperExclusive);
+          return upperExclusive - 1;
+        },
+        pageChangeObserver: {
+          observe: async ({ state }) => {
+            observedStates.push(state);
+          },
+        },
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-dependent-office",
+      });
+      expect(result.state).toBe(PageState.OPTIONS);
+      expect(randomUpperBounds).toEqual([]);
+      expect(selectedOffice).toBe("ANY");
+      expect(new URL((await session.page()).url()).pathname).toBe("/options");
+      expect(observedStates).toEqual([
+        PageState.PROVINCE,
+        PageState.PROCEDURE,
+        PageState.INFORMATION,
+        PageState.IDENTITY,
+        PageState.OPTIONS,
+      ]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  }, 10_000);
+
+  it("stops after an any-office no-slots result without trying a concrete office", async () => {
+    let entryRequests = 0;
+    const server = await localServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://fixture.invalid");
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (url.pathname === "/entry") {
+        entryRequests += 1;
+        response.end(`<main>
+          <label for="province">Provincia</label>
+          <select id="province"><option value="ASTURIAS">ASTURIAS</option></select>
+          <button onclick="location.href='/procedure'">Aceptar</button>
+        </main>`);
+        return;
+      }
+      if (url.pathname === "/procedure") {
+        response.end(`<main>
+          <h1>Cita previa extranjeria</h1>
+          <p>Selecciona Oficina:</p>
+          <select id="office" onchange="setProcedure()">
+            <option value="">Seleccione</option>
+            <option value="ANY">Cualquier oficina</option>
+            <option value="ONE">OFICINA UNO</option>
+            <option value="TWO">OFICINA DOS</option>
+          </select>
+          <p>Selecciona tramite</p>
+          <select id="procedure"><option value="">Seleccione</option></select>
+          <p id="notice"></p>
+          <button onclick="continueFlow()">Aceptar</button>
+          <script>
+            function setProcedure() {
+              document.querySelector('#procedure').innerHTML =
+                '<option value="">Seleccione</option><option value="HUELLAS">POLICIA - TOMA DE HUELLAS</option>';
+            }
+            function continueFlow() {
+              if (document.querySelector('#office').value === 'ANY') {
+                document.querySelector('#notice').textContent =
+                  'En este momento no hay citas disponibles en esta sede.';
+                return;
+              }
+              location.href = '/information?office=' +
+                encodeURIComponent(document.querySelector('#office').value);
+            }
+          </script>
+        </main>`);
+        return;
+      }
+      if (url.pathname === "/information") {
+        response.end(`<main><h1>Informacion</h1><button onclick="location.href='/identity'">Entrar</button></main>`);
+        return;
+      }
+      if (url.pathname === "/identity") {
+        response.end(`<main>
+          <label for="documentNumber">NIE</label><input id="documentNumber">
+          <label for="fullName">Nombre completo</label><input id="fullName">
+          <button onclick="location.href='/options'">Aceptar</button>
+        </main>`);
+        return;
+      }
+      response.end(`<main><button>Solicitar cita</button><button>Consultar cita</button></main>`);
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    record.acceptableOffices = [];
+    const session = await freshSession(record, "run-same-page-office-fallback");
+    const observedStates: PageState[] = [];
+    try {
+      const result = navigator(`${server.origin}/entry`, {
+        randomOfficeIndex: () => 0,
+        pageChangeObserver: {
+          observe: async ({ state }) => {
+            observedStates.push(state);
+          },
+        },
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-same-page-office-fallback",
+      });
+      await expect(result).rejects.toMatchObject({ code: "NO_SLOTS" });
+      expect(entryRequests).toBe(1);
+      expect(observedStates).toContain(PageState.OFFICE);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("uses only Consultar cita, proves explicit empty, and resets CREATE_NEW in the same context", async () => {
+    const server = await appointmentFlowServer({ result: "empty" });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    try {
+      const pageBefore = await session.page();
+      const result = await navigator(`${server.origin}/icpplus/index.html`)
+        .runAuthoritativeBaseline({
+          session,
+          bookingCase: record,
+          runId: "run-browser-fixture",
+        });
+
+      expect(result.kind).toBe("AUTHORITATIVE");
+      if (result.kind !== "AUTHORITATIVE") throw new Error("unexpected result");
+      expect(result.proof).toEqual(expect.objectContaining({
+        state: PageState.UNKNOWN_PAGE,
+        checkedAt: "2026-07-20T10:00:01.000Z",
+        candidates: [],
+        explicitEmpty: true,
+      }));
+      expect(result.proof.fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(result.reset).toEqual(expect.objectContaining({
+        state: PageState.PROVINCE,
+        slotMarkerCleared: true,
+      }));
+      expect(await session.page()).toBe(pageBefore);
+      expect(session.selectedSlot).toBeNull();
+      expect(server.counts).toEqual(expect.objectContaining({
+        entry: 2,
+        consult: 1,
+        solicitar: 0,
+        confirmar: 0,
+        grabar: 0,
+      }));
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("leaves RECOVER_EXISTING on the authoritative result and never submits", async () => {
+    const server = await appointmentFlowServer({ result: "unique" });
+    const record = bookingCase(AppointmentIntent.RECOVER_EXISTING, "FIXTURE-LOCATOR-1");
+    const session = await freshSession(record);
+    try {
+      const result = await navigator(`${server.origin}/icpplus/index.html`)
+        .runAuthoritativeBaseline({
+          session,
+          bookingCase: record,
+          runId: "run-browser-fixture",
+        });
+
+      expect(result.kind).toBe("AUTHORITATIVE");
+      if (result.kind !== "AUTHORITATIVE") throw new Error("unexpected result");
+      expect(result.reset).toBeUndefined();
+      expect(result.proof.state).toBe(PageState.CONFIRMED);
+      expect(result.proof.explicitEmpty).toBe(false);
+      expect(result.proof.candidates).toHaveLength(1);
+      expect(new URL((await session.page()).url()).pathname).toBe("/existing");
+      expect(server.counts).toEqual(expect.objectContaining({
+        entry: 1,
+        consult: 1,
+        solicitar: 0,
+        confirmar: 0,
+        grabar: 0,
+      }));
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("does not turn an empty or ordinary entry DOM into authoritative empty", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    const page = await session.page();
+    try {
+      await page.setContent("<main></main>");
+      await expect(navigator("https://fixture.invalid/entry").readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      })).rejects.toMatchObject({ code: "UNRECOGNIZED_RESULT" });
+
+      await page.setContent(`
+        <main>
+          <label for="provincia">Provincia</label>
+          <select id="provincia"><option>ASTURIAS</option></select>
+        </main>
+      `);
+      await expect(navigator("https://fixture.invalid/entry").readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      })).rejects.toMatchObject({ code: "UNRECOGNIZED_RESULT" });
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("accepts only explicit empty text or a recognized unique/multiple result", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    const page = await session.page();
+    const subject = navigator("https://fixture.invalid/entry");
+    try {
+      await page.setContent(`
+        <main data-existing-appointment-empty>
+          No existe ninguna cita concertada para los datos indicados.
+        </main>
+      `);
+      const empty = await subject.readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      });
+      expect(empty).toEqual(expect.objectContaining({ candidates: [], explicitEmpty: true }));
+
+      await page.setContent(`<main><h1>Localizador</h1>${appointmentRecord("FIXTURE-LOCATOR-1")}</main>`);
+      const unique = await subject.readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      });
+      expect(unique.candidates.map(({ locator }) => locator)).toEqual(["FIXTURE-LOCATOR-1"]);
+      const separatelyKeyed = await navigator("https://fixture.invalid/entry")
+        .readCurrentAuthoritativeResult({
+          session,
+          bookingCase: record,
+          runId: "run-browser-fixture",
+        });
+      expect(separatelyKeyed.fingerprint).not.toBe(unique.fingerprint);
+
+      await page.setContent(`<main><h1>Localizador</h1>${appointmentRecord("FIXTURE-LOCATOR-2")}</main>`);
+      const changedCandidate = await subject.readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      });
+      expect(changedCandidate.fingerprint).not.toBe(unique.fingerprint);
+
+      await page.setContent(`
+        <main><h1>Localizador</h1>
+          ${appointmentRecord("FIXTURE-LOCATOR-1")}
+          ${appointmentRecord("FIXTURE-LOCATOR-2")}
+        </main>
+      `);
+      const multiple = await subject.readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      });
+      expect(multiple.candidates.map(({ locator }) => locator)).toEqual([
+        "FIXTURE-LOCATOR-1",
+        "FIXTURE-LOCATOR-2",
+      ]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("fails closed when zero or multiple page states claim authority", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    const page = await session.page();
+    const subject = navigator("https://fixture.invalid/entry");
+    try {
+      await page.setContent("<main><h1>Localizador</h1></main>");
+      await expect(subject.readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      })).rejects.toMatchObject({ code: "EMPTY_RESULT_WITHOUT_PROOF" });
+
+      await page.setContent(`
+        <main data-existing-appointment-empty>
+          <label for="documentNumber">Numero de documento</label>
+          <input id="documentNumber">
+          <button>Consultar cita</button>
+          No existe ninguna cita concertada para los datos indicados.
+        </main>
+      `);
+      await expect(subject.readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      })).rejects.toMatchObject({ code: "AMBIGUOUS_RESULT" });
+
+      await page.setContent(`
+        <main data-existing-appointment-empty>
+          <h1>Localizador</h1>
+          ${appointmentRecord("FIXTURE-LOCATOR-1")}
+          No existe ninguna cita concertada para los datos indicados.
+        </main>
+      `);
+      await expect(subject.readCurrentAuthoritativeResult({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      })).rejects.toMatchObject({ code: "AMBIGUOUS_RESULT" });
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("returns ACTION_REQUIRED when a CREATE_NEW reset cannot prove fresh PROVINCE", async () => {
+    const server = await appointmentFlowServer({ result: "empty", brokenReset: true });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    try {
+      const result = await navigator(`${server.origin}/icpplus/index.html`)
+        .runAuthoritativeBaseline({
+          session,
+          bookingCase: record,
+          runId: "run-browser-fixture",
+        });
+      expect(result).toEqual({ kind: "ACTION_REQUIRED", reason: "RESET_UNPROVEN" });
+      expect(session.selectedSlot).toBeNull();
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("post-submit reconciliation queries current candidates but never reselects a slot or submits", async () => {
+    const server = await appointmentFlowServer({ result: "empty" });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    record.submission = {
+      count: 1,
+      dispatchedAt: "2026-07-20T10:00:00.500Z",
+      dispatchedByRunId: "run-browser-fixture",
+    };
+    const session = await freshSession(record);
+    session.rememberSelectedSlot("selected-in-this-run");
+    try {
+      const result = await navigator(`${server.origin}/icpplus/index.html`)
+        .reconcilePostSubmit({
+          session,
+          bookingCase: record,
+          runId: "run-browser-fixture",
+          baseline: sanitizeBaseline([], "2026-07-20T09:59:00.000Z"),
+        });
+
+      expect(result.decision).toEqual({ kind: "UNKNOWN", finalSubmitCount: 0 });
+      expect(result.proof.explicitEmpty).toBe(true);
+      expect(session.selectedSlot).toBe("selected-in-this-run");
+      expect(server.counts).toEqual(expect.objectContaining({
+        consult: 1,
+        solicitar: 0,
+        confirmar: 0,
+        grabar: 0,
+      }));
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+});
+
+describe("LiveAppointmentNavigator bounds and binding", { timeout: 15_000 }, () => {
+  it("rejects entry URLs carrying query or fragment data", () => {
+    expect(() => navigator("https://fixture.invalid/entry?opaque=value")).toThrow(TypeError);
+    expect(() => navigator("https://fixture.invalid/entry#opaque")).toThrow(TypeError);
+  });
+
+  it("fails a no-progress transition with a bounded stall code", async () => {
+    const server = await appointmentFlowServer({ result: "empty", stallAtProvince: true });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    try {
+      await expect(navigator(`${server.origin}/icpplus/index.html`, {
+        deadlineMs: 3_000,
+        transitionDwellMs: 1_500,
+        pollIntervalMs: 10,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      })).rejects.toMatchObject({ code: "NO_PROGRESS" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("keeps polling while a server-rendered transition is still loading", async () => {
+    const server = await localServer((request, response) => {
+      const path = new URL(request.url ?? "/", "http://fixture.invalid").pathname;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (path === "/entry") {
+        response.end(`<main>
+          <label for="province">Provincia</label>
+          <select id="province"><option value="ASTURIAS">ASTURIAS</option></select>
+          <button onclick="location.href='/procedure'">Aceptar</button>
+        </main>`);
+        return;
+      }
+      if (path === "/procedure") {
+        response.write("<!doctype html><html><body>");
+        setTimeout(() => response.end(`<main>
+          <label for="procedure">Trámite</label>
+          <select id="procedure">
+            <option value="HUELLAS">POLICIA - TOMA DE HUELLAS</option>
+          </select>
+          <button onclick="location.href='/information'">Aceptar</button>
+        </main></body></html>`), 600);
+        return;
+      }
+      if (path === "/information") {
+        response.end(`<main><h1>Información</h1>
+          <button onclick="location.href='/identity'">Entrar</button></main>`);
+        return;
+      }
+      if (path === "/identity") {
+        response.end(`<main>
+          <label for="documentNumber">NIE</label><input id="documentNumber">
+          <label for="fullName">Nombre completo</label><input id="fullName">
+          <button onclick="location.href='/options'">Aceptar</button>
+        </main>`);
+        return;
+      }
+      response.end("<main><button>Solicitar cita</button><button>Consultar cita</button></main>");
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-streamed-transition");
+    try {
+      const result = await navigator(`${server.origin}/entry`, {
+        deadlineMs: 8_000,
+        transitionDwellMs: 300,
+        pollIntervalMs: 5,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-streamed-transition",
+      });
+      expect(result.state).toBe(PageState.OPTIONS);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("surfaces a visual security checkpoint as INTERACTION_REQUIRED", async () => {
+    const server = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<main><h1>Verificación humana</h1><p>CAPTCHA</p></main>");
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    try {
+      await expect(navigator(`${server.origin}/entry`).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      })).rejects.toMatchObject({ code: "INTERACTION_REQUIRED" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("surfaces a rejected-request page immediately as BLOCKED", async () => {
+    const server = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(
+        "<main><h1>Request Rejected</h1><p>The requested URL was rejected.</p><p>Your support ID is 987654321012345678</p></main>",
+      );
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-blocked-page");
+    try {
+      await expect(navigator(`${server.origin}/entry`, {
+        deadlineMs: 1_000,
+        transitionDwellMs: 500,
+        pollIntervalMs: 10,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-blocked-page",
+      })).rejects.toMatchObject({ code: "BLOCKED" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("surfaces a too-many-requests page immediately as RATE_LIMITED", async () => {
+    const server = await localServer((_request, response) => {
+      response.statusCode = 429;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(
+        "<main><h1>Too Many Requests</h1><p>The user has sent too many requests in a given amount of time.</p></main>",
+      );
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-rate-limited-page");
+    try {
+      await expect(navigator(`${server.origin}/entry`, {
+        deadlineMs: 1_000,
+        transitionDwellMs: 500,
+        pollIntervalMs: 10,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-rate-limited-page",
+      })).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("enforces the overall deadline while opening the public entry", async () => {
+    const server = await localServer((_request, response) => {
+      setTimeout(() => {
+        response.setHeader("content-type", "text/html");
+        response.end("<main></main>");
+      }, 250);
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    let monotonicReads = 0;
+    try {
+      await expect(navigator(`${server.origin}/slow`, {
+        deadlineMs: 50,
+        transitionDwellMs: 50,
+        // Freeze the post-timeout reading just inside the deadline. This
+        // deterministically covers Playwright firing its bounded timer a
+        // fraction before the overall deadline clock advances.
+        monotonicNow: () => monotonicReads++ === 0 ? 0 : 1,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      })).rejects.toMatchObject({ code: "DEADLINE_EXCEEDED" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("enforces transition and dwell bounds independently", async () => {
+    const flow = await appointmentFlowServer({ result: "empty" });
+    const unknown = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<main></main>");
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const transitionSession = await freshSession(record, "run-transition-bound");
+    const dwellSession = await freshSession(record, "run-dwell-bound");
+    try {
+      await expect(navigator(`${flow.origin}/icpplus/index.html`, {
+        maxTransitions: 2,
+      }).navigateToOptions({
+        session: transitionSession,
+        bookingCase: record,
+        runId: "run-transition-bound",
+      })).rejects.toMatchObject({ code: "TRANSITION_LIMIT" });
+
+      await expect(navigator(`${unknown.origin}/entry`, {
+        deadlineMs: 1_000,
+        transitionDwellMs: 30,
+        pollIntervalMs: 10,
+        maxNoProgressPolls: 100,
+      }).navigateToOptions({
+        session: dwellSession,
+        bookingCase: record,
+        runId: "run-dwell-bound",
+      })).rejects.toMatchObject({ code: "DWELL_EXCEEDED" });
+    } finally {
+      await transitionSession.close();
+      await dwellSession.close();
+      await flow.close();
+      await unknown.close();
+    }
+  });
+
+  it("rejects a case/run binding mismatch before navigation", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    try {
+      await expect(navigator("https://fixture.invalid/entry").navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "another-run",
+      })).rejects.toThrow(/binding mismatch/i);
+      expect((await session.page()).url()).toBe("about:blank");
+    } finally {
+      await session.close();
+    }
+  });
+});
+
+describe("receipt browser fetch callback", () => {
+  function confirmedCase(): BookingCase {
+    const record = bookingCase(AppointmentIntent.RECOVER_EXISTING, "FIXTURE-LOCATOR-1");
+    record.status = BookingCaseStatus.CONFIRMED;
+    record.confirmation = {
+      confirmationId: "FIXTURE-LOCATOR-1",
+      source: ConfirmationSource.RECOVERED_EXISTING,
+      confirmedAt: "2026-07-20T10:00:00.000Z",
+      appointmentAt: null,
+    };
+    return record;
+  }
+
+  it("reads bounded same-origin PDF bytes from one visible receipt entry", async () => {
+    const pdf = Buffer.from("%PDF-1.7\nfixture\n%%EOF", "utf8");
+    const server = await localServer((request, response) => {
+      if (request.url === "/receipt.pdf") {
+        response.setHeader("content-type", "application/pdf");
+        response.setHeader("content-length", String(pdf.length));
+        response.end(pdf);
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<main><h1>Justificante</h1><a href="/receipt.pdf">Descargar justificante</a></main>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      await (await session.page()).goto(`${server.origin}/confirmed`);
+      const downloader = createReceiptBrowserDownloader({
+        navigator: navigator(`${server.origin}/entry`),
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        maxBytes: 1_024,
+      });
+      await expect(downloader("FIXTURE-LOCATOR-1")).resolves.toEqual(pdf);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("reads bounded same-origin HTML bytes from an explicit receipt button target", async () => {
+    const html = Buffer.from("<!doctype html><html><body>fixture receipt</body></html>");
+    const server = await localServer((request, response) => {
+      if (request.url === "/receipt.html") {
+        response.setHeader("content-type", "text/html; charset=utf-8");
+        response.end(html);
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<main><h1>Justificante</h1>
+        <button data-receipt-href="/receipt.html">Descargar justificante</button>
+      </main>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      await (await session.page()).goto(`${server.origin}/confirmed`);
+      await expect(navigator(`${server.origin}/entry`).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+        maxBytes: 1_024,
+      })).resolves.toEqual(html);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("blocks cross-origin receipt entries before contact", async () => {
+    let crossOriginRequests = 0;
+    const target = await localServer((_request, response) => {
+      crossOriginRequests += 1;
+      response.end("%PDF-1.7");
+    });
+    const source = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<main><h1>Justificante</h1><a href="${target.origin}/receipt.pdf">Descargar justificante</a></main>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      await (await session.page()).goto(`${source.origin}/confirmed`);
+      const downloader = createReceiptBrowserDownloader({
+        navigator: navigator(`${source.origin}/entry`),
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+      });
+      await expect(downloader("FIXTURE-LOCATOR-1"))
+        .rejects.toMatchObject({ code: "RECEIPT_CROSS_ORIGIN" });
+      expect(crossOriginRequests).toBe(0);
+    } finally {
+      await session.close();
+      await source.close();
+      await target.close();
+    }
+  });
+
+  it("fails closed on oversize, invalid-format, and non-unique receipt entries", async () => {
+    const oversized = Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(200, 65)]);
+    const server = await localServer((request, response) => {
+      if (request.url === "/oversize") {
+        response.setHeader("content-type", "application/pdf");
+        response.setHeader("content-length", String(oversized.length));
+        response.end(oversized);
+        return;
+      }
+      if (request.url === "/invalid") {
+        response.setHeader("content-type", "application/pdf");
+        response.end("not-a-pdf");
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (request.url === "/multiple") {
+        response.end(`<main><h1>Justificante</h1>
+          <a href="/oversize">Descargar justificante</a>
+          <a href="/invalid">Imprimir cita</a>
+        </main>`);
+        return;
+      }
+      response.end(`<main><h1>Justificante</h1><a href="${request.url === "/bad" ? "/invalid" : "/oversize"}">Descargar justificante</a></main>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    const subject = navigator(`${server.origin}/entry`);
+    try {
+      await (await session.page()).goto(`${server.origin}/large`);
+      await expect(subject.fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+        maxBytes: 64,
+      })).rejects.toMatchObject({ code: "RECEIPT_OVERSIZE" });
+
+      await (await session.page()).goto(`${server.origin}/bad`);
+      await expect(subject.fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+      })).rejects.toMatchObject({ code: "RECEIPT_FORMAT_INVALID" });
+
+      await (await session.page()).goto(`${server.origin}/multiple`);
+      await expect(subject.fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+      })).rejects.toMatchObject({ code: "RECEIPT_ENTRY_NOT_UNIQUE" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("does not reinterpret a POST receipt button as a safe GET callback", async () => {
+    let receiptRequests = 0;
+    const server = await localServer((request, response) => {
+      if (request.url === "/receipt.pdf") {
+        receiptRequests += 1;
+        response.setHeader("content-type", "application/pdf");
+        response.end("%PDF-1.7\nfixture");
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<main><h1>Justificante</h1>
+        <form method="post">
+          <button formaction="/receipt.pdf">Descargar justificante</button>
+        </form>
+      </main>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      await (await session.page()).goto(`${server.origin}/confirmed`);
+      await expect(navigator(`${server.origin}/entry`).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+      })).rejects.toMatchObject({ code: "RECEIPT_ENTRY_NOT_UNIQUE" });
+      expect(receiptRequests).toBe(0);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+});
+
+describe("SanitizedErrorEvidenceCollector", () => {
+  it("keeps only bounded status/category/proxy fields and drops text, URL query, cookies, and tokens", () => {
+    const evidence = SanitizedErrorEvidenceCollector.sanitize({
+      httpStatus: 503,
+      navigationError: "net::ERR_PROXY_CONNECTION_FAILED at https://fixture.invalid/path?token=SECRET",
+      browserError: new Error("cookie=SECRET; response body SECRET"),
+      proxyErrorCode: "ERR_PROXY_CONNECTION_FAILED token=SECRET",
+      sessionExpired: true,
+      validationError: false,
+      semanticText: ["SECRET BODY"],
+      retryAfter: "SECRET HEADER",
+    });
+    const serialized = JSON.stringify(evidence);
+
+    expect(evidence).toEqual({
+      httpStatus: 503,
+      navigationError: "ERR_PROXY_CONNECTION_FAILED",
+      browserError: "BROWSER_ERROR",
+      proxyErrorCode: "ERR_PROXY_CONNECTION_FAILED",
+      sessionExpired: true,
+      validationError: false,
+    });
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("token=");
+    expect(serialized).not.toContain("cookie=");
+    expect(serialized).not.toContain("semanticText");
+    expect(serialized).not.toContain("retryAfter");
+  });
+
+  it("drops attacker-controlled ERR-like identifiers instead of persisting their suffix", () => {
+    const evidence = SanitizedErrorEvidenceCollector.sanitize({
+      navigationError: "net::ERR_PROXY_SUPERSECRET",
+      proxyErrorCode: "ERR_TUNNEL_TOKEN_SECRET",
+    });
+
+    expect(evidence).toEqual({});
+    expect(JSON.stringify(evidence)).not.toContain("SUPERSECRET");
+    expect(JSON.stringify(evidence)).not.toContain("TOKEN_SECRET");
+  });
+
+  it("observes only the main-document status and a bounded browser category", async () => {
+    const server = await localServer((_request, response) => {
+      response.statusCode = 503;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("SECRET RESPONSE BODY");
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    const page = await session.page();
+    const collector = new SanitizedErrorEvidenceCollector(page);
+    try {
+      await page.goto(`${server.origin}/failure?token=SECRET`);
+      const evidence = collector.capture({
+        browserError: new Error("cookie=SECRET"),
+      });
+      expect(evidence).toEqual({ httpStatus: 503, browserError: "BROWSER_ERROR" });
+      expect(JSON.stringify(evidence)).not.toContain("SECRET");
+    } finally {
+      collector.dispose();
+      await session.close();
+      await server.close();
+    }
+  });
+});
+
+it("exports a typed fail-closed navigation error", () => {
+  const error = new LiveNavigationError("UNRECOGNIZED_RESULT");
+  expect(error.code).toBe("UNRECOGNIZED_RESULT");
+  expect(error.message).not.toContain("http");
+});

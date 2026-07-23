@@ -1,0 +1,51 @@
+{
+  "name": "cita-huellas-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "test:live-structure": "tsx scripts/check-live-asturias-structure.ts",
+    "test:live-flow": "tsx scripts/check-live-asturias-flow.ts",
+    "test:live-any-office": "tsx scripts/check-live-asturias-flow.ts --any-office",
+    "test:live-random-office": "tsx scripts/check-live-asturias-flow.ts --any-office",
+    "test:live-to-captcha": "tsx scripts/check-live-asturias-flow.ts --to-captcha",
+    "test:live-random-5": "tsx scripts/check-live-random-provinces.ts",
+    "watch:live-recheck": "tsx scripts/watch-live-recheck.ts",
+    "watch:live-direct": "tsx scripts/watch-live-recheck.ts --network-mode=direct-only",
+    "watch:live-auto": "tsx scripts/watch-live-recheck.ts --network-mode=smart-auto",
+    "watch:live-proxy": "tsx scripts/watch-live-recheck.ts --network-mode=smart-proxy",
+    "watch:barcelona": "tsx scripts/watch-live-recheck.ts --provinces=Barcelona --monitor-availability",
+    "network:setup": "tsx scripts/configure-network-mode.ts",
+    "test:offline": "npm run typecheck && npm test && npm run test:e2e",
+    "scout:provinces": "tsx scripts/scout-provinces.ts",
+    "scan:sensitive": "tsx scripts/scan-sensitive.ts",
+    "prepare:private-data": "tsx scripts/encrypt-local-applicants.ts",
+    "prepare:live-case": "tsx scripts/prepare-live-case.ts",
+    "start:live-once": "tsx scripts/run-live-once.ts",
+    "status:live": "tsx scripts/inspect-live-status.ts",
+    "complete:interaction": "tsx scripts/complete-interaction.ts",
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "fingerprint-generator": "^2.1.82",
+    "fingerprint-injector": "^2.1.82",
+    "playwright": "^1.58.2"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.58.2",
+    "@types/node": "^24.0.0",
+    "@vitest/coverage-v8": "^3.2.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  },
+  "overrides": {
+    "adm-zip": "^0.6.0"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "fixtureVersion": 1,
+  "kind": "PROXY_TRANSPORT_ERROR",
+  "evidence": {
+    "proxyErrorCode": "ERR_PROXY_CONNECTION_FAILED",
+    "httpStatus": null
+  },
+  "containsSessionData": false
+}

@@ -1,0 +1,791 @@
+import type { Locator, Page } from "playwright";
+
+import { AppointmentIntent, PageState } from "../domain/index.js";
+import {
+  hasCapability,
+  normalizeText,
+  type HandlerContext,
+  type HandlerResult,
+} from "../recognition/index.js";
+import {
+  canResolveControls,
+  findSemanticControl,
+  requireSemanticControl,
+  selectAnyOfficeOrRandomUsableOption,
+  selectAnyOfficeOption,
+  selectOptionBySemanticTarget,
+  waitForPreferredSemanticControl,
+  type SemanticControlSpec,
+} from "./semantic-locator.js";
+import {
+  bookingProcedureTargets,
+  findUniqueSelectByContext,
+  findUniqueSelectContainingTarget,
+  waitForUniqueSelectContainingTarget,
+} from "./adaptive-control-resolution.js";
+import type {
+  HandlerPostconditionContext,
+  TomaDeHuellasHandlerDependencies,
+  VerifiedPageHandler,
+} from "./types.js";
+import {
+  BrowserActionSequence,
+  LIVE_BROWSER_CLICK_DELAY_MS,
+  type BrowserActionKind,
+} from "../runtime/index.js";
+
+const PROVINCE: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Seleccione provincia", "Provincia"],
+  labels: ["Seleccione provincia", "Provincia"],
+  names: ["province", "provincia"],
+  ids: ["province", "provincia"],
+};
+const PROCEDURE_GROUP: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Grupo de trámites", "Grupo", "Familia"],
+  labels: ["Grupo de trámites", "Grupo", "Familia"],
+  names: ["procedureGroup", "grupo", "familia"],
+  ids: ["procedureGroup", "grupo", "familia"],
+};
+const PROCEDURE: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Trámite", "Seleccione trámite"],
+  labels: ["Trámite", "Seleccione trámite"],
+  names: ["tramite", "procedure"],
+  ids: ["tramite", "procedure"],
+};
+const OFFICE: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Oficina", "Seleccione oficina"],
+  labels: ["Oficina", "Seleccione oficina"],
+  names: ["office", "oficina", "sede", "idSede"],
+  ids: ["office", "oficina", "sede", "idSede"],
+};
+const ACCEPT: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Aceptar", "Continuar", "Siguiente"],
+  names: ["accept", "aceptar", "continuar"],
+  ids: ["accept", "aceptar", "continuar"],
+  texts: ["Aceptar", "Continuar", "Siguiente"],
+};
+const ENTER: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Entrar", "Continuar"],
+  names: ["entrar", "continuar"],
+  ids: ["entrar", "continuar"],
+  texts: ["Entrar", "Continuar"],
+};
+const DOCUMENT_TYPE: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["Tipo de documento"],
+  labels: ["Tipo de documento"],
+  names: ["documentType", "tipoDocumento"],
+  ids: ["documentType", "tipoDocumento"],
+};
+const DOCUMENT_NUMBER: SemanticControlSpec = {
+  role: "textbox",
+  roleNames: ["Número de documento", "NIE", "DNI", "Pasaporte"],
+  labels: ["Número de documento", "NIE", "DNI", "Pasaporte"],
+  names: ["documentNumber", "numeroDocumento", "nie", "dni", "pasaporte", "txtIdCitado"],
+  ids: ["documentNumber", "numeroDocumento", "nie", "dni", "pasaporte", "txtIdCitado"],
+};
+const FULL_NAME: SemanticControlSpec = {
+  role: "textbox",
+  roleNames: ["Nombre completo", "Nombre y apellidos"],
+  labels: ["Nombre completo", "Nombre y apellidos"],
+  names: ["fullName", "nombre", "nombreCompleto", "txtDesCitado"],
+  ids: ["fullName", "nombre", "nombreCompleto", "txtDesCitado"],
+};
+const NATIONALITY: SemanticControlSpec = {
+  role: "combobox",
+  roleNames: ["País de nacionalidad", "Nacionalidad"],
+  labels: ["País de nacionalidad", "Nacionalidad"],
+  names: ["nationality", "nacionalidad", "pais", "txtPaisNac"],
+  ids: ["nationality", "nacionalidad", "pais", "txtPaisNac"],
+};
+const EMAIL: SemanticControlSpec = {
+  role: "textbox",
+  roleNames: ["Correo electrónico", "Email", "E-mail"],
+  labels: ["Correo electrónico", "Email", "E-mail"],
+  names: ["email", "correo", "emailUNO", "email1", "txtEmailCitado"],
+  ids: ["email", "correo", "emailUNO", "email1", "txtEmailCitado"],
+};
+const EMAIL_REPEAT: SemanticControlSpec = {
+  role: "textbox",
+  roleNames: [
+    "Repite Correo electrónico",
+    "Repita Correo electrónico",
+    "Repetir correo electrónico",
+    "Confirmar correo electrónico",
+  ],
+  labels: [
+    "Repite Correo electrónico",
+    "Repita Correo electrónico",
+    "Repetir correo electrónico",
+    "Confirmar correo electrónico",
+  ],
+  names: [
+    "emailDOS",
+    "email2",
+    "emailRepeat",
+    "repeatEmail",
+    "correoRepetido",
+  ],
+  ids: [
+    "emailDOS",
+    "email2",
+    "emailRepeat",
+    "repeatEmail",
+    "correoRepetido",
+  ],
+};
+const PHONE: SemanticControlSpec = {
+  role: "textbox",
+  roleNames: ["Teléfono móvil", "Teléfono", "Móvil"],
+  labels: ["Teléfono móvil", "Teléfono", "Móvil"],
+  names: ["phone", "telefono", "movil", "txtTelefonoCitado", "telefonoCitado"],
+  ids: ["phone", "telefono", "movil", "txtTelefonoCitado", "telefonoCitado"],
+};
+const NEXT: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Siguiente", "Aceptar", "Continuar"],
+  names: ["siguiente", "accept", "continuar", "btnSiguiente"],
+  ids: ["siguiente", "accept", "continuar", "btnSiguiente"],
+  texts: ["Siguiente", "Aceptar", "Continuar"],
+};
+const REQUEST_APPOINTMENT: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Solicitar cita"],
+  names: ["solicitarCita"],
+  ids: ["solicitarCita"],
+  texts: ["Solicitar cita"],
+};
+const CONSULT_APPOINTMENT: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Consultar cita"],
+  names: ["consultarCita"],
+  ids: ["consultarCita"],
+  texts: ["Consultar cita"],
+};
+const REVIEW_SUBMIT: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Confirmar cita", "Confirmar"],
+  names: ["confirmarCita", "submitAppointment", "btnConfirmar"],
+  ids: ["confirmarCita", "submitAppointment", "btnConfirmar"],
+  texts: ["Confirmar cita", "Confirmar"],
+};
+const CONFIRMED_CONTINUE: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Continuar", "Justificante", "Descargar justificante"],
+  names: ["continuar", "justificante"],
+  ids: ["continuar", "justificante"],
+  texts: ["Continuar", "Justificante", "Descargar justificante"],
+};
+const ACCESS_WITHOUT_CLAVE: SemanticControlSpec = {
+  texts: [
+    "Presentación sin Cl@ve",
+    "Presentación sin Clave",
+    "Sin certificado",
+    "Acceso sin certificado",
+  ],
+  textSelector: "p, button, a[role=button], [role=button]",
+};
+
+type HandlerDefinition = {
+  readonly state: PageState;
+  readonly capability: Parameters<typeof hasCapability>[1];
+  readonly execute: (context: HandlerContext) => Promise<HandlerResult>;
+  readonly precondition: (context: HandlerContext) => Promise<boolean>;
+  readonly postStates: readonly PageState[];
+};
+
+function procedureMatchesConfigured(
+  observedProcedure: string,
+  configuredProcedure: string,
+): boolean {
+  const observed = normalizeText(observedProcedure);
+  const configured = normalizeText(configuredProcedure);
+  if (observed.length === 0 || configured.length === 0) return false;
+  if (observed === configured) return true;
+  const isHuellas = (value: string) =>
+    value === "huellas" || /\btoma de huellas?\b/.test(value);
+  return isHuellas(observed) && isHuellas(configured);
+}
+
+class TomaActionHandler implements VerifiedPageHandler {
+  public readonly id: string;
+
+  public constructor(
+    private readonly definition: HandlerDefinition,
+    private readonly configuredProcedure: string,
+  ) {
+    this.id = `toma-de-huellas:${definition.state.toLocaleLowerCase("en")}`;
+  }
+
+  public supports(context: HandlerContext): boolean {
+    return (
+      context.state === this.definition.state &&
+      hasCapability(context.capabilities, this.definition.capability) &&
+      procedureMatchesConfigured(context.procedure, this.configuredProcedure)
+    );
+  }
+
+  public verifyPrecondition(context: HandlerContext): Promise<boolean> {
+    return this.definition.precondition(context);
+  }
+
+  public execute(context: HandlerContext): Promise<HandlerResult> {
+    return this.definition.execute(context);
+  }
+
+  public async verifyPostcondition(
+    context: HandlerPostconditionContext,
+  ): Promise<boolean> {
+    if (!context.result.changed) return false;
+    if (
+      context.afterState === PageState.NO_SLOTS ||
+      context.afterState === PageState.INTERACTION_GATE
+    ) {
+      return true;
+    }
+    return this.definition.postStates.includes(context.afterState);
+  }
+}
+
+type PerformBrowserAction = <T>(
+  action: () => Promise<T>,
+  kind: BrowserActionKind,
+  target?: Locator,
+) => Promise<T>;
+
+async function click(
+  perform: PerformBrowserAction,
+  locator: Locator,
+  marker: string,
+): Promise<HandlerResult> {
+  await perform(
+    () => locator.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+    "click",
+    locator,
+  );
+  return { changed: true, marker };
+}
+
+async function optionalSelect(
+  dependencies: TomaDeHuellasHandlerDependencies,
+  spec: SemanticControlSpec,
+  targets: readonly string[],
+  allowFirst: boolean,
+  perform: PerformBrowserAction,
+): Promise<boolean> {
+  const select = await findSemanticControl(dependencies.page, spec);
+  if (!select) return false;
+  await perform(
+    () => selectOptionBySemanticTarget(select, targets, allowFirst),
+    "select",
+    select,
+  );
+  return true;
+}
+
+async function visibleEmailControlCount(page: Page): Promise<number> {
+  const controls = page.locator("input:not([type=hidden]), textarea");
+  let count = 0;
+  for (let index = 0; index < await controls.count(); index += 1) {
+    const control = controls.nth(index);
+    if (!(await control.isVisible())) continue;
+    const description = await control.evaluate((element) => {
+      const field = element as HTMLInputElement | HTMLTextAreaElement;
+      const labelled = Array.from(field.labels ?? []).map(
+        (label) => label.textContent ?? "",
+      );
+      return [
+        element.getAttribute("type") ?? "",
+        element.getAttribute("name") ?? "",
+        element.id,
+        element.getAttribute("aria-label") ?? "",
+        element.getAttribute("placeholder") ?? "",
+        ...labelled,
+      ].join(" ");
+    });
+    const normalized = normalizeText(description);
+    if (normalized.includes("email") || normalized.includes("correo")) count += 1;
+  }
+  return count;
+}
+
+async function canResolveContactControls(page: Page): Promise<boolean> {
+  if (!(await canResolveControls(page, [EMAIL, PHONE, NEXT]))) return false;
+  if (await visibleEmailControlCount(page) <= 1) return true;
+  return (await findSemanticControl(page, EMAIL_REPEAT)) !== null;
+}
+
+async function findProcedureOffice(page: Page): Promise<Locator | null> {
+  return await findSemanticControl(page, OFFICE) ??
+    await findUniqueSelectByContext(page, [
+      "oficina",
+      "seleccione oficina",
+      "selecciona oficina",
+      "sede",
+    ]);
+}
+
+async function selectProcedureOfficeIfPresent(
+  page: Page,
+  bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
+  perform: PerformBrowserAction,
+): Promise<boolean> {
+  const office = await findProcedureOffice(page);
+  if (!office) return false;
+  await selectOffice(office, bookingCase, perform);
+  return true;
+}
+
+async function selectOffice(
+  office: Locator,
+  bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
+  perform: PerformBrowserAction,
+  allowRandomConcreteFallback = false,
+  randomOfficeIndex: TomaDeHuellasHandlerDependencies["randomOfficeIndex"] = undefined,
+): Promise<void> {
+  if (bookingCase.acceptableOffices.length === 0) {
+    await perform(
+      () => allowRandomConcreteFallback
+        ? selectAnyOfficeOrRandomUsableOption(office, randomOfficeIndex)
+        : selectAnyOfficeOption(office),
+      "select",
+      office,
+    );
+    return;
+  }
+  await perform(
+    () => selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
+    "select",
+    office,
+  );
+}
+
+function allowedAfter(...states: PageState[]): readonly PageState[] {
+  return states;
+}
+
+export function createTomaDeHuellasHandlers(
+  dependencies: TomaDeHuellasHandlerDependencies,
+): readonly VerifiedPageHandler[] {
+  const { page, bookingCase } = dependencies;
+  const actions = dependencies.actionSequence ?? new BrowserActionSequence({
+    delayMs: dependencies.actionDelayMs ?? 0,
+    ...(dependencies.actionSleep === undefined
+      ? {}
+      : { sleep: dependencies.actionSleep }),
+  });
+  const perform: PerformBrowserAction = (action, kind, target) =>
+    target === undefined
+      ? actions.perform(page, action, kind)
+      : actions.performAt(
+          page,
+          target,
+          action,
+          kind as Exclude<BrowserActionKind, "goto" | "custom">,
+        );
+  const definitions: HandlerDefinition[] = [
+    {
+      state: PageState.PROVINCE,
+      capability: "provinceSelection",
+      precondition: async (context) => {
+        const required: SemanticControlSpec[] = [PROVINCE, ACCEPT];
+        if (hasCapability(context.capabilities, "procedureGroup")) {
+          required.push(PROCEDURE_GROUP);
+        }
+        if (!(await canResolveControls(page, required))) return false;
+        return !hasCapability(context.capabilities, "officeSelection") ||
+          (await findProcedureOffice(page)) !== null;
+      },
+      execute: async () => {
+        const province = await requireSemanticControl(page, PROVINCE, "province");
+        await perform(
+          () => selectOptionBySemanticTarget(
+              province,
+              [bookingCase.provincePreference],
+            ),
+          "select",
+          province,
+        );
+
+        // The live entry page can be a composite form. Fill its optional
+        // controls in visual dependency order, but submit the form only once.
+        const officeSelected = await selectProcedureOfficeIfPresent(
+          page,
+          bookingCase,
+          perform,
+        );
+        await optionalSelect(
+          dependencies,
+          PROCEDURE_GROUP,
+          ["POLICÍA", bookingCase.procedure],
+          true,
+          perform,
+        );
+        const procedure =
+          await waitForUniqueSelectContainingTarget(
+            page,
+            bookingProcedureTargets(bookingCase),
+            officeSelected ? 3_000 : 0,
+          ) ??
+          await findSemanticControl(page, PROCEDURE);
+        if (procedure) {
+          await perform(
+            () => selectOptionBySemanticTarget(
+                procedure,
+                bookingProcedureTargets(bookingCase),
+              ),
+            "select",
+            procedure,
+          );
+        }
+        return click(
+          perform,
+          await requireSemanticControl(page, ACCEPT, "entry submit"),
+          "entry-selection-complete",
+        );
+      },
+      postStates: allowedAfter(PageState.PROCEDURE, PageState.INFORMATION),
+    },
+    {
+      state: PageState.PROCEDURE,
+      capability: "subProcedure",
+      precondition: async () =>
+        await canResolveControls(page, [ACCEPT]) &&
+        ((await findUniqueSelectContainingTarget(
+          page,
+          bookingProcedureTargets(bookingCase),
+        )) !== null || (await findProcedureOffice(page)) !== null),
+      execute: async () => {
+        const officeSelected = await selectProcedureOfficeIfPresent(
+          page,
+          bookingCase,
+          perform,
+        );
+        const procedure = await waitForUniqueSelectContainingTarget(
+          page,
+          bookingProcedureTargets(bookingCase),
+          officeSelected ? 3_000 : 0,
+        );
+        if (!procedure) throw new Error("required control not found: procedure");
+        await perform(
+          () => selectOptionBySemanticTarget(
+              procedure,
+              bookingProcedureTargets(bookingCase),
+            ),
+          "select",
+          procedure,
+        );
+        return click(
+          perform,
+          await requireSemanticControl(page, ACCEPT, "procedure submit"),
+          "procedure-selected",
+        );
+      },
+      postStates: allowedAfter(
+        PageState.INFORMATION,
+        PageState.ACCESS_BRANCH,
+        PageState.IDENTITY,
+        PageState.NO_SLOTS,
+      ),
+    },
+    {
+      state: PageState.INFORMATION,
+      capability: "informationPage",
+      precondition: async () =>
+        await canResolveControls(page, [ENTER]) ||
+        await canResolveControls(page, [ACCESS_WITHOUT_CLAVE]),
+      execute: async () => {
+        const control = await waitForPreferredSemanticControl(
+          page,
+          ACCESS_WITHOUT_CLAVE,
+          ENTER,
+          "information continue",
+          3_000,
+        );
+        return click(perform, control, "information-accepted");
+      },
+      postStates: allowedAfter(PageState.ACCESS_BRANCH, PageState.IDENTITY),
+    },
+    {
+      state: PageState.ACCESS_BRANCH,
+      capability: "accessMethod",
+      precondition: async () => canResolveControls(page, [ACCESS_WITHOUT_CLAVE]),
+      execute: async () =>
+        click(
+          perform,
+          await requireSemanticControl(
+            page,
+            ACCESS_WITHOUT_CLAVE,
+            "access branch",
+          ),
+          "access-branch-selected",
+        ),
+      postStates: allowedAfter(PageState.IDENTITY),
+    },
+    {
+      state: PageState.IDENTITY,
+      capability: "identityFields",
+      precondition: async () =>
+        canResolveControls(page, [DOCUMENT_NUMBER, FULL_NAME, ACCEPT]),
+      execute: async () => {
+        const documentType = await findSemanticControl(page, DOCUMENT_TYPE);
+        if (documentType) {
+          await perform(
+            () => selectOptionBySemanticTarget(
+                documentType,
+                [bookingCase.documentType],
+                false,
+              ),
+            "select",
+            documentType,
+          );
+        }
+        const documentNumber = await requireSemanticControl(
+          page,
+          DOCUMENT_NUMBER,
+          "document number",
+        );
+        await actions.fill(page, documentNumber, bookingCase.documentNumber);
+        const fullName = await requireSemanticControl(page, FULL_NAME, "full name");
+        await actions.fill(page, fullName, bookingCase.fullName);
+        const nationality = await findSemanticControl(page, NATIONALITY);
+        if (nationality) {
+          await perform(
+            () => selectOptionBySemanticTarget(
+                nationality,
+                [bookingCase.nationality],
+                bookingCase.nationality.trim().length === 0,
+              ),
+            "select",
+            nationality,
+          );
+        }
+        return click(
+          perform,
+          await requireSemanticControl(page, ACCEPT, "identity submit"),
+          "identity-entered",
+        );
+      },
+      postStates: allowedAfter(PageState.OPTIONS),
+    },
+    {
+      state: PageState.OPTIONS,
+      capability: "actionMenu",
+      precondition: async () =>
+        canResolveControls(
+          page,
+          [
+            bookingCase.appointmentIntent === AppointmentIntent.CREATE_NEW
+              ? REQUEST_APPOINTMENT
+              : CONSULT_APPOINTMENT,
+          ],
+        ),
+      execute: async () => {
+        const recovery =
+          bookingCase.appointmentIntent === AppointmentIntent.RECOVER_EXISTING;
+        return click(
+          perform,
+          await requireSemanticControl(
+            page,
+            recovery ? CONSULT_APPOINTMENT : REQUEST_APPOINTMENT,
+            recovery ? "consult appointment" : "request appointment",
+          ),
+          recovery ? "existing-appointment-requested" : "new-appointment-requested",
+        );
+      },
+      postStates: allowedAfter(
+        PageState.OFFICE,
+        PageState.IDENTITY,
+        PageState.CONFIRMED,
+        PageState.RECEIPT,
+      ),
+    },
+    {
+      state: PageState.OFFICE,
+      capability: "officeSelection",
+      precondition: async () => canResolveControls(page, [OFFICE, NEXT]),
+      execute: async () => {
+        const office = await requireSemanticControl(page, OFFICE, "office");
+        await selectOffice(
+          office,
+          bookingCase,
+          perform,
+          true,
+          dependencies.randomOfficeIndex,
+        );
+        return click(
+          perform,
+          await requireSemanticControl(page, NEXT, "office continue"),
+          "office-selected",
+        );
+      },
+      postStates: allowedAfter(PageState.CONTACT, PageState.SLOT),
+    },
+    {
+      state: PageState.CONTACT,
+      capability: "contactFields",
+      precondition: async () => canResolveContactControls(page),
+      execute: async () => {
+        const email = await requireSemanticControl(page, EMAIL, "email");
+        await actions.fill(page, email, bookingCase.email);
+        const emailRepeat = await findSemanticControl(page, EMAIL_REPEAT);
+        if (emailRepeat) await actions.fill(page, emailRepeat, bookingCase.email);
+        else if (await visibleEmailControlCount(page) > 1) {
+          throw new Error("required control not found: repeated email");
+        }
+        const phone = await requireSemanticControl(page, PHONE, "phone");
+        await actions.fill(page, phone, bookingCase.phone);
+        return click(
+          perform,
+          await requireSemanticControl(page, NEXT, "contact continue"),
+          "contact-entered",
+        );
+      },
+      postStates: allowedAfter(PageState.SLOT),
+    },
+    {
+      state: PageState.SLOT,
+      capability: "slotList",
+      precondition: async () =>
+        canResolveControls(page, [
+          { role: "radio" },
+          NEXT,
+      ]),
+      execute: async () => {
+        const slot = await chooseSlot(page.getByRole("radio"), bookingCase);
+        await perform(
+          async () => {
+            if (!(await slot.isChecked())) {
+              await slot.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS });
+            }
+            if (!(await slot.isChecked())) {
+              throw new Error("radio input did not commit the intended choice");
+            }
+          },
+          "check",
+          slot,
+        );
+        // Deliberately retain only a constant run-local marker, never a live
+        // slot value/token that could be replayed by another run.
+        dependencies.selectedSlot.remember("selected-in-this-run");
+        return click(
+          perform,
+          await requireSemanticControl(page, NEXT, "slot continue"),
+          "slot-selected",
+        );
+      },
+      postStates: allowedAfter(PageState.REVIEW),
+    },
+    {
+      state: PageState.REVIEW,
+      capability: "reviewSummary",
+      precondition: async () => {
+        if (bookingCase.appointmentIntent !== AppointmentIntent.CREATE_NEW) {
+          return false;
+        }
+        const binding = dependencies.finalSubmitDispatcher.binding;
+        if (binding.caseId !== bookingCase.caseId || binding.runId !== dependencies.runId) {
+          return false;
+        }
+        return canResolveControls(page, [REVIEW_SUBMIT]);
+      },
+      execute: async () => {
+        if (bookingCase.appointmentIntent === AppointmentIntent.RECOVER_EXISTING) {
+          throw new Error("RECOVER_EXISTING must never execute review submit");
+        }
+        const submit = await requireSemanticControl(
+          page,
+          REVIEW_SUBMIT,
+          "final submit",
+        );
+        await dependencies.finalSubmitDispatcher.dispatch({
+          bookingCaseId: bookingCase.caseId,
+          operation: bookingCase.appointmentIntent,
+          perform: async () => perform(
+            () => submit.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+            "click",
+            submit,
+          ),
+        });
+        return { changed: true, marker: "final-submit-dispatched" };
+      },
+      postStates: allowedAfter(PageState.CONFIRMED, PageState.RECEIPT),
+    },
+    {
+      state: PageState.CONFIRMED,
+      capability: "successNumber",
+      precondition: async () => canResolveControls(page, [CONFIRMED_CONTINUE]),
+      execute: async () =>
+        click(
+          perform,
+          await requireSemanticControl(
+            page,
+            CONFIRMED_CONTINUE,
+            "confirmation continue",
+          ),
+          "confirmation-observed",
+        ),
+      postStates: allowedAfter(PageState.RECEIPT),
+    },
+  ];
+
+  return definitions.map(
+    (definition) => new TomaActionHandler(definition, bookingCase.procedure),
+  );
+}
+
+async function chooseSlot(
+  locator: Locator,
+  bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
+): Promise<Locator> {
+  const count = await locator.count();
+  if (count === 0) throw new Error("no selectable slots were found");
+  if (
+    bookingCase.acceptableDates.length === 0 &&
+    bookingCase.acceptableTimeRanges.length === 0
+  ) {
+    return locator.first();
+  }
+
+  for (let index = 0; index < count; index += 1) {
+    const radio = locator.nth(index);
+    const label = await radio.evaluate((element) => {
+      const id = element.id;
+      const explicit = id
+        ? document.querySelector(`label[for=${JSON.stringify(id)}]`)
+        : null;
+      return (
+        explicit?.textContent ?? element.closest("label")?.textContent ?? ""
+      ).replace(/\s+/g, " ").trim();
+    });
+    if (slotMatches(label, bookingCase.acceptableDates, bookingCase.acceptableTimeRanges)) {
+      return radio;
+    }
+  }
+  throw new Error("no slot satisfies the booking case preferences");
+}
+
+function slotMatches(
+  label: string,
+  dates: readonly string[],
+  ranges: readonly { readonly start: string; readonly end: string }[],
+): boolean {
+  const dateMatches = dates.length === 0 || dates.some((date) => {
+    const [year, month, day] = date.split("-");
+    return (
+      label.includes(date) ||
+      (year !== undefined && month !== undefined && day !== undefined &&
+        label.includes(`${day}/${month}/${year}`))
+    );
+  });
+  const time = label.match(/\b([01]\d|2[0-3]):[0-5]\d\b/)?.[0];
+  const timeMatches = ranges.length === 0 ||
+    (time !== undefined && ranges.some(({ start, end }) => time >= start && time < end));
+  return dateMatches && timeMatches;
+}

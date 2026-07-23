@@ -1,0 +1,360 @@
+import { createHash } from "node:crypto";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import {
+  TomaDeHuellasAdapter,
+  createDomConfirmationProvider,
+  type AdapterDurabilityRuntime,
+} from "../adapters/index.js";
+import {
+  CommitReconciler,
+  sanitizeBaseline,
+} from "../booking/index.js";
+import {
+  LiveAppointmentNavigator,
+  LiveNavigationError,
+} from "../browser/index.js";
+import {
+  BookingCaseStatus,
+  ConfirmationSource,
+  ReceiptStatus,
+  type BookingCase,
+} from "../domain/index.js";
+import { ReceiptRecoveryTask, SqliteReceiptTaskStore } from "../receipt/index.js";
+import {
+  BrowserActionSequence,
+  LIVE_BROWSER_ACTION_DELAY_MS,
+  LIVE_BROWSER_ACTION_JITTER_MS,
+  LIVE_BROWSER_INITIAL_DWELL_MS,
+  type BrowserActionSleep,
+} from "../runtime/index.js";
+import { JsonlPageChangeMonitor } from "../observability/index.js";
+import { EncryptedJsonStore } from "../security/encrypted-json-store.js";
+import {
+  SqliteBookingCaseRepository,
+  SqliteBookingRunRepository,
+} from "../storage/index.js";
+import type {
+  ProductionRuntimeAdapterFactoryInput,
+  ProductionRuntimeSiteDependencies,
+} from "./production-runtime.js";
+import {
+  ProductionNoSlotsError,
+  ProductionSiteActionRequiredError,
+} from "./production-runner.js";
+
+export interface DefaultLiveSiteOptions {
+  readonly publicEntryUrl: string;
+  readonly workspaceRoot: string;
+  readonly receiptDirectory: string;
+  readonly clock: () => Date;
+  readonly cases: SqliteBookingCaseRepository;
+  readonly runs: SqliteBookingRunRepository;
+  readonly receipts: SqliteReceiptTaskStore;
+  readonly receiptEncryptionKey: Buffer;
+  readonly actionDelayMs?: number;
+  readonly actionSleep?: BrowserActionSleep;
+}
+
+interface ActiveReceiptPage {
+  readonly session: ProductionRuntimeAdapterFactoryInput["session"];
+  readonly bookingCase: BookingCase;
+  readonly runId: string;
+}
+
+function clockReading(clock: () => Date): { readonly now: number; readonly iso: string } {
+  const value = clock();
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw new ProductionSiteActionRequiredError();
+  }
+  const now = value.getTime();
+  return { now, iso: value.toISOString() };
+}
+
+function activeReceiptKey(caseId: string, locator: string): string {
+  return `${caseId}\u0000${locator}`;
+}
+
+function opaqueReceiptDestination(directory: string, caseId: string): string {
+  const name = createHash("sha256")
+    .update(caseId, "utf8")
+    .digest("hex");
+  return pathToFileURL(join(directory, `${name}.receipt.enc.json`)).href;
+}
+
+function requireConfirmedCase(
+  bookingCase: BookingCase | null,
+  expectedCaseId: string,
+): BookingCase {
+  if (
+    bookingCase === null ||
+    bookingCase.caseId !== expectedCaseId ||
+    bookingCase.status !== BookingCaseStatus.CONFIRMED ||
+    bookingCase.confirmation === null
+  ) {
+    throw new ProductionSiteActionRequiredError();
+  }
+  return bookingCase;
+}
+
+function requireSubmittedCase(
+  bookingCase: BookingCase | null,
+  input: ProductionRuntimeAdapterFactoryInput,
+): BookingCase {
+  if (
+    bookingCase === null ||
+    bookingCase.caseId !== input.bookingCase.caseId ||
+    bookingCase.submission.count !== 1 ||
+    bookingCase.submission.dispatchedByRunId !== input.fence.runId
+  ) {
+    throw new ProductionSiteActionRequiredError();
+  }
+  return bookingCase;
+}
+
+/**
+ * Concrete production composition for the known appointment flow. All browser
+ * actions remain run-bound; only the receipt task is allowed to persist its
+ * own fenced status bridge after confirmation has been committed.
+ */
+export function createDefaultLiveSiteDependencies(
+  options: DefaultLiveSiteOptions,
+): ProductionRuntimeSiteDependencies {
+  const actionDelayMs = options.actionDelayMs ?? LIVE_BROWSER_ACTION_DELAY_MS;
+  const actionSequence = new BrowserActionSequence({
+    delayMs: actionDelayMs,
+    jitterMs: options.actionSleep ? 0 : LIVE_BROWSER_ACTION_JITTER_MS,
+    initialDwellMs: options.actionSleep ? 0 : LIVE_BROWSER_INITIAL_DWELL_MS,
+    ...(options.actionSleep ? { sleep: options.actionSleep } : {}),
+  });
+  const navigator = new LiveAppointmentNavigator({
+    publicEntryUrl: options.publicEntryUrl,
+    actionSequence,
+    clock: options.clock,
+  });
+  const activeReceiptPages = new Map<string, ActiveReceiptPage>();
+  const receiptStore = new EncryptedJsonStore(options.receiptEncryptionKey);
+  const receiptRecoveryTask = new ReceiptRecoveryTask({
+    store: options.receipts,
+    // The task always prefers downloaderFor. Keep this narrow fallback so the
+    // receipt task can retain its stable dependency contract.
+    downloader: async () => {
+      throw new ProductionSiteActionRequiredError();
+    },
+    downloaderFor: async ({ caseId, locator }) => {
+      const key = activeReceiptKey(caseId, locator);
+      const active = activeReceiptPages.get(key);
+      if (!active) throw new ProductionSiteActionRequiredError();
+      try {
+        return await navigator.fetchReceipt({
+          session: active.session,
+          bookingCase: active.bookingCase,
+          runId: active.runId,
+          locator,
+        });
+      } finally {
+        activeReceiptPages.delete(key);
+      }
+    },
+    encryptedStore: receiptStore,
+    destinationFor: (caseId) => opaqueReceiptDestination(
+      options.receiptDirectory,
+      caseId,
+    ),
+    workspaceRoot: options.workspaceRoot,
+    updateConfirmationStatus: async (update) => {
+      await options.receipts.persistBookingCaseReceipt({
+        fence: update.fence,
+        status: update.status,
+        receiptRef: update.receiptRef,
+        updatedAt: update.updatedAt,
+        now: Date.parse(update.updatedAt),
+      });
+    },
+    clock: options.clock,
+  });
+
+  const adapterFactory = (
+    input: ProductionRuntimeAdapterFactoryInput,
+  ) => {
+    const confirmationProvider = createDomConfirmationProvider({
+      metadata: () => ({
+        source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+        confirmedAt: clockReading(options.clock).iso,
+      }),
+      proof: async ({ confirmation }) => {
+        const durableCase = requireSubmittedCase(
+          await options.cases.get(input.bookingCase.caseId),
+          input,
+        );
+        const candidate = {
+          locator: confirmation.locator,
+          documentType: durableCase.documentType,
+          documentNumber: durableCase.documentNumber,
+          procedure: confirmation.procedure,
+          office: confirmation.office,
+          date: confirmation.date,
+          time: confirmation.time,
+        };
+        const decision = new CommitReconciler().reconcile({
+          bookingCase: durableCase,
+          baseline: input.baseline,
+          current: [candidate],
+          queryAuthoritative: true,
+          originalSlotStillValid: true,
+        });
+        if (decision.kind !== "CONFIRMED") {
+          throw new ProductionSiteActionRequiredError();
+        }
+        return { baselineHash: input.baselineHash, decision };
+      },
+    });
+    return new TomaDeHuellasAdapter({
+      session: input.session,
+      bookingCase: input.bookingCase,
+      finalSubmitDispatcher: input.finalSubmitDispatcher,
+      actionSequence,
+      durability: input.durability as AdapterDurabilityRuntime,
+      interactionProvider: input.interactionProvider,
+      confirmationProvider,
+      pageChangeObserver: new JsonlPageChangeMonitor({
+        outputDirectory: resolve(options.workspaceRoot, "reports", "page-changes"),
+        caseId: input.bookingCase.caseId,
+        runId: input.fence.runId,
+      }),
+    });
+  };
+
+  return {
+    navigate: async ({ bookingCase, session }) => {
+      try {
+        await navigator.navigateToOptions({
+          session,
+          bookingCase,
+          runId: session.binding.runId,
+        });
+      } catch (error) {
+        if (error instanceof LiveNavigationError && error.code === "NO_SLOTS") {
+          throw new ProductionNoSlotsError();
+        }
+        throw new ProductionSiteActionRequiredError();
+      }
+    },
+    authoritativeLookup: async ({ bookingCase, session, runId }) => {
+      try {
+        const result = await navigator.queryAuthoritativeFromOptions({
+          session: session as ProductionRuntimeAdapterFactoryInput["session"],
+          bookingCase,
+          runId,
+        });
+        if (result.kind !== "AUTHORITATIVE") {
+          throw new ProductionSiteActionRequiredError();
+        }
+        return {
+          checkedAt: result.proof.checkedAt,
+          candidates: structuredClone(result.proof.candidates),
+        };
+      } catch (error) {
+        if (error instanceof ProductionSiteActionRequiredError) throw error;
+        throw new ProductionSiteActionRequiredError();
+      }
+    },
+    adapterFactory,
+    reconcilePendingCommit: async (input) => {
+      const durableCase = await options.cases.get(input.bookingCase.caseId);
+      if (
+        durableCase === null ||
+        durableCase.submission.count !== 1 ||
+        durableCase.submission.dispatchedByRunId !== input.previousRunId
+      ) {
+        throw new ProductionSiteActionRequiredError();
+      }
+      const attempt = await options.runs.getAttempt(input.attemptId);
+      if (
+        attempt === null ||
+        attempt.caseId !== durableCase.caseId ||
+        attempt.runId !== input.previousRunId
+      ) {
+        throw new ProductionSiteActionRequiredError();
+      }
+      let postSubmit;
+      try {
+        postSubmit = await navigator.reconcilePostSubmit({
+          session: input.session as ProductionRuntimeAdapterFactoryInput["session"],
+          bookingCase: durableCase,
+          runId: input.currentRunId,
+          baseline: sanitizeBaseline([], durableCase.updatedAt),
+        });
+      } catch {
+        throw new ProductionSiteActionRequiredError();
+      }
+      if (postSubmit.decision.kind === "SLOT_LOST") {
+        return { kind: "SLOT_LOST" as const };
+      }
+      if (postSubmit.decision.kind !== "CONFIRMED") {
+        return { kind: "UNKNOWN" as const };
+      }
+      const confirmedAt = postSubmit.proof.checkedAt;
+      await options.runs.commitReconciledConfirmation({
+        fence: input.fence,
+        previousRunId: input.previousRunId,
+        attemptId: input.attemptId,
+        result: {
+          confirmation: {
+            locator: postSubmit.decision.candidate.locator,
+            procedure: postSubmit.decision.candidate.procedure,
+            office: postSubmit.decision.candidate.office,
+            date: postSubmit.decision.candidate.date,
+            time: postSubmit.decision.candidate.time,
+            source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+            confirmedAt,
+          },
+          proof: {
+            baselineHash: attempt.baselineHash,
+            decision: postSubmit.decision,
+          },
+        },
+        now: input.now,
+      });
+      return {
+        kind: "CONFIRMED" as const,
+        receipt: {
+          caseId: durableCase.caseId,
+          locator: postSubmit.decision.locator,
+          receiptStatus: ReceiptStatus.PENDING,
+        },
+      };
+    },
+    receiptInputFor: async ({ bookingCaseId, fence, runId, session }) => {
+      if (
+        fence.bookingCaseId !== bookingCaseId ||
+        fence.runId !== runId ||
+        session.binding.caseId !== bookingCaseId ||
+        session.binding.runId !== runId
+      ) {
+        throw new ProductionSiteActionRequiredError();
+      }
+      const bookingCase = requireConfirmedCase(
+        await options.cases.get(bookingCaseId),
+        bookingCaseId,
+      );
+      const locator = bookingCase.confirmation!.confirmationId;
+      activeReceiptPages.set(activeReceiptKey(bookingCaseId, locator), {
+        session: session as ProductionRuntimeAdapterFactoryInput["session"],
+        bookingCase,
+        runId,
+      });
+      return {
+        caseId: bookingCaseId,
+        locator,
+        receiptStatus: bookingCase.receipt.status,
+      };
+    },
+    receiptRecoveryTask,
+  };
+}
+
+export function resolveDefaultReceiptDirectory(dataPath: string): string {
+  return resolve(dirname(dataPath), "receipts");
+}

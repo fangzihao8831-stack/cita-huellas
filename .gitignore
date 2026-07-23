@@ -1,0 +1,17 @@
+node_modules/
+.agents/
+.codex/
+AGENTS.md
+proxies.local.txt
+applicant.local.json
+.env
+.env.*
+!.env.example
+*.local.*
+coverage/
+playwright-report/
+test-results/
+dist/
+reports/
+.playwright-mcp/
+*.log

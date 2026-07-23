@@ -1,0 +1,131 @@
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  BrowserContextBindingError,
+  bindPreloadedRunContext,
+  bindFreshRunContext,
+  bindFreshRunContextWithBlankPage,
+} from "../../src/runtime/index.js";
+
+function fakeContext() {
+  return {
+    pages: vi.fn(() => []),
+    newPage: vi.fn(async () => ({ id: "page" })),
+    clearCookies: vi.fn(async () => undefined),
+    storageState: vi.fn(async () => ({ cookies: [], origins: [] })),
+    close: vi.fn(async () => undefined),
+  };
+}
+
+describe("run-bound BrowserContext", () => {
+  it("binds one context to exactly one caseId + runId and keeps slot state local", async () => {
+    const context = fakeContext();
+    const session = await bindFreshRunContext(context as never, {
+      caseId: "case-1",
+      runId: "run-1",
+    });
+
+    expect(session.binding).toEqual({ caseId: "case-1", runId: "run-1" });
+    session.rememberSelectedSlot("slot-local-only");
+    expect(session.selectedSlot).toBe("slot-local-only");
+    expect(await session.page()).toEqual({ id: "page" });
+    expect(await session.page()).toEqual({ id: "page" });
+    expect(context.newPage).toHaveBeenCalledTimes(1);
+
+    expect(() => session.assertBinding("case-1", "run-other")).toThrow(
+      BrowserContextBindingError,
+    );
+    await expect(
+      bindFreshRunContext(context as never, {
+        caseId: "case-2",
+        runId: "run-2",
+      }),
+    ).rejects.toBeInstanceOf(BrowserContextBindingError);
+
+    await session.close();
+    expect(session.selectedSlot).toBeNull();
+    expect(context.clearCookies).toHaveBeenCalledTimes(1);
+    expect(context.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a context that already contains pages because it may carry run state", async () => {
+    const context = fakeContext();
+    context.pages.mockReturnValue([{ id: "existing" }] as never);
+
+    await expect(
+      bindFreshRunContext(context as never, {
+        caseId: "case-1",
+        runId: "run-1",
+      }),
+    ).rejects.toThrow(/fresh/i);
+  });
+
+  it("explicitly adopts one empty about:blank page without creating another", async () => {
+    const context = fakeContext();
+    const page = { url: vi.fn(() => "about:blank") };
+    context.pages.mockReturnValue([page] as never);
+
+    const session = await bindFreshRunContextWithBlankPage(
+      context as never,
+      { caseId: "case-blank", runId: "run-blank" },
+      page as never,
+    );
+
+    expect(await session.page()).toBe(page);
+    expect(context.newPage).not.toHaveBeenCalled();
+    await session.close();
+  });
+
+  it("adopts one preloaded public entry with state limited to that site", async () => {
+    const context = fakeContext();
+    const page = { url: vi.fn(() => "https://entry.example.test/start") };
+    context.pages.mockReturnValue([page] as never);
+    context.storageState.mockResolvedValue({
+      cookies: [{ domain: ".example.test", name: "session", value: "opaque" }],
+      origins: [{ origin: "https://entry.example.test", localStorage: [] }],
+    } as never);
+
+    const session = await bindPreloadedRunContext(
+      context as never,
+      { caseId: "case-preloaded", runId: "run-preloaded" },
+      page as never,
+      "https://entry.example.test/start",
+    );
+
+    expect(await session.page()).toBe(page);
+    expect(context.newPage).not.toHaveBeenCalled();
+    await session.close();
+  });
+
+  it("rejects foreign state on a preloaded public entry", async () => {
+    const context = fakeContext();
+    const page = { url: vi.fn(() => "https://entry.example.test/start") };
+    context.pages.mockReturnValue([page] as never);
+    context.storageState.mockResolvedValue({
+      cookies: [{ domain: "foreign.test", name: "session", value: "opaque" }],
+      origins: [],
+    } as never);
+
+    await expect(bindPreloadedRunContext(
+      context as never,
+      { caseId: "case-preloaded", runId: "run-preloaded" },
+      page as never,
+      "https://entry.example.test/start",
+    )).rejects.toThrow(/only for its expected public entry/i);
+  });
+
+  it("rejects cookies or origin storage inherited from another run", async () => {
+    const context = fakeContext();
+    context.storageState.mockResolvedValue({
+      cookies: [{ name: "session", value: "old" }],
+      origins: [],
+    } as never);
+
+    await expect(
+      bindFreshRunContext(context as never, {
+        caseId: "case-1",
+        runId: "run-1",
+      }),
+    ).rejects.toThrow(/without cookies or origin storage/i);
+  });
+});

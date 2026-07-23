@@ -1,0 +1,33 @@
+{
+  "fixtureVersion": 1,
+  "createdAt": "2026-07-20T12:00:00.000Z",
+  "policy": {
+    "rawFilesCopied": false,
+    "requestsReplayed": false,
+    "cookiesOrTokensRetained": false,
+    "personalDataRetained": false,
+    "slotOrHiddenValuesRetained": false
+  },
+  "sources": [
+    {
+      "label": "asturias.mp4",
+      "sha256": "417fc515931f507d49a08db324df9d25a0aaef2b16dd763f18f3fe5a784f29a3",
+      "usedFor": ["page-order-semantics"]
+    },
+    {
+      "label": "asturias success esp.har",
+      "sha256": "68064be1336925e0486d37f416c67c3a2663278ac2987e0e95f15f33b4381245",
+      "usedFor": ["confirmed-page-semantics", "receipt-page-semantics"]
+    },
+    {
+      "label": "icp.administracionelectronica.gob.es.har",
+      "sha256": "d2273d7d01a7ab08bc31076c7fedfbcc464ad0661f31939c21d37bf02778532f",
+      "usedFor": ["no-slots-page-semantics"]
+    },
+    {
+      "label": "not allow.har",
+      "sha256": "eefcbcd05b06b7ab1cfa523bc1760845188ccf78656bbbda7b1173afd08d5dc1",
+      "usedFor": ["connection-failure-classification"]
+    }
+  ]
+}
