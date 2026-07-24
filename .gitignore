@@ -1,4 +1,5 @@
 node_modules/
+.venv/
 .agents/
 .codex/
 AGENTS.md
@@ -15,3 +16,4 @@ dist/
 reports/
 .playwright-mcp/
 *.log
+*.pid

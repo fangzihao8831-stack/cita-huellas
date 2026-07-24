@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createDefaultProductionRuntime,
   DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
+  ProductionSiteActionRequiredError,
   resolveLiveBrowserLaunchOptions,
   deriveProductionSubkeys,
   resolveDefaultProductionDataPath,
@@ -553,7 +554,66 @@ describe("default production runtime", () => {
     expect(browser.close).toHaveBeenCalledOnce();
   });
 
-  it("supplies the default LiveAppointmentNavigator callbacks, baselines and resets CREATE_NEW, then runs the confirmed receipt callback", async () => {
+  it("retains the live page when a post-navigation check requires operator action", async () => {
+    const fixture = await runtimeFixture();
+    let browser: Browser;
+    const context = {
+      browser: vi.fn(() => browser),
+      pages: vi.fn(() => []),
+      storageState: vi.fn(async () => ({ cookies: [], origins: [] })),
+      newPage: vi.fn(async () => ({})),
+      setExtraHTTPHeaders: vi.fn(async () => undefined),
+      addInitScript: vi.fn(async () => undefined),
+      on: vi.fn(() => context),
+      clearCookies: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    } as unknown as BrowserContext;
+    const newContext = vi.fn(async () => context);
+    browser = {
+      browserType: vi.fn(() => ({ name: () => "chromium" })),
+      newContext,
+      close: vi.fn(async () => undefined),
+    } as unknown as Browser;
+    const site: ProductionRuntimeSiteDependencies = {
+      ...completeSiteDependencies(),
+      authoritativeLookup: vi.fn(async () => {
+        throw new ProductionSiteActionRequiredError();
+      }),
+    };
+    const runtime = await createDefaultProductionRuntime({
+      environment: fixture.environment,
+      workspaceRoot: process.cwd(),
+      dataPath: fixture.dataPath,
+      site,
+      launchBrowser: vi.fn(async () => browser),
+      clock: () => new Date(NOW),
+      runIdFactory: () => "run-retained-page",
+      workerIdFactory: () => "worker-retained-page",
+      attemptIdFactory: () => "attempt-retained-page",
+    });
+
+    await expect(runtime.run(
+      { outcome: null, bookingCase: bookingCase() },
+      fixture.environment,
+    )).resolves.toMatchObject({
+      kind: "RUN_RESULT",
+      result: {
+        outcome: RunOutcome.ACTION_REQUIRED,
+        reason: "SITE_ACTION_REQUIRED",
+        browserStarted: true,
+        submitted: false,
+        cleanup: { contextClosed: false, leaseReleased: true },
+      },
+    });
+    expect(context.close).not.toHaveBeenCalled();
+    expect(browser.close).not.toHaveBeenCalled();
+
+    await runtime.close();
+    expect(context.close).toHaveBeenCalledOnce();
+    expect(browser.close).toHaveBeenCalledOnce();
+  });
+
+  it("keeps CREATE_NEW on OPTIONS instead of opening the locator-only consultation page", async () => {
     const fixture = await createNavigatorFixture();
     const runtimeData = await runtimeFixture();
     const receiptRun = vi.fn(async () => ({
@@ -634,16 +694,16 @@ describe("default production runtime", () => {
       expect(launchBrowser).toHaveBeenCalledOnce();
       expect(adapterFactory).toHaveBeenCalledOnce();
       expect(resetSurface).toEqual({
-        pathname: "/icpplus/index.html",
-        provinceCount: 1,
+        pathname: "/options",
+        provinceCount: 0,
       });
       expect(fixture.counts).toEqual({
-        entry: 2,
+        entry: 1,
         procedure: 1,
         information: 1,
         identity: 1,
         options: 1,
-        consult: 1,
+        consult: 0,
       });
       expect(actionDelays.length).toBeGreaterThanOrEqual(4);
       expect(actionDelays.every((delay) => delay === 1_000)).toBe(true);

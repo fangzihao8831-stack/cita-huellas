@@ -35,10 +35,6 @@ export class InteractionEventSourceDataError extends Error {
   }
 }
 
-/**
- * A local, externally managed interaction event rendezvous. The event file is
- * treated solely as untrusted data and is never interpreted as instructions.
- */
 export class FileInteractionEventSource implements InteractionEventSource {
   private constructor(
     private readonly path: string,

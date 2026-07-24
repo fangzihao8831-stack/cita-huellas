@@ -177,6 +177,7 @@ test("off-screen controls are reached through gradual wheel steps before interac
             type,
             trusted: event.isTrusted,
             scrollY: window.scrollY,
+            at: performance.now(),
           });
         }, true);
       }
@@ -184,7 +185,11 @@ test("off-screen controls are reached through gradual wheel steps before interac
   `);
 
   const target = page.locator("#target");
-  const sequence = new BrowserActionSequence({ delayMs: 0 });
+  const sequence = new BrowserActionSequence({
+    delayMs: 0,
+    targetSettleMs: 300,
+    targetSettleJitterMs: 0,
+  });
   await sequence.performAt(
     page,
     target,
@@ -198,6 +203,7 @@ test("off-screen controls are reached through gradual wheel steps before interac
         type: string;
         trusted: boolean;
         scrollY: number;
+        at: number;
       }>;
     }).motionEvidence
   );
@@ -212,6 +218,7 @@ test("off-screen controls are reached through gradual wheel steps before interac
   expect(moves.length).toBeGreaterThan(3);
   expect(moves.every(({ trusted }) => trusted)).toBe(true);
   expect(click?.trusted).toBe(true);
+  expect(click!.at - wheels.at(-1)!.at).toBeGreaterThanOrEqual(350);
   expect(box).not.toBeNull();
   expect(box!.y + box!.height / 2).toBeGreaterThanOrEqual(32);
   expect(box!.y + box!.height / 2).toBeLessThanOrEqual(568);

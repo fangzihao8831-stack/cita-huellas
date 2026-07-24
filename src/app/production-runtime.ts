@@ -64,6 +64,7 @@ import {
 import {
   ProductionNoSlotsError,
   ProductionRunCoordinator,
+  ProductionSiteActionRequiredError,
   type ProductionRunCoordinatorDependencies,
   type ProductionRunResult,
 } from "./production-runner.js";
@@ -102,6 +103,7 @@ export interface ProductionRuntime {
     preparation: Extract<LivePreparation, { readonly outcome: null }>,
     environment: NodeJS.ProcessEnv,
   ): Promise<ProductionRuntimeExecution>;
+  waitUntilOperatorStops?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -284,6 +286,7 @@ class StaticProductionRuntime implements ProductionRuntime {
 class ComposedProductionRuntime implements ProductionRuntime {
   private browser: Browser | null = null;
   private browserPromise: Promise<Browser> | null = null;
+  private readonly retainedSessions = new Set<RunBoundBrowserContext>();
   private closed = false;
 
   public constructor(
@@ -387,6 +390,14 @@ class ComposedProductionRuntime implements ProductionRuntime {
           });
           return session;
         } catch (error) {
+          if (error instanceof ProductionSiteActionRequiredError) {
+            this.retainedSessions.add(session);
+            throw new ProductionSiteActionRequiredError(
+              true,
+              false,
+              error.errorKind,
+            );
+          }
           let contextClosed = false;
           try {
             await session.close();
@@ -451,23 +462,57 @@ class ComposedProductionRuntime implements ProductionRuntime {
       clock: this.clock,
       leaseTtlMs: this.leaseTtlMs,
       adapterLimits: this.adapterLimits,
-      transitionSiteActionRequired: async ({ fence, at, now }) => {
+      transitionSiteActionRequired: async ({ fence, at, now, errorKind }) => {
         await this.runs.transitionAdapterActionRequired({
           fence,
           at,
           now,
-          errorKind: ErrorKind.PAGE_CHANGED,
+          errorKind,
         });
+      },
+      retainSiteActionSession: async (session) => {
+        if (!(session instanceof RunBoundBrowserContext)) {
+          throw new Error("retained session must be run-bound");
+        }
+        this.retainedSessions.add(session);
       },
     });
     const result = await coordinator.run(environment as LiveEnvironment);
     return { kind: "RUN_RESULT", result };
   }
 
+  public async waitUntilOperatorStops(): Promise<void> {
+    if (this.closed || this.retainedSessions.size === 0) return;
+    const browser = this.browser ?? await this.browserPromise;
+    if (!browser?.isConnected()) return;
+    await new Promise<void>((resolvePromise) => {
+      let settled = false;
+      const stop = (): void => {
+        if (settled) return;
+        settled = true;
+        process.off("SIGINT", stop);
+        process.off("SIGTERM", stop);
+        browser.off("disconnected", stop);
+        resolvePromise();
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+      browser.once("disconnected", stop);
+    });
+  }
+
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     const failures: unknown[] = [];
+    for (const session of this.retainedSessions) {
+      try {
+        await session.close();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    this.retainedSessions.clear();
     if (this.browserPromise !== null) {
       try {
         const browser = await this.browserPromise;

@@ -8,7 +8,6 @@ import {
   LiveAppointmentNavigator,
   LiveNavigationError,
   SanitizedErrorEvidenceCollector,
-  createReceiptBrowserDownloader,
 } from "../../src/browser/live-appointment-navigation.js";
 import {
   AppointmentIntent,
@@ -246,6 +245,20 @@ async function appointmentFlowServer(options: {
       return;
     }
     if (url.pathname === "/options") {
+      if (options.realAsturiasLayout) {
+        response.end(`
+          <main>
+            <h1>Opciones de la cita</h1>
+            <input id="btnEnviar" type="button" value="Solicitar Cita"
+              onclick="fetch('/danger/solicitar', {method:'POST'})">
+            <input id="btnConsultar" type="button" value="Consultar Citas Confirmadas"
+              onclick="location.href='/existing'">
+            <input id="btnConsultarExpediente" type="button" value="Consultar Citas Expediente">
+            <input id="btnAnular" type="button" value="Anular Cita">
+          </main>
+        `);
+        return;
+      }
       response.end(`
         <main>
           <h1>Opciones de cita</h1>
@@ -322,7 +335,7 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
     }
   });
 
-  it("waits the configured interval between successive browser actions", async () => {
+  it("places the configured interval before a destination's first action", async () => {
     const server = await appointmentFlowServer({
       result: "empty",
       realAsturiasLayout: true,
@@ -354,9 +367,9 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
       const lookup = await liveNavigator.queryAuthoritativeFromOptions(input);
       expect(lookup.kind).toBe("AUTHORITATIVE");
       expect(delays.length).toBeGreaterThan(delaysAfterNavigation);
-      // The lookup click runs first and then receives its own full one-second
-      // delay before any following action can begin.
-      expect(consultCountsAtSleep[delaysAfterNavigation]).toBe(1);
+      // OPTIONS receives one reading dwell before the lookup click. The click
+      // then navigates without leaving its old post-action delay on the result.
+      expect(consultCountsAtSleep[delaysAfterNavigation]).toBe(0);
     } finally {
       await session.close();
       await server.close();
@@ -1056,7 +1069,7 @@ describe("LiveAppointmentNavigator bounds and binding", { timeout: 15_000 }, () 
   });
 });
 
-describe("receipt browser fetch callback", () => {
+describe("receipt browser fetch", () => {
   function confirmedCase(): BookingCase {
     const record = bookingCase(AppointmentIntent.RECOVER_EXISTING, "FIXTURE-LOCATOR-1");
     record.status = BookingCaseStatus.CONFIRMED;
@@ -1085,14 +1098,13 @@ describe("receipt browser fetch callback", () => {
     const session = await freshSession(record);
     try {
       await (await session.page()).goto(`${server.origin}/confirmed`);
-      const downloader = createReceiptBrowserDownloader({
-        navigator: navigator(`${server.origin}/entry`),
+      await expect(navigator(`${server.origin}/entry`).fetchReceipt({
         session,
         bookingCase: record,
         runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
         maxBytes: 1_024,
-      });
-      await expect(downloader("FIXTURE-LOCATOR-1")).resolves.toEqual(pdf);
+      })).resolves.toEqual(pdf);
     } finally {
       await session.close();
       await server.close();
@@ -1143,13 +1155,12 @@ describe("receipt browser fetch callback", () => {
     const session = await freshSession(record);
     try {
       await (await session.page()).goto(`${source.origin}/confirmed`);
-      const downloader = createReceiptBrowserDownloader({
-        navigator: navigator(`${source.origin}/entry`),
+      await expect(navigator(`${source.origin}/entry`).fetchReceipt({
         session,
         bookingCase: record,
         runId: "run-browser-fixture",
-      });
-      await expect(downloader("FIXTURE-LOCATOR-1"))
+        locator: "FIXTURE-LOCATOR-1",
+      }))
         .rejects.toMatchObject({ code: "RECEIPT_CROSS_ORIGIN" });
       expect(crossOriginRequests).toBe(0);
     } finally {

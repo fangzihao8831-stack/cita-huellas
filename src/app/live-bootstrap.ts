@@ -158,6 +158,19 @@ export async function runLiveBootstrap(
       preparation,
       environment,
     );
+    if (
+      execution.kind === "RUN_RESULT" &&
+      execution.result.outcome === RunOutcome.ACTION_REQUIRED &&
+      (
+        execution.result.reason === "SITE_ACTION_REQUIRED" ||
+        execution.result.reason === "ADAPTER_ACTION_REQUIRED"
+      ) &&
+      execution.result.browserStarted &&
+      !execution.result.cleanup.contextClosed &&
+      runtime.waitUntilOperatorStops
+    ) {
+      await runtime.waitUntilOperatorStops();
+    }
     runtimeCloseAttempted = true;
     await runtime.close();
     runtimeClosed = true;

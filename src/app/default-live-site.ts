@@ -5,7 +5,6 @@ import { pathToFileURL } from "node:url";
 import {
   TomaDeHuellasAdapter,
   createDomConfirmationProvider,
-  type AdapterDurabilityRuntime,
 } from "../adapters/index.js";
 import {
   CommitReconciler,
@@ -16,17 +15,26 @@ import {
   LiveNavigationError,
 } from "../browser/index.js";
 import {
+  AppointmentIntent,
   BookingCaseStatus,
   ConfirmationSource,
+  ErrorKind,
   ReceiptStatus,
   type BookingCase,
 } from "../domain/index.js";
+import {
+  discardVerification,
+  verification,
+  VerificationStorage,
+} from "../interaction/index.js";
 import { ReceiptRecoveryTask, SqliteReceiptTaskStore } from "../receipt/index.js";
 import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,
   LIVE_BROWSER_ACTION_JITTER_MS,
   LIVE_BROWSER_INITIAL_DWELL_MS,
+  LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
+  LIVE_BROWSER_TARGET_SETTLE_MS,
   type BrowserActionSleep,
 } from "../runtime/index.js";
 import { JsonlPageChangeMonitor } from "../observability/index.js";
@@ -125,8 +133,15 @@ export function createDefaultLiveSiteDependencies(
   const actionSequence = new BrowserActionSequence({
     delayMs: actionDelayMs,
     jitterMs: options.actionSleep ? 0 : LIVE_BROWSER_ACTION_JITTER_MS,
-    initialDwellMs: options.actionSleep ? 0 : LIVE_BROWSER_INITIAL_DWELL_MS,
+    initialDwellMs: LIVE_BROWSER_INITIAL_DWELL_MS,
+    targetSettleMs: options.actionSleep ? 0 : LIVE_BROWSER_TARGET_SETTLE_MS,
+    targetSettleJitterMs: options.actionSleep
+      ? 0
+      : LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
     ...(options.actionSleep ? { sleep: options.actionSleep } : {}),
+  });
+  const verificationStorage = new VerificationStorage({
+    workspaceRoot: options.workspaceRoot,
   });
   const navigator = new LiveAppointmentNavigator({
     publicEntryUrl: options.publicEntryUrl,
@@ -215,8 +230,16 @@ export function createDefaultLiveSiteDependencies(
       bookingCase: input.bookingCase,
       finalSubmitDispatcher: input.finalSubmitDispatcher,
       actionSequence,
-      durability: input.durability as AdapterDurabilityRuntime,
+      durability: input.durability,
       interactionProvider: input.interactionProvider,
+      verification: async (page) => {
+        const result = await verification(page);
+        try {
+          if (result) await verificationStorage.store(result);
+        } finally {
+          discardVerification(result);
+        }
+      },
       confirmationProvider,
       pageChangeObserver: new JsonlPageChangeMonitor({
         outputDirectory: resolve(options.workspaceRoot, "reports", "page-changes"),
@@ -238,10 +261,25 @@ export function createDefaultLiveSiteDependencies(
         if (error instanceof LiveNavigationError && error.code === "NO_SLOTS") {
           throw new ProductionNoSlotsError();
         }
-        throw new ProductionSiteActionRequiredError();
+        throw new ProductionSiteActionRequiredError(
+          undefined,
+          undefined,
+          error instanceof LiveNavigationError
+            ? productionNavigationErrorKind(error.code)
+            : ErrorKind.PAGE_CHANGED,
+        );
       }
     },
     authoritativeLookup: async ({ bookingCase, session, runId }) => {
+      if (bookingCase.appointmentIntent === AppointmentIntent.CREATE_NEW) {
+        // The live "Consultar Citas Confirmadas" surface requires a locator.
+        // A new appointment has none, so remain on OPTIONS and let the site
+        // enforce duplicates when the adapter selects "Solicitar Cita".
+        return {
+          checkedAt: clockReading(options.clock).iso,
+          candidates: [],
+        };
+      }
       try {
         const result = await navigator.queryAuthoritativeFromOptions({
           session: session as ProductionRuntimeAdapterFactoryInput["session"],
@@ -353,6 +391,23 @@ export function createDefaultLiveSiteDependencies(
     },
     receiptRecoveryTask,
   };
+}
+
+export function productionNavigationErrorKind(
+  code: LiveNavigationError["code"],
+): ErrorKind {
+  switch (code) {
+    case "BLOCKED":
+      return ErrorKind.BLOCKED;
+    case "RATE_LIMITED":
+      return ErrorKind.RATE_LIMITED;
+    case "INTERACTION_REQUIRED":
+      return ErrorKind.INTERACTION_REQUIRED;
+    case "AMBIGUOUS_RESULT":
+      return ErrorKind.AMBIGUOUS_PAGE;
+    default:
+      return ErrorKind.PAGE_CHANGED;
+  }
 }
 
 export function resolveDefaultReceiptDirectory(dataPath: string): string {

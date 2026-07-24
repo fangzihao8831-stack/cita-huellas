@@ -355,58 +355,6 @@ export async function selectAnyOfficeOrRandomUsableOption(
   throw new Error("office option selection has no usable option");
 }
 
-/** Uniformly selects one enabled, non-placeholder option. */
-export async function selectRandomUsableOption(
-  select: Locator,
-  randomIndex: RandomIndex = (upperExclusive) => randomInt(upperExclusive),
-): Promise<void> {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    const options = await select.locator("option").evaluateAll((elements) =>
-      elements.map((element, index) => {
-        const option = element as HTMLOptionElement;
-        return {
-          index,
-          value: option.value,
-          label: option.textContent?.replace(/\s+/g, " ").trim() ?? "",
-          disabled: option.disabled,
-        };
-      }),
-    );
-    const usable = concreteUsableOptions(options);
-    if (usable.length > 0) {
-      const chosen = randomIndex(usable.length);
-      if (!Number.isSafeInteger(chosen) || chosen < 0 || chosen >= usable.length) {
-        throw new Error("random option index is out of range");
-      }
-      await selectNativeOption(select, usable[chosen]!);
-      return;
-    }
-    if (attempt < 19) await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error("random option selection has no usable option");
-}
-
-export async function selectOptionByIndex(
-  select: Locator,
-  index: number,
-): Promise<void> {
-  if (!Number.isSafeInteger(index) || index < 0) {
-    throw new Error("option index is out of range");
-  }
-  const option = await select.locator("option").nth(index).evaluate(
-    (element) => ({
-      index: (element as HTMLOptionElement).index,
-      value: (element as HTMLOptionElement).value,
-      label: (element.textContent ?? "").replace(/\s+/g, " ").trim(),
-      disabled: (element as HTMLOptionElement).disabled,
-    }),
-  ).catch(() => null);
-  if (!option || option.disabled || option.index !== index) {
-    throw new Error("option index is out of range");
-  }
-  await selectNativeOption(select, option);
-}
-
 interface NativeSelectOption {
   readonly index: number;
   readonly value: string;

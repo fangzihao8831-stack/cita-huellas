@@ -280,7 +280,6 @@ export class SqliteInteractionCheckpointStore {
     });
   }
 
-  /** Settles provider-side cancellation/timeout paths that have no event. */
   public async settle(
     checkpoint: InteractionCheckpoint,
     result: Extract<InteractionResult, "CANCELLED" | "TIMEOUT">,

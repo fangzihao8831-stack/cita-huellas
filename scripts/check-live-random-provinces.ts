@@ -24,6 +24,9 @@ import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,
   LIVE_BROWSER_ACTION_JITTER_MS,
+  LIVE_BROWSER_INITIAL_DWELL_MS,
+  LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
+  LIVE_BROWSER_TARGET_SETTLE_MS,
   createFreshRunContext,
 } from "../src/runtime/index.js";
 import type { FinalSubmitCommand } from "../src/runtime/index.js";
@@ -197,6 +200,9 @@ try {
       const actionSequence = new BrowserActionSequence({
         delayMs: LIVE_BROWSER_ACTION_DELAY_MS,
         jitterMs: LIVE_BROWSER_ACTION_JITTER_MS,
+        initialDwellMs: LIVE_BROWSER_INITIAL_DWELL_MS,
+        targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS,
+        targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
       });
       const navigator = new LiveAppointmentNavigator({
         publicEntryUrl: PUBLIC_ENTRY_URL,

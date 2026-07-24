@@ -1,10 +1,10 @@
-export interface ProcedureOption {
+interface ProcedureOption {
   readonly code: string;
   readonly name: string;
   readonly websiteText: string;
 }
 
-export const PROCEDURE_OPTIONS: readonly ProcedureOption[] = [
+const PROCEDURE_OPTIONS: readonly ProcedureOption[] = [
   {
     code: "certificados_concordancia",
     name: "姓名一致证明",

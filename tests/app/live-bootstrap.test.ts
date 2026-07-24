@@ -184,6 +184,68 @@ describe("live bootstrap CLI", () => {
     }
   });
 
+  it.each([
+    "SITE_ACTION_REQUIRED",
+    "ADAPTER_ACTION_REQUIRED",
+  ] as const)(
+    "keeps an action-required page open until the operator stops the official run (%s)",
+    async (reason) => {
+    const environment = environmentWithSentinels();
+    const bookingCase = createBookingCase({
+      caseId: environment.BOOKING_CASE_ID!, documentType: "NIE",
+      documentNumber: "TEST", fullName: "TEST PERSON", nationality: "ES",
+      phone: "0", email: "person@example.test", provincePreference: "ASTURIAS",
+      procedure: "TOMA DE HUELLAS", acceptableOffices: [], acceptableDates: [],
+      acceptableTimeRanges: [], appointmentIntent: AppointmentIntent.CREATE_NEW,
+      existingAppointmentLocator: null, authorizationRecord: null,
+      status: BookingCaseStatus.READY, nextRunAt: null, now: NOW.toISOString(),
+    });
+    let stop!: () => void;
+    const stopped = new Promise<void>((resolve) => {
+      stop = resolve;
+    });
+    const waitUntilOperatorStops = vi.fn(() => stopped);
+    const closeRuntime = vi.fn(async () => undefined);
+    const runtime: ProductionRuntime & {
+      waitUntilOperatorStops(): Promise<void>;
+    } = {
+      run: vi.fn(async () => ({
+        kind: "RUN_RESULT" as const,
+        result: {
+          outcome: RunOutcome.ACTION_REQUIRED,
+          reason,
+          runId: "run-page-visible",
+          nextRunId: null,
+          browserStarted: true,
+          submitted: false,
+          finalSubmitCount: 0 as const,
+          cleanup: { contextClosed: false, leaseReleased: true },
+        },
+      })),
+      waitUntilOperatorStops,
+      close: closeRuntime,
+    };
+    const writeLine = vi.fn();
+
+    const running = runLiveBootstrap({
+      environment,
+      gate: mockGate({ outcome: null, bookingCase }),
+      runtime,
+      writeLine,
+    });
+    await vi.waitFor(() => expect(runtime.run).toHaveBeenCalledOnce());
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const waitedBeforeStop = waitUntilOperatorStops.mock.calls.length;
+    const closedBeforeStop = closeRuntime.mock.calls.length;
+    stop();
+
+    expect(await running).toBe(0);
+    expect(waitedBeforeStop).toBe(1);
+    expect(closedBeforeStop).toBe(0);
+    expect(closeRuntime).toHaveBeenCalledOnce();
+    },
+  );
+
   it("drops fields outside the ProductionRunResult output schema", async () => {
     const environment = environmentWithSentinels();
     const bookingCase = createBookingCase({

@@ -16,6 +16,9 @@
     "test:live-random-office": "tsx scripts/check-live-asturias-flow.ts --any-office",
     "test:live-to-captcha": "tsx scripts/check-live-asturias-flow.ts --to-captcha",
     "test:live-random-5": "tsx scripts/check-live-random-provinces.ts",
+    "verification:on": "tsx scripts/configure-verification-storage.ts --on",
+    "verification:off": "tsx scripts/configure-verification-storage.ts --off",
+    "verification:status": "tsx scripts/configure-verification-storage.ts --status",
     "watch:live-recheck": "tsx scripts/watch-live-recheck.ts",
     "watch:live-direct": "tsx scripts/watch-live-recheck.ts --network-mode=direct-only",
     "watch:live-auto": "tsx scripts/watch-live-recheck.ts --network-mode=smart-auto",
@@ -27,10 +30,10 @@
     "scan:sensitive": "tsx scripts/scan-sensitive.ts",
     "prepare:private-data": "tsx scripts/encrypt-local-applicants.ts",
     "prepare:live-case": "tsx scripts/prepare-live-case.ts",
-    "start:live-once": "tsx scripts/run-live-once.ts",
     "status:live": "tsx scripts/inspect-live-status.ts",
     "complete:interaction": "tsx scripts/complete-interaction.ts",
-    "start": "tsx src/index.ts"
+    "prototype:ocr": "python prototypes/ocr-model-light-prototype/analyze.py",
+    "start": "tsx scripts/run-live-once.ts"
   },
   "dependencies": {
     "fingerprint-generator": "^2.1.82",

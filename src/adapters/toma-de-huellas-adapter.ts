@@ -7,6 +7,7 @@ import type { ErrorEvidence } from "../errors/index.js";
 import {
   HandlerConditionError,
   createTomaDeHuellasHandlers,
+  findEarliestSlot,
   type RandomIndex,
   type VerifiedPageHandler,
 } from "../handlers/index.js";
@@ -25,11 +26,12 @@ import {
   type HandlerContext,
   type PageCapabilities,
 } from "../recognition/index.js";
-import type {
-  BrowserActionSequence,
-  BrowserActionSleep,
-  FinalSubmitDispatcher,
-  RunBoundBrowserContext,
+import {
+  LIVE_BROWSER_CLICK_DELAY_MS,
+  type BrowserActionSequence,
+  type BrowserActionSleep,
+  type FinalSubmitDispatcher,
+  type RunBoundBrowserContext,
 } from "../runtime/index.js";
 import type { PageChangeObserver } from "../observability/index.js";
 import type { PersistedCheckpoint } from "../workflow/index.js";
@@ -94,6 +96,7 @@ export interface TomaDeHuellasAdapterOptions {
   readonly durability?: AdapterDurabilityRuntime;
   readonly interactionProvider?: InteractionProvider;
   readonly interactionCheckpointIdFactory?: () => string;
+  readonly verification?: (page: Page) => Promise<void>;
   readonly confirmationProvider?: (
     page: Page,
     bookingCase: BookingCase,
@@ -157,7 +160,14 @@ async function adaptCapabilities(
     );
   }
   if (!hasCapability(capabilities, "actionMenu")) {
-    for (const name of ["Solicitar cita", "Consultar cita", "Anular cita"]) {
+    for (
+      const name of [
+        "Solicitar cita",
+        "Consultar Citas Confirmadas",
+        "Consultar cita",
+        "Anular cita",
+      ]
+    ) {
       if ((await page.getByRole("button", { name, exact: true }).count()) === 1) {
         capabilities = markCapability(
           capabilities,
@@ -238,12 +248,14 @@ export class TomaDeHuellasAdapter {
   readonly #durability: AdapterDurabilityRuntime | null;
   readonly #interactionProvider: InteractionProvider | null;
   readonly #interactionCheckpointIdFactory: () => string;
+  readonly #verification: TomaDeHuellasAdapterOptions["verification"];
   readonly #confirmationProvider: TomaDeHuellasAdapterOptions["confirmationProvider"];
   readonly #reviewSummaryProvider: TomaDeHuellasAdapterOptions["reviewSummaryProvider"];
   readonly #pageChangeObserver: PageChangeObserver | null;
   readonly #stopAtAvailableSlot: boolean;
   #started = false;
   #confirmationPersisted = false;
+  #verificationAttempted = false;
 
   public constructor(options: TomaDeHuellasAdapterOptions) {
     this.#session = options.session;
@@ -259,6 +271,7 @@ export class TomaDeHuellasAdapter {
     this.#interactionProvider = options.interactionProvider ?? null;
     this.#interactionCheckpointIdFactory =
       options.interactionCheckpointIdFactory ?? randomUUID;
+    this.#verification = options.verification;
     this.#confirmationProvider = options.confirmationProvider;
     this.#reviewSummaryProvider =
       options.reviewSummaryProvider ?? createDomReviewSummaryProvider();
@@ -769,6 +782,15 @@ export class TomaDeHuellasAdapter {
         lastMarker,
         reason,
       });
+    await this.#selectEarliestSlotBeforeVerification(
+      page,
+      capabilities,
+      wallDeadlineAt,
+    );
+    if (!this.#verificationAttempted && this.#verification) {
+      this.#verificationAttempted = true;
+      await this.#verification(page);
+    }
     if (
       this.#interactionProvider?.kind !== "PRODUCTION" ||
       !this.#durability?.beginInteraction ||
@@ -855,6 +877,43 @@ export class TomaDeHuellasAdapter {
       return failure("INTERACTION_GATE_NOT_CLEARED");
     }
     return null;
+  }
+
+  async #selectEarliestSlotBeforeVerification(
+    page: Page,
+    capabilities: PageCapabilities,
+    wallDeadlineAt: number,
+  ): Promise<void> {
+    if (!hasCapability(capabilities, "slotList")) return;
+    const slot = await this.#bounded(
+      () => findEarliestSlot(page.getByRole("radio"), this.#bookingCase),
+      wallDeadlineAt,
+    );
+    const select = async (): Promise<void> => {
+      if (!(await slot.isChecked())) {
+        await slot.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS });
+      }
+      if (!(await slot.isChecked())) {
+        throw new Error("radio input did not commit the intended choice");
+      }
+    };
+    if (this.#actionSequence) {
+      await this.#bounded(
+        () => this.#actionSequence!.performAt(page, slot, select, "check"),
+        wallDeadlineAt,
+      );
+    } else {
+      if (this.#actionDelayMs > 0) {
+        await this.#bounded(
+          () => this.#actionSleep
+            ? this.#actionSleep(page, this.#actionDelayMs)
+            : page.waitForTimeout(this.#actionDelayMs),
+          wallDeadlineAt,
+        );
+      }
+      await this.#bounded(select, wallDeadlineAt);
+    }
+    this.#session.rememberSelectedSlot("selected-in-this-run");
   }
 
   #actionRequired(

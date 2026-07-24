@@ -9,6 +9,7 @@ import {
   AppointmentIntent,
   BookingCaseStatus,
   ConfirmationSource,
+  ErrorKind,
   PageState,
   ReceiptStatus,
   RunOutcome,
@@ -21,9 +22,11 @@ import { FakeInteractionProvider } from "../../src/interaction/index.js";
 import {
   ProductionNoSlotsError,
   ProductionRunCoordinator,
+  ProductionSiteActionRequiredError,
   type ProductionRunCoordinatorDependencies,
   type ProductionRunSession,
 } from "../../src/app/production-runner.js";
+import { productionNavigationErrorKind } from "../../src/app/default-live-site.js";
 
 const NOW = new Date("2026-07-20T12:00:00.000Z");
 const BASELINE_AT = "2026-07-20T12:00:01.000Z";
@@ -245,6 +248,33 @@ function dependencies(
 }
 
 describe("ProductionRunCoordinator", () => {
+  it("maps rejected-request navigation to the durable BLOCKED category", () => {
+    expect(productionNavigationErrorKind("BLOCKED")).toBe(ErrorKind.BLOCKED);
+  });
+
+  it("persists the exact blocked-page category from pre-adapter navigation", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const transitionSiteActionRequired = vi.fn(async () => undefined);
+    const deps = dependencies(record, {
+      createFreshContext: vi.fn(async () => {
+        throw new ProductionSiteActionRequiredError(
+          true,
+          false,
+          ErrorKind.BLOCKED,
+        );
+      }),
+      transitionSiteActionRequired,
+    });
+
+    await expect(new ProductionRunCoordinator(deps).run({})).resolves.toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "SITE_ACTION_REQUIRED",
+    });
+    expect(transitionSiteActionRequired).toHaveBeenCalledWith(
+      expect.objectContaining({ errorKind: ErrorKind.BLOCKED }),
+    );
+  });
+
   it("schedules NO_SLOTS found during pre-baseline navigation without creating an adapter", async () => {
     const record = bookingCase(AppointmentIntent.CREATE_NEW);
     const deps = dependencies(record);
@@ -447,6 +477,39 @@ describe("ProductionRunCoordinator", () => {
     expect(deps.coordination.recordAuthoritativeEmptyBaseline).not.toHaveBeenCalled();
     expect(deps.createAdapter).not.toHaveBeenCalled();
     expect(deps.receiptRecoveryTask.run).not.toHaveBeenCalled();
+  });
+
+  it("retains the browser session when the adapter pauses for operator action", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const deps = dependencies(record);
+    const session = fakeSession(deps.events);
+    const retainSiteActionSession = vi.fn(async () => undefined);
+    Object.assign(deps, {
+      createFreshContext: vi.fn(async () => {
+        deps.events.push("context.create");
+        return session;
+      }),
+      createAdapter: vi.fn(() => ({
+        run: vi.fn(async () => ({
+          outcome: RunOutcome.ACTION_REQUIRED,
+          finalState: PageState.INTERACTION_GATE,
+          transitions: 1,
+          lastMarker: "verification-captured",
+        })),
+      })),
+      retainSiteActionSession,
+    });
+
+    const result = await new ProductionRunCoordinator(deps).run({});
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "ADAPTER_ACTION_REQUIRED",
+      submitted: false,
+      cleanup: { contextClosed: false, leaseReleased: true },
+    });
+    expect(retainSiteActionSession).toHaveBeenCalledWith(session);
+    expect(deps.events).not.toContain("context.close");
   });
 
   it("never records a fabricated empty baseline when the authoritative result is non-empty", async () => {

@@ -19,6 +19,9 @@ import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,
   LIVE_BROWSER_ACTION_JITTER_MS,
+  LIVE_BROWSER_INITIAL_DWELL_MS,
+  LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
+  LIVE_BROWSER_TARGET_SETTLE_MS,
 } from "../src/runtime/index.js";
 
 const outputDirectory = resolve(process.cwd(), "reports", "page-changes");
@@ -66,6 +69,9 @@ try {
   const actions = new BrowserActionSequence({
     delayMs: LIVE_BROWSER_ACTION_DELAY_MS,
     jitterMs: LIVE_BROWSER_ACTION_JITTER_MS,
+    initialDwellMs: LIVE_BROWSER_INITIAL_DWELL_MS,
+    targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS,
+    targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
   });
   const monitor = new JsonlPageChangeMonitor({
     outputDirectory,

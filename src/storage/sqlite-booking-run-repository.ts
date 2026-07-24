@@ -357,7 +357,6 @@ export class SqliteBookingRunRepository
     this.transitionAdapterTerminal(input, RunOutcome.FLOW_STALLED);
   }
 
-  /** Persists interaction/provider/checkpoint failures as ACTION_REQUIRED. */
   public async transitionAdapterActionRequired(
     input: AdapterTerminalTransitionInput,
   ): Promise<void> {

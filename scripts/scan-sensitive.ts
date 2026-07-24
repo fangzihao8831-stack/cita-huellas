@@ -49,11 +49,16 @@ try {
     ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
     { cwd: root, encoding: "buffer", maxBuffer: 16 * 1024 * 1024 },
   );
-  scanPaths = stdout
+  const candidates = stdout
     .toString("utf8")
     .split("\0")
     .filter(Boolean)
     .map((path) => resolve(root, path));
+  scanPaths = (
+    await Promise.all(
+      candidates.map(async (path) => ({ path, exists: await exists(path) })),
+    )
+  ).filter(({ exists }) => exists).map(({ path }) => path);
 } catch {
   const fallback = [
     "src", "scripts", "tests", "config", "fixtures", "reports",

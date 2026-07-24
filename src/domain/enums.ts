@@ -126,19 +126,6 @@ export enum AppointmentLookupStatus {
   UNKNOWN = "UNKNOWN",
 }
 
-export enum LocatorResolution {
-  MATCHED = "MATCHED",
-  NOT_FOUND = "NOT_FOUND",
-  NON_UNIQUE = "NON_UNIQUE",
-  APPLICANT_MISMATCH = "APPLICANT_MISMATCH",
-}
-
-export enum ExecutionAction {
-  ACTION_REQUIRED = "ACTION_REQUIRED",
-  RECOVER_CONFIRMATION_AND_RECEIPT = "RECOVER_CONFIRMATION_AND_RECEIPT",
-  SUBMIT_NEW_APPOINTMENT = "SUBMIT_NEW_APPOINTMENT",
-}
-
 export enum SubmissionResultKind {
   CONFIRMED = "CONFIRMED",
   UNKNOWN = "UNKNOWN",

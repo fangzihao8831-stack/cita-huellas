@@ -106,7 +106,7 @@ describe("randomized live browser context integration", () => {
       const cdp = await firstContext.newCDPSession(firstPage);
       try {
         const { bounds } = await cdp.send("Browser.getWindowForTarget");
-        expect(["maximized", "fullscreen"]).toContain(bounds.windowState);
+        expect(bounds.windowState).toBe("maximized");
       } finally {
         await cdp.detach();
       }

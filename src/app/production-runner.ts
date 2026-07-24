@@ -14,6 +14,7 @@ import {
 import {
   AppointmentIntent,
   BookingCaseStatus,
+  ErrorKind,
   ReceiptStatus,
   RunOutcome,
   createBookingRun,
@@ -70,9 +71,12 @@ export interface ProductionRunCleanup {
   readonly leaseReleased: boolean;
 }
 
-/** A bounded site/navigation condition that must be durably paused pre-submit. */
 export class ProductionSiteActionRequiredError extends Error {
-  public constructor() {
+  public constructor(
+    readonly browserStarted?: boolean,
+    readonly contextClosed?: boolean,
+    readonly errorKind: ErrorKind = ErrorKind.PAGE_CHANGED,
+  ) {
     super("site flow requires operator action");
     this.name = "ProductionSiteActionRequiredError";
   }
@@ -160,7 +164,6 @@ export interface ProductionRunCoordinatorDependencies {
   readonly liveInputGate: {
     prepare(environment: LiveEnvironment, now: Date): Promise<LivePreparation>;
   };
-  /** A real provider is mandatory before any live lease/browser side effect. */
   readonly interactionProvider: InteractionProvider;
   /**
    * The coordinator always supplies an independent workerId and requires the
@@ -237,12 +240,15 @@ export interface ProductionRunCoordinatorDependencies {
   readonly clock: () => Date;
   readonly leaseTtlMs: number;
   readonly adapterLimits: AdapterRunLimits;
-  /** Persists a pre-submit browser/navigation condition as ACTION_REQUIRED. */
   readonly transitionSiteActionRequired?: (input: {
     readonly fence: FencingToken;
     readonly at: string;
     readonly now: number;
+    readonly errorKind: ErrorKind;
   }) => Promise<void>;
+  readonly retainSiteActionSession?: (
+    session: ProductionRunSession,
+  ) => Promise<void>;
 }
 
 interface ResultDraft {
@@ -492,12 +498,19 @@ export class ProductionRunCoordinator {
           };
         }
       } else if (error instanceof ProductionSiteActionRequiredError && fence !== null) {
+        if (error.browserStarted !== undefined) {
+          browserStarted = error.browserStarted;
+        }
+        if (error.contextClosed !== undefined) {
+          contextClosed = error.contextClosed;
+        }
         try {
           const at = readClock(this.dependencies.clock);
           await this.dependencies.transitionSiteActionRequired?.({
             fence,
             at: at.iso,
             now: at.epochMs,
+            errorKind: error.errorKind,
           });
           draft = {
             outcome: RunOutcome.ACTION_REQUIRED,
@@ -520,11 +533,30 @@ export class ProductionRunCoordinator {
       }
     } finally {
       if (session !== null) {
-        try {
-          await session.close();
-          contextClosed = true;
-        } catch {
-          cleanupFailed = true;
+        let retained = false;
+        if (
+          draft.outcome === RunOutcome.ACTION_REQUIRED &&
+          (
+            draft.reason === "SITE_ACTION_REQUIRED" ||
+            draft.reason === "ADAPTER_ACTION_REQUIRED"
+          ) &&
+          this.dependencies.retainSiteActionSession
+        ) {
+          try {
+            await this.dependencies.retainSiteActionSession(session);
+            retained = true;
+            contextClosed = false;
+          } catch {
+            cleanupFailed = true;
+          }
+        }
+        if (!retained) {
+          try {
+            await session.close();
+            contextClosed = true;
+          } catch {
+            cleanupFailed = true;
+          }
         }
       }
       if (fence !== null) {

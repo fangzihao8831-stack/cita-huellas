@@ -3,10 +3,12 @@ import type { Locator, Page } from "playwright";
 export const LIVE_BROWSER_ACTION_DELAY_MS = 1_000;
 export const LIVE_BROWSER_ACTION_JITTER_MS = 500;
 export const LIVE_BROWSER_CLICK_DELAY_MS = 120;
-export const LIVE_BROWSER_INITIAL_DWELL_MS = 5_000;
-export const LIVE_BROWSER_SCROLL_STEP_PX = 180;
-export const LIVE_BROWSER_SCROLL_PAUSE_MS = 80;
-export const LIVE_BROWSER_MOUSE_MOVE_STEPS = 12;
+export const LIVE_BROWSER_INITIAL_DWELL_MS = 1_000;
+const LIVE_BROWSER_SCROLL_STEP_PX = 180;
+const LIVE_BROWSER_SCROLL_PAUSE_MS = 80;
+const LIVE_BROWSER_MOUSE_MOVE_STEPS = 12;
+export const LIVE_BROWSER_TARGET_SETTLE_MS = 300;
+export const LIVE_BROWSER_TARGET_SETTLE_JITTER_MS = 400;
 
 const LIVE_BROWSER_TARGET_MARGIN_PX = 32;
 const LIVE_BROWSER_MAX_SCROLL_STEPS = 80;
@@ -30,12 +32,23 @@ export interface BrowserActionTimingEvent {
   readonly phase: "STARTED" | "ACTION_COMPLETED" | "DELAY_COMPLETED";
   readonly at: number;
   readonly outcome: "PENDING" | "SUCCEEDED" | "FAILED";
+  readonly pauseMs: number | null;
+  readonly pauseReason:
+    | "AFTER_SUCCESS"
+    | "DESTINATION_HANDOFF"
+    | "ACTION_FAILED"
+    | "DISABLED"
+    | null;
 }
 
 export interface BrowserActionSequenceOptions {
   readonly delayMs: number;
   readonly jitterMs?: number;
   readonly initialDwellMs?: number;
+  readonly typingDelayMs?: number;
+  readonly typingJitterMs?: number;
+  readonly targetSettleMs?: number;
+  readonly targetSettleJitterMs?: number;
   readonly sleep?: BrowserActionSleep;
   readonly now?: () => number;
   readonly random?: () => number;
@@ -58,10 +71,23 @@ async function preciseSleep(_page: Page, milliseconds: number): Promise<void> {
   }
 }
 
+async function documentTimeOrigin(page: Page): Promise<number | null> {
+  try {
+    const value = await page.evaluate(() => performance.timeOrigin);
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 export class BrowserActionSequence {
   readonly #delayMs: number;
   readonly #jitterMs: number;
   readonly #initialDwellMs: number;
+  readonly #typingDelayMs: number;
+  readonly #typingJitterMs: number;
+  readonly #targetSettleMs: number;
+  readonly #targetSettleJitterMs: number;
   readonly #sleep: BrowserActionSleep;
   readonly #now: () => number;
   readonly #random: () => number;
@@ -75,6 +101,18 @@ export class BrowserActionSequence {
     validDelay(this.#delayMs + this.#jitterMs);
     this.#initialDwellMs = validDelay(options.initialDwellMs ?? 0);
     validDelay(this.#initialDwellMs + this.#jitterMs);
+    this.#typingDelayMs = validDelay(
+      options.typingDelayMs ?? Math.min(60, Math.floor(this.#delayMs / 20)),
+    );
+    this.#typingJitterMs = validDelay(
+      options.typingJitterMs ?? Math.min(80, Math.floor(this.#jitterMs / 5)),
+    );
+    validDelay(this.#typingDelayMs + this.#typingJitterMs);
+    this.#targetSettleMs = validDelay(options.targetSettleMs ?? 0);
+    this.#targetSettleJitterMs = validDelay(
+      options.targetSettleJitterMs ?? 0,
+    );
+    validDelay(this.#targetSettleMs + this.#targetSettleJitterMs);
     this.#sleep = options.sleep ?? preciseSleep;
     this.#now = options.now ?? performance.now.bind(performance);
     this.#random = options.random ?? Math.random;
@@ -88,20 +126,42 @@ export class BrowserActionSequence {
   ): Promise<T> {
     const sequence = this.#sequence += 1;
     this.#emit(sequence, kind, "STARTED", "PENDING");
+    const documentBeforeAction = await documentTimeOrigin(page);
     let outcome: "SUCCEEDED" | "FAILED" = "SUCCEEDED";
+    let shouldPauseAfterAction = false;
     try {
       const result = await action();
       this.#emit(sequence, kind, "ACTION_COMPLETED", outcome);
+      const documentAfterAction = await documentTimeOrigin(page);
+      shouldPauseAfterAction = documentBeforeAction === null ||
+        documentAfterAction === documentBeforeAction;
       return result;
     } catch (error) {
       outcome = "FAILED";
       this.#emit(sequence, kind, "ACTION_COMPLETED", outcome);
       throw error;
     } finally {
-      if (this.#delayMs > 0) {
-        await this.#sleep(page, this.#nextDelayMs(this.#delayMs));
+      let pauseMs = 0;
+      let pauseReason: NonNullable<BrowserActionTimingEvent["pauseReason"]>;
+      if (outcome === "SUCCEEDED" && shouldPauseAfterAction && this.#delayMs > 0) {
+        pauseMs = this.#nextDelayMs(this.#delayMs);
+        pauseReason = "AFTER_SUCCESS";
+        await this.#sleep(page, pauseMs);
+      } else if (outcome === "FAILED") {
+        pauseReason = "ACTION_FAILED";
+      } else if (!shouldPauseAfterAction) {
+        pauseReason = "DESTINATION_HANDOFF";
+      } else {
+        pauseReason = "DISABLED";
       }
-      this.#emit(sequence, kind, "DELAY_COMPLETED", outcome);
+      this.#emit(
+        sequence,
+        kind,
+        "DELAY_COMPLETED",
+        outcome,
+        pauseMs,
+        pauseReason,
+      );
     }
   }
 
@@ -141,14 +201,15 @@ export class BrowserActionSequence {
       }
       const characters = Array.from(value);
       if (characters.length === 0) return;
-      const typingDurationMs = Math.floor(this.#delayMs / 2);
-      const keyDelayMs = characters.length === 1
-        ? 0
-        : Math.ceil(typingDurationMs / (characters.length - 1));
-      await locator.pressSequentially(value, {
-        delay: keyDelayMs,
-        ...options,
-      });
+      for (const character of characters) {
+        await locator.pressSequentially(character, {
+          delay: this.#randomizedDelayMs(
+            this.#typingDelayMs,
+            this.#typingJitterMs,
+          ),
+          ...options,
+        });
+      }
       if (await locator.inputValue(options) !== value) {
         throw new Error("keyboard input did not commit the intended value");
       }
@@ -156,17 +217,22 @@ export class BrowserActionSequence {
   }
 
   #nextDelayMs(baseMs: number): number {
-    if (this.#jitterMs === 0) return baseMs;
+    return this.#randomizedDelayMs(baseMs, this.#jitterMs);
+  }
+
+  #randomizedDelayMs(baseMs: number, jitterMs: number): number {
+    if (jitterMs === 0) return baseMs;
     const fraction = this.#random();
     if (!Number.isFinite(fraction) || fraction < 0 || fraction >= 1) {
       throw new TypeError("browser action random value must be in [0, 1)");
     }
-    return baseMs + Math.floor(fraction * (this.#jitterMs + 1));
+    return baseMs + Math.floor(fraction * (jitterMs + 1));
   }
 
   async #beforeInteractiveAction(page: Page): Promise<void> {
     if (this.#initialDwellMs === 0) return;
-    const timeOrigin = await page.evaluate(() => performance.timeOrigin);
+    const timeOrigin = await documentTimeOrigin(page);
+    if (timeOrigin === null) return;
     if (this.#settledDocuments.get(page) === timeOrigin) return;
     this.#settledDocuments.set(page, timeOrigin);
     await this.#sleep(page, this.#nextDelayMs(this.#initialDwellMs));
@@ -201,6 +267,15 @@ export class BrowserActionSequence {
         await page.mouse.move(targetX, targetY, {
           steps: LIVE_BROWSER_MOUSE_MOVE_STEPS,
         });
+        if (gradualScrollStarted && this.#targetSettleMs > 0) {
+          await this.#sleep(
+            page,
+            this.#randomizedDelayMs(
+              this.#targetSettleMs,
+              this.#targetSettleJitterMs,
+            ),
+          );
+        }
         return;
       }
       if (step === LIVE_BROWSER_MAX_SCROLL_STEPS) break;
@@ -225,6 +300,8 @@ export class BrowserActionSequence {
     kind: BrowserActionKind,
     phase: BrowserActionTimingEvent["phase"],
     outcome: BrowserActionTimingEvent["outcome"],
+    pauseMs: number | null = null,
+    pauseReason: BrowserActionTimingEvent["pauseReason"] = null,
   ): void {
     this.#onTimingEvent?.({
       sequence,
@@ -232,6 +309,8 @@ export class BrowserActionSequence {
       phase,
       at: this.#now(),
       outcome,
+      pauseMs,
+      pauseReason,
     });
   }
 }

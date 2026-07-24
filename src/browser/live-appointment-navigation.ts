@@ -163,11 +163,6 @@ export interface ReceiptFetchInput extends BoundNavigationInput {
   readonly maxBytes?: number;
 }
 
-export interface ReceiptBrowserDownloaderOptions extends BoundNavigationInput {
-  readonly navigator: LiveAppointmentNavigator;
-  readonly maxBytes?: number;
-}
-
 interface NavigationBudget {
   readonly deadlineAt: number;
   readonly now: () => number;
@@ -276,11 +271,16 @@ const NATIONALITY: SemanticControlSpec = {
 
 const CONSULT_APPOINTMENT: SemanticControlSpec = {
   role: "button",
-  roleNames: ["Consultar cita"],
-  names: ["consultarCita"],
-  ids: ["consultarCita"],
-  texts: ["Consultar cita"],
+  roleNames: ["Consultar Citas Confirmadas", "Consultar cita"],
+  names: ["btnConsultar", "consultarCita"],
+  ids: ["btnConsultar", "consultarCita"],
+  texts: ["Consultar Citas Confirmadas", "Consultar cita"],
 };
+
+const SAFE_CONSULT_APPOINTMENT_LABELS = new Set([
+  "consultar cita",
+  "consultar citas confirmadas",
+]);
 
 const RECEIPT_CONTROL_TEXT = [
   "justificante",
@@ -511,6 +511,7 @@ export class LiveAppointmentNavigator {
     this.#publicEntryUrl = httpUrl(options.publicEntryUrl);
     this.#actions = options.actionSequence ?? new BrowserActionSequence({
       delayMs: options.actionDelayMs ?? 0,
+      initialDwellMs: options.actionDelayMs ?? 0,
       ...(options.actionSleep === undefined ? {} : { sleep: options.actionSleep }),
     });
     this.#deadlineMs = positiveInteger(options.deadlineMs ?? 60_000, "deadlineMs");
@@ -1046,10 +1047,7 @@ export class LiveAppointmentNavigator {
       value: element instanceof HTMLInputElement ? element.value : "",
     }));
     const normalized = browserControlText(label);
-    if (
-      normalized !== "consultar cita" ||
-      /\b(solicitar|confirmar|grabar)\b/.test(normalized)
-    ) {
+    if (!SAFE_CONSULT_APPOINTMENT_LABELS.has(normalized)) {
       throw new LiveNavigationError("UNSAFE_OPTIONS_ACTION");
     }
     const before = await this.#observe(page);
@@ -1418,18 +1416,6 @@ export class LiveAppointmentNavigator {
       await response?.dispose().catch(() => undefined);
     }
   }
-}
-
-export function createReceiptBrowserDownloader(
-  options: ReceiptBrowserDownloaderOptions,
-): (locator: string) => Promise<Buffer> {
-  return (locator) => options.navigator.fetchReceipt({
-    session: options.session,
-    bookingCase: options.bookingCase,
-    runId: options.runId,
-    locator,
-    ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
-  });
 }
 
 export interface RawErrorEvidence {

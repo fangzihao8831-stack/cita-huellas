@@ -12,7 +12,6 @@ import {
   createDomReviewSummaryProvider,
   type AdapterDurabilityRuntime,
 } from "../../src/adapters/index.js";
-import { createDomAuthoritativeLookup } from "../../src/app/index.js";
 import {
   AppointmentIntent,
   BookingCaseStatus,
@@ -33,7 +32,6 @@ import {
   findSemanticControl,
   selectAnyOfficeOrRandomUsableOption,
   selectOptionBySemanticTarget,
-  selectRandomUsableOption,
   waitForPreferredSemanticControl,
 } from "../../src/handlers/index.js";
 import {
@@ -750,23 +748,6 @@ test("semantic controls prefer role and labels before name/id/text fallbacks", a
   expect(await office.inputValue()).toBe("A");
 });
 
-test("random office selection excludes the generic any-office entry", async ({
-  page,
-}) => {
-  await page.setContent(`
-    <select id="office">
-      <option value="-1">Seleccionar ...</option>
-      <option value="ANY">Cualquier oficina</option>
-      <option value="A">Office A</option>
-      <option value="B">Office B</option>
-    </select>
-  `);
-
-  const office = page.locator("#office");
-  await selectRandomUsableOption(office, () => 0);
-  expect(await office.inputValue()).toBe("A");
-});
-
 test("second-layer office preference chooses the generic entry without using random fallback", async ({ page }) => {
   await page.setContent(`
     <select id="office">
@@ -811,7 +792,7 @@ test("a late sin Cl@ve control wins over an early generic Entrar fallback", asyn
   expect(await selected.getAttribute("id")).toBe("direct");
 });
 
-test("production DOM provider factories observe only the current page in the run context", async ({
+test("adapter DOM provider factories observe only the current page in the run context", async ({
   browser,
 }) => {
   const record = bookingCase("case-dom-providers");
@@ -821,41 +802,6 @@ test("production DOM provider factories observe only the current page in the run
     runId: "run-dom-providers",
   });
   const page = await session.page();
-  await page.setContent(`
-    <main>
-      <section data-appointment-record>
-        <span data-field="localizador">DOM-LOCATOR</span>
-        <span data-field="tipo de documento">NIE</span>
-        <span data-field="numero de documento">DOM-DOCUMENT</span>
-        <span data-field="tramite">DOM-PROCEDURE</span>
-        <span data-field="oficina">DOM-OFFICE</span>
-        <span data-field="fecha">01/08/2026</span>
-        <span data-field="hora">9:30</span>
-      </section>
-    </main>
-  `);
-  const authoritativeLookup = createDomAuthoritativeLookup({
-    clock: () => new Date("2026-07-20T10:00:00.000Z"),
-  });
-  const lookup = await authoritativeLookup({
-    bookingCase: record,
-    session,
-    fence: {
-      bookingCaseId: record.caseId,
-      runId: "run-dom-providers",
-      workerId: "worker-dom-providers",
-      leaseVersion: 1,
-    },
-    runId: "run-dom-providers",
-  });
-  expect(lookup.candidates).toEqual([
-    expect.objectContaining({
-      locator: "DOM-LOCATOR",
-      documentNumber: "DOM-DOCUMENT",
-      procedure: "DOM-PROCEDURE",
-    }),
-  ]);
-
   await page.setContent(`
     <main data-review-summary>
       <span data-field="tipo de documento">NIE</span>
@@ -929,6 +875,7 @@ test("interaction completion is verified and continues on the same Page and Brow
   await page.setContent("<main><h1>VerificaciÃ³n humana</h1><p>Complete el CAPTCHA</p></main>");
   let checkpointState: InteractionCheckpointState = "WAITING";
   let beginInteractionCalls = 0;
+  let verificationCalls = 0;
   const checkpoint: PersistedInteractionCheckpoint = {
     checkpointId: "checkpoint-page",
     runId: "run-interaction-page",
@@ -963,6 +910,10 @@ test("interaction completion is verified and continues on the same Page and Brow
         checkpointState = "COMPLETED";
         return "COMPLETED";
       },
+    },
+    verification: async (observedPage) => {
+      expect(observedPage).toBe(page);
+      verificationCalls += 1;
     },
     durability: {
       now: () => Date.parse("2026-07-20T10:00:00.000Z"),
@@ -1008,7 +959,100 @@ test("interaction completion is verified and continues on the same Page and Brow
   });
   expect(checkpointState).toBe("COMPLETED");
   expect(beginInteractionCalls).toBe(1);
+  expect(verificationCalls).toBe(1);
   expect(session.browserContext.pages()).toEqual([page]);
+  await session.close();
+});
+
+test("a slot page selects the earliest appointment before verification capture", async ({
+  browser,
+}) => {
+  const record = bookingCase("case-slot-verification");
+  const runId = "run-slot-verification";
+  const session = await createFreshRunContext(browser, {
+    caseId: record.caseId,
+    runId,
+  });
+  const page = await session.page();
+  await page.setContent(`
+    <main>
+      <h1>Elija una de las siguientes citas</h1>
+      <fieldset>
+        <legend>Citas disponibles</legend>
+        <article>
+          <p>Dia: 17/09/2026</p><p>Hora: 09:45</p>
+          <input id="cita-2" name="rdbCita" type="radio" value="SLOT-2">
+        </article>
+        <article>
+          <p>Dia: 16/09/2026</p><p>Hora: 10:45</p>
+          <input id="cita-1" name="rdbCita" type="radio" value="SLOT-1">
+        </article>
+        <article>
+          <p>Dia: 18/09/2026</p><p>Hora: 09:30</p>
+          <input id="cita-3" name="rdbCita" type="radio" value="SLOT-3">
+        </article>
+      </fieldset>
+      <p>Complete el CAPTCHA</p>
+      <input id="captcha" name="txtCaptcha">
+      <input id="btnSiguiente" type="button" value="Siguiente">
+    </main>
+  `);
+  const settled: string[] = [];
+  const durability: AdapterDurabilityRuntime = {
+    now: () => Date.parse("2026-07-20T10:00:00.000Z"),
+    heartbeat: async () => undefined,
+    checkpoint: async () => undefined,
+    captureErrorEvidence: async () => null,
+    transitionError: async () => {
+      throw new Error("unexpected error transition");
+    },
+    beginInteraction: async (input) => ({
+      ...input,
+      runId,
+      workerId: "worker-slot-verification",
+      leaseVersion: 1,
+      state: "WAITING",
+    }),
+    interactionCheckpointState: async () => "WAITING",
+    settleInteraction: async (_checkpoint, result) => {
+      settled.push(result);
+    },
+    transitionAdapterActionRequired: async (input) => ({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      ...input,
+    }),
+  };
+  const adapter = new TomaDeHuellasAdapter({
+    session,
+    bookingCase: record,
+    finalSubmitDispatcher: {
+      binding: { caseId: record.caseId, runId },
+      dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
+        throw new Error("submit must not be reached");
+      },
+    },
+    durability,
+    interactionProvider: {
+      kind: "PRODUCTION",
+      wait: async () => {
+        expect(await page.locator("#cita-1").isChecked()).toBe(true);
+        expect(await page.locator("#cita-2").isChecked()).toBe(false);
+        expect(await page.locator("#cita-3").isChecked()).toBe(false);
+        return "TIMEOUT";
+      },
+    },
+    verification: async () => {
+      expect(await page.locator("#cita-1").isChecked()).toBe(true);
+    },
+  });
+
+  await expect(adapter.run({ maxTransitions: 2 })).resolves.toMatchObject({
+    outcome: RunOutcome.ACTION_REQUIRED,
+    finalState: PageState.INTERACTION_GATE,
+    reason: "INTERACTION_TIMEOUT",
+  });
+  expect(session.selectedSlot).toBe("selected-in-this-run");
+  expect(settled).toEqual(["TIMEOUT"]);
   await session.close();
 });
 
@@ -1040,8 +1084,24 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
       <main><h1>Seleccion de cita</h1>
         <form action="/post-captcha/review">
           <fieldset><legend>Horario disponible</legend>
-            <input id="cita-1" name="rdbCita" type="radio" value="SLOT-1">
-            <label for="cita-1">01/08/2026 - 09:30</label>
+            <article class="cita">
+              <h2>CITA 2</h2>
+              <p>Dia: 17/09/2026</p>
+              <p>Hora: 09:45</p>
+              <input id="cita-2" name="rdbCita" type="radio" value="SLOT-2">
+            </article>
+            <article class="cita">
+              <h2>CITA 1</h2>
+              <p>Dia: 16/09/2026</p>
+              <p>Hora: 10:45</p>
+              <input id="cita-1" name="rdbCita" type="radio" value="SLOT-1">
+            </article>
+            <article class="cita">
+              <h2>CITA 3</h2>
+              <p>Dia: 18/09/2026</p>
+              <p>Hora: 09:30</p>
+              <input id="cita-3" name="rdbCita" type="radio" value="SLOT-3">
+            </article>
           </fieldset>
           <input id="btnSiguiente" type="submit" value="Siguiente">
         </form>
@@ -1076,9 +1136,11 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
       <main><h1>Justificante de cita</h1><p>Documento sintetico.</p></main>`,
   } as const;
   const gateRequests: URL[] = [];
+  const slotRequests: URL[] = [];
   await session.browserContext.route("http://fixture.local/post-captcha/**", async (route) => {
     const requestUrl = new URL(route.request().url());
     if (requestUrl.pathname === "/post-captcha/gate") gateRequests.push(requestUrl);
+    if (requestUrl.pathname === "/post-captcha/review") slotRequests.push(requestUrl);
     const html = pages[requestUrl.pathname as keyof typeof pages];
     await route.fulfill(
       html === undefined
@@ -1179,6 +1241,8 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
   expect(gateRequests[0]!.searchParams.get("txtTelefonoCitado")).toBe(record.phone);
   expect(gateRequests[0]!.searchParams.get("emailUNO")).toBe(record.email);
   expect(gateRequests[0]!.searchParams.get("emailDOS")).toBe(record.email);
+  expect(slotRequests).toHaveLength(1);
+  expect(slotRequests[0]!.searchParams.get("rdbCita")).toBe("SLOT-1");
   expect(session.selectedSlot).toBe("selected-in-this-run");
   expect(session.browserContext.pages()).toEqual([page]);
   await session.close();

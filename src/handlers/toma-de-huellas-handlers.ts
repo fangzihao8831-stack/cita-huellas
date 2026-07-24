@@ -1,6 +1,10 @@
 import type { Locator, Page } from "playwright";
 
-import { AppointmentIntent, PageState } from "../domain/index.js";
+import {
+  AppointmentIntent,
+  PageState,
+  type BookingCase,
+} from "../domain/index.js";
 import {
   hasCapability,
   normalizeText,
@@ -157,16 +161,16 @@ const NEXT: SemanticControlSpec = {
 const REQUEST_APPOINTMENT: SemanticControlSpec = {
   role: "button",
   roleNames: ["Solicitar cita"],
-  names: ["solicitarCita"],
-  ids: ["solicitarCita"],
+  names: ["btnEnviar", "solicitarCita"],
+  ids: ["btnEnviar", "solicitarCita"],
   texts: ["Solicitar cita"],
 };
 const CONSULT_APPOINTMENT: SemanticControlSpec = {
   role: "button",
-  roleNames: ["Consultar cita"],
-  names: ["consultarCita"],
-  ids: ["consultarCita"],
-  texts: ["Consultar cita"],
+  roleNames: ["Consultar Citas Confirmadas", "Consultar cita"],
+  names: ["btnConsultar", "consultarCita"],
+  ids: ["btnConsultar", "consultarCita"],
+  texts: ["Consultar Citas Confirmadas", "Consultar cita"],
 };
 const REVIEW_SUBMIT: SemanticControlSpec = {
   role: "button",
@@ -366,16 +370,13 @@ async function selectOffice(
   );
 }
 
-function allowedAfter(...states: PageState[]): readonly PageState[] {
-  return states;
-}
-
 export function createTomaDeHuellasHandlers(
   dependencies: TomaDeHuellasHandlerDependencies,
 ): readonly VerifiedPageHandler[] {
   const { page, bookingCase } = dependencies;
   const actions = dependencies.actionSequence ?? new BrowserActionSequence({
     delayMs: dependencies.actionDelayMs ?? 0,
+    initialDwellMs: dependencies.actionDelayMs ?? 0,
     ...(dependencies.actionSleep === undefined
       ? {}
       : { sleep: dependencies.actionSleep }),
@@ -450,7 +451,7 @@ export function createTomaDeHuellasHandlers(
           "entry-selection-complete",
         );
       },
-      postStates: allowedAfter(PageState.PROCEDURE, PageState.INFORMATION),
+      postStates: [PageState.PROCEDURE, PageState.INFORMATION],
     },
     {
       state: PageState.PROCEDURE,
@@ -487,12 +488,12 @@ export function createTomaDeHuellasHandlers(
           "procedure-selected",
         );
       },
-      postStates: allowedAfter(
+      postStates: [
         PageState.INFORMATION,
         PageState.ACCESS_BRANCH,
         PageState.IDENTITY,
         PageState.NO_SLOTS,
-      ),
+      ],
     },
     {
       state: PageState.INFORMATION,
@@ -510,7 +511,7 @@ export function createTomaDeHuellasHandlers(
         );
         return click(perform, control, "information-accepted");
       },
-      postStates: allowedAfter(PageState.ACCESS_BRANCH, PageState.IDENTITY),
+      postStates: [PageState.ACCESS_BRANCH, PageState.IDENTITY],
     },
     {
       state: PageState.ACCESS_BRANCH,
@@ -526,7 +527,7 @@ export function createTomaDeHuellasHandlers(
           ),
           "access-branch-selected",
         ),
-      postStates: allowedAfter(PageState.IDENTITY),
+      postStates: [PageState.IDENTITY],
     },
     {
       state: PageState.IDENTITY,
@@ -572,7 +573,7 @@ export function createTomaDeHuellasHandlers(
           "identity-entered",
         );
       },
-      postStates: allowedAfter(PageState.OPTIONS),
+      postStates: [PageState.OPTIONS],
     },
     {
       state: PageState.OPTIONS,
@@ -599,12 +600,12 @@ export function createTomaDeHuellasHandlers(
           recovery ? "existing-appointment-requested" : "new-appointment-requested",
         );
       },
-      postStates: allowedAfter(
+      postStates: [
         PageState.OFFICE,
         PageState.IDENTITY,
         PageState.CONFIRMED,
         PageState.RECEIPT,
-      ),
+      ],
     },
     {
       state: PageState.OFFICE,
@@ -625,7 +626,7 @@ export function createTomaDeHuellasHandlers(
           "office-selected",
         );
       },
-      postStates: allowedAfter(PageState.CONTACT, PageState.SLOT),
+      postStates: [PageState.CONTACT, PageState.SLOT],
     },
     {
       state: PageState.CONTACT,
@@ -647,18 +648,18 @@ export function createTomaDeHuellasHandlers(
           "contact-entered",
         );
       },
-      postStates: allowedAfter(PageState.SLOT),
+      postStates: [PageState.SLOT],
     },
     {
       state: PageState.SLOT,
       capability: "slotList",
       precondition: async () =>
-        canResolveControls(page, [
-          { role: "radio" },
-          NEXT,
-      ]),
+        (await hasSelectableSlot(page)) && canResolveControls(page, [NEXT]),
       execute: async () => {
-        const slot = await chooseSlot(page.getByRole("radio"), bookingCase);
+        const slot = await findEarliestSlot(
+          page.getByRole("radio"),
+          bookingCase,
+        );
         await perform(
           async () => {
             if (!(await slot.isChecked())) {
@@ -680,7 +681,7 @@ export function createTomaDeHuellasHandlers(
           "slot-selected",
         );
       },
-      postStates: allowedAfter(PageState.REVIEW),
+      postStates: [PageState.REVIEW],
     },
     {
       state: PageState.REVIEW,
@@ -715,7 +716,7 @@ export function createTomaDeHuellasHandlers(
         });
         return { changed: true, marker: "final-submit-dispatched" };
       },
-      postStates: allowedAfter(PageState.CONFIRMED, PageState.RECEIPT),
+      postStates: [PageState.CONFIRMED, PageState.RECEIPT],
     },
     {
       state: PageState.CONFIRMED,
@@ -731,7 +732,7 @@ export function createTomaDeHuellasHandlers(
           ),
           "confirmation-observed",
         ),
-      postStates: allowedAfter(PageState.RECEIPT),
+      postStates: [PageState.RECEIPT],
     },
   ];
 
@@ -740,35 +741,96 @@ export function createTomaDeHuellasHandlers(
   );
 }
 
-async function chooseSlot(
+async function hasSelectableSlot(page: Page): Promise<boolean> {
+  const radios = page.getByRole("radio");
+  for (let index = 0; index < (await radios.count()); index += 1) {
+    const radio = radios.nth(index);
+    if ((await radio.isVisible()) && (await radio.isEnabled())) return true;
+  }
+  return false;
+}
+
+export async function findEarliestSlot(
   locator: Locator,
-  bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
+  bookingCase: Pick<
+    BookingCase,
+    "acceptableDates" | "acceptableTimeRanges"
+  >,
 ): Promise<Locator> {
   const count = await locator.count();
   if (count === 0) throw new Error("no selectable slots were found");
-  if (
-    bookingCase.acceptableDates.length === 0 &&
-    bookingCase.acceptableTimeRanges.length === 0
-  ) {
-    return locator.first();
-  }
 
+  let firstMatching: Locator | null = null;
+  let earliest: {
+    readonly locator: Locator;
+    readonly chronologicalKey: string;
+  } | null = null;
   for (let index = 0; index < count; index += 1) {
     const radio = locator.nth(index);
-    const label = await radio.evaluate((element) => {
-      const id = element.id;
-      const explicit = id
-        ? document.querySelector(`label[for=${JSON.stringify(id)}]`)
-        : null;
-      return (
-        explicit?.textContent ?? element.closest("label")?.textContent ?? ""
-      ).replace(/\s+/g, " ").trim();
-    });
-    if (slotMatches(label, bookingCase.acceptableDates, bookingCase.acceptableTimeRanges)) {
-      return radio;
+    if (!(await radio.isEnabled())) continue;
+    const label = await slotDescription(radio);
+    if (
+      !slotMatches(
+        label,
+        bookingCase.acceptableDates,
+        bookingCase.acceptableTimeRanges,
+      )
+    ) {
+      continue;
+    }
+    firstMatching ??= radio;
+    const chronologicalKey = slotChronologicalKey(label);
+    if (
+      chronologicalKey !== null &&
+      (earliest === null || chronologicalKey < earliest.chronologicalKey)
+    ) {
+      earliest = { locator: radio, chronologicalKey };
     }
   }
+  if (earliest) return earliest.locator;
+  if (firstMatching) return firstMatching;
   throw new Error("no slot satisfies the booking case preferences");
+}
+
+async function slotDescription(radio: Locator): Promise<string> {
+  return radio.evaluate((element) => {
+    const descriptions: string[] = [];
+    const values: Array<string | null | undefined> = [];
+    values.push(element.getAttribute("aria-label"));
+    values.push(element.getAttribute("title"));
+    const id = element.id;
+    const explicit = id
+      ? document.querySelector(`label[for=${JSON.stringify(id)}]`)
+      : null;
+    values.push(
+      explicit instanceof HTMLElement ? explicit.innerText : explicit?.textContent,
+    );
+    const wrappingLabel = element.closest("label");
+    values.push(wrappingLabel?.innerText);
+
+    let ancestor = element.parentElement;
+    for (let depth = 0; depth < 6 && ancestor; depth += 1) {
+      values.push(ancestor.innerText || ancestor.textContent);
+      ancestor = ancestor.parentElement;
+    }
+    for (const value of values) {
+      const normalized = (value ?? "").replace(/\s+/g, " ").trim();
+      if (normalized.length > 0 && !descriptions.includes(normalized)) {
+        descriptions.push(normalized);
+      }
+    }
+    for (const description of descriptions) {
+      const dates = description.match(
+        /(?:\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{4})/g,
+      );
+      const times = description.match(/(?:[01]?\d|2[0-3]):[0-5]\d/g);
+      if (dates?.length === 1 && times?.length === 1) return description;
+    }
+    return (
+      descriptions[0] ??
+      (element.getAttribute("value") ?? "").replace(/\s+/g, " ").trim()
+    );
+  });
 }
 
 function slotMatches(
@@ -776,16 +838,77 @@ function slotMatches(
   dates: readonly string[],
   ranges: readonly { readonly start: string; readonly end: string }[],
 ): boolean {
-  const dateMatches = dates.length === 0 || dates.some((date) => {
-    const [year, month, day] = date.split("-");
-    return (
-      label.includes(date) ||
-      (year !== undefined && month !== undefined && day !== undefined &&
-        label.includes(`${day}/${month}/${year}`))
-    );
-  });
-  const time = label.match(/\b([01]\d|2[0-3]):[0-5]\d\b/)?.[0];
+  const date = slotDate(label);
+  const dateMatches =
+    dates.length === 0 || (date !== null && dates.includes(date));
+  const time = slotTime(label);
   const timeMatches = ranges.length === 0 ||
-    (time !== undefined && ranges.some(({ start, end }) => time >= start && time < end));
+    (time !== null &&
+      ranges.some(({ start, end }) => time >= start && time < end));
   return dateMatches && timeMatches;
+}
+
+function slotChronologicalKey(label: string): string | null {
+  const date = slotDate(label);
+  const time = slotTime(label);
+  return date === null || time === null ? null : `${date}T${time}`;
+}
+
+function slotDate(label: string): string | null {
+  const iso = label.match(
+    /(\d{4})[./-](\d{1,2})[./-](\d{1,2})/,
+  );
+  if (iso) return validSlotDate(iso[1], iso[2], iso[3]);
+  const european = label.match(
+    /(\d{1,2})[./-](\d{1,2})[./-](\d{4})/,
+  );
+  return european
+    ? validSlotDate(european[3], european[2], european[1])
+    : null;
+}
+
+function slotTime(label: string): string | null {
+  const match = label.match(/([01]?\d|2[0-3]):([0-5]\d)/);
+  return match ? `${match[1]!.padStart(2, "0")}:${match[2]}` : null;
+}
+
+function validSlotDate(
+  yearValue: string | undefined,
+  monthValue: string | undefined,
+  dayValue: string | undefined,
+): string | null {
+  if (!yearValue || !monthValue || !dayValue) return null;
+  const year = Number.parseInt(yearValue, 10);
+  const month = Number.parseInt(monthValue, 10);
+  const day = Number.parseInt(dayValue, 10);
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [
+    31,
+    leapYear ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
+  if (
+    yearValue.length !== 4 ||
+    year < 1 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInMonth[month - 1]!
+  ) {
+    return null;
+  }
+  return [
+    year.toString().padStart(4, "0"),
+    month.toString().padStart(2, "0"),
+    day.toString().padStart(2, "0"),
+  ].join("-");
 }

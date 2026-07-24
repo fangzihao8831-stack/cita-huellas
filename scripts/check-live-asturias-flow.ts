@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { Request } from "playwright";
+import type { Page, Request, Route } from "playwright";
 
 import {
   LiveAppointmentNavigator,
@@ -11,12 +11,20 @@ import {
 import { TomaDeHuellasAdapter } from "../src/adapters/index.js";
 import { launchHeadedChrome } from "../src/app/index.js";
 import { PageState, type BookingCase } from "../src/domain/index.js";
+import { findEarliestSlot } from "../src/handlers/index.js";
+import {
+  discardVerification,
+  verification,
+  VerificationStorage,
+} from "../src/interaction/index.js";
 import { CapabilityExtractor, PageRecognizer } from "../src/recognition/index.js";
 import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,
   LIVE_BROWSER_ACTION_JITTER_MS,
   LIVE_BROWSER_INITIAL_DWELL_MS,
+  LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
+  LIVE_BROWSER_TARGET_SETTLE_MS,
   bindPreloadedRunContext,
   type BrowserActionTimingEvent,
   type FinalSubmitCommand,
@@ -38,6 +46,9 @@ const exerciseAnyOfficeFlow = process.argv.includes("--any-office") ||
   process.argv.includes("--random-office") ||
   process.argv.includes("--to-captcha");
 const continueToCaptcha = process.argv.includes("--to-captcha");
+const verificationStorage = new VerificationStorage({
+  workspaceRoot: process.cwd(),
+});
 
 const localAppData = requireEnvironment("LOCALAPPDATA");
 const configPath = join(
@@ -103,6 +114,8 @@ try {
     delayMs: LIVE_BROWSER_ACTION_DELAY_MS,
     jitterMs: LIVE_BROWSER_ACTION_JITTER_MS,
     initialDwellMs: LIVE_BROWSER_INITIAL_DWELL_MS,
+    targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS,
+    targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
     onTimingEvent: (event) => actionTimingEvents.push(event),
   });
   const proof = await new LiveAppointmentNavigator({
@@ -158,6 +171,10 @@ try {
   }));
   if (exerciseAnyOfficeFlow) {
     let finalSubmitCalls = 0;
+    let earliestSlotSelected = false;
+    let verificationCaptured = false;
+    let verificationPreviewOpened = false;
+    let verificationStored = false;
     const adapter = new TomaDeHuellasAdapter({
       session,
       bookingCase,
@@ -171,6 +188,38 @@ try {
           finalSubmitCalls += 1;
           throw new Error("DRY_RUN_FINAL_SUBMIT_FORBIDDEN");
         },
+      },
+      verification: async (page) => {
+        const radios = page.getByRole("radio");
+        if ((await radios.count()) > 0) {
+          const slot = await findEarliestSlot(radios, bookingCase);
+          await actions.performAt(
+            page,
+            slot,
+            async () => {
+              if (!(await slot.isChecked())) {
+                await slot.click();
+              }
+              if (!(await slot.isChecked())) {
+                throw new Error("earliest slot selection was not committed");
+              }
+            },
+            "check",
+          );
+          earliestSlotSelected = true;
+        }
+        const result = await verification(page);
+        verificationCaptured = result !== null;
+        try {
+          if (result) {
+            verificationStored =
+              (await verificationStorage.store(result)) !== null;
+            await openVerificationPreview(page, result.image);
+            verificationPreviewOpened = true;
+          }
+        } finally {
+          discardVerification(result);
+        }
       },
       stopAtAvailableSlot: !continueToCaptcha,
     });
@@ -190,6 +239,10 @@ try {
       ),
       finalState: result.finalState,
       reason: result.reason ?? null,
+      earliestSlotSelected,
+      verificationCaptured,
+      verificationPreviewOpened,
+      verificationStored,
       submitted: false,
     }));
     if (
@@ -305,6 +358,31 @@ try {
   }
   await session.close().catch(() => undefined);
   await browser.close().catch(() => undefined);
+}
+
+async function openVerificationPreview(
+  sourcePage: Page,
+  image: Buffer,
+): Promise<void> {
+  const context = sourcePage.context();
+  const previewUrl = `http://verification.local/${Date.now()}.png`;
+  const serveFromMemory = (route: Route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "image/png",
+      body: image,
+    });
+  await context.route(previewUrl, serveFromMemory);
+  const preview = await context.newPage();
+  try {
+    await preview.goto(previewUrl, { waitUntil: "load" });
+    await preview.bringToFront();
+  } catch (error) {
+    await preview.close().catch(() => undefined);
+    throw error;
+  } finally {
+    await context.unroute(previewUrl, serveFromMemory);
+  }
 }
 
 interface NavigationTraceEntry {
@@ -423,7 +501,7 @@ function summarizeActionTiming(events: readonly BrowserActionTimingEvent[]) {
   }
   const delays = [...completed].flatMap(([sequence, event]) => {
     const end = delayed.get(sequence);
-    return end ? [end.at - event.at] : [];
+    return end?.pauseReason === "AFTER_SUCCESS" ? [end.at - event.at] : [];
   });
   const minimumDelayMs = delays.length === 0 ? null : Math.floor(Math.min(...delays));
   const orderedStarts = [...started].sort(([left], [right]) => left - right);
@@ -441,6 +519,8 @@ function summarizeActionTiming(events: readonly BrowserActionTimingEvent[]) {
       postDelayMs: completion && delayEnd
         ? Math.floor(delayEnd.at - completion.at)
         : null,
+      scheduledPauseMs: delayEnd?.pauseMs ?? null,
+      pauseReason: delayEnd?.pauseReason ?? null,
       nextActionStartedAfterMs: completion && nextStart
         ? Math.floor(nextStart.at - completion.at)
         : null,
@@ -451,12 +531,30 @@ function summarizeActionTiming(events: readonly BrowserActionTimingEvent[]) {
       completed.size > 0 &&
       started.size === completed.size &&
       completed.size === delayed.size &&
-      delays.every((milliseconds) =>
-        milliseconds >= LIVE_BROWSER_ACTION_DELAY_MS
-      ),
+      [...delayed].every(([sequence, end]) => {
+        const completion = completed.get(sequence);
+        if (!completion) return false;
+        const measuredPauseMs = end.at - completion.at;
+        if (end.pauseReason === "AFTER_SUCCESS") {
+          return end.outcome === "SUCCEEDED" &&
+            end.pauseMs !== null &&
+            end.pauseMs >= LIVE_BROWSER_ACTION_DELAY_MS &&
+            measuredPauseMs >= end.pauseMs;
+        }
+        if (end.pauseReason === "DESTINATION_HANDOFF") {
+          return end.outcome === "SUCCEEDED" && end.pauseMs === 0;
+        }
+        if (end.pauseReason === "ACTION_FAILED") {
+          return end.outcome === "FAILED" && end.pauseMs === 0;
+        }
+        return false;
+      }),
     actionCount: completed.size,
     minimumDelayMs,
     requiredDelayMs: LIVE_BROWSER_ACTION_DELAY_MS,
+    destinationHandoffCount: [...delayed.values()].filter(
+      ({ pauseReason }) => pauseReason === "DESTINATION_HANDOFF",
+    ).length,
     kinds,
     steps,
   };

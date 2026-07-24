@@ -2,14 +2,14 @@ import type { Browser, BrowserContext, Page } from "playwright";
 
 const maximizationTasks = new WeakMap<Page, Promise<void>>();
 
-export class BrowserWindowStateError extends Error {
+class BrowserWindowStateError extends Error {
   public constructor(message: string) {
     super(message);
     this.name = "BrowserWindowStateError";
   }
 }
 
-export function ensurePageWindowMaximized(page: Page): Promise<void> {
+function ensurePageWindowMaximized(page: Page): Promise<void> {
   const existing = maximizationTasks.get(page);
   if (existing) return existing;
   const task = maximizeChromiumPageWindow(page);
@@ -51,11 +51,11 @@ async function maximizeChromiumPageWindow(page: Page): Promise<void> {
   const session = await context.newCDPSession(page);
   try {
     const current = await session.send("Browser.getWindowForTarget");
+    if (current.bounds.windowState === "maximized") return;
     if (
-      current.bounds.windowState === "maximized" ||
+      current.bounds.windowState === "minimized" ||
       current.bounds.windowState === "fullscreen"
-    ) return;
-    if (current.bounds.windowState === "minimized") {
+    ) {
       await session.send("Browser.setWindowBounds", {
         windowId: current.windowId,
         bounds: { windowState: "normal" },
@@ -66,10 +66,7 @@ async function maximizeChromiumPageWindow(page: Page): Promise<void> {
       bounds: { windowState: "maximized" },
     });
     const verified = await session.send("Browser.getWindowForTarget");
-    if (
-      verified.bounds.windowState !== "maximized" &&
-      verified.bounds.windowState !== "fullscreen"
-    ) {
+    if (verified.bounds.windowState !== "maximized") {
       throw new BrowserWindowStateError(
         `browser window remained ${verified.bounds.windowState}`,
       );
