@@ -24,13 +24,13 @@ const choices: readonly Choice[] = [
     key: "1",
     mode: "SMART_AUTO",
     label: "智能自动（推荐）",
-    description: "先批量检查本机和代理，能用谁就用谁，本机优先。",
+    description: "正式运行把本机和代理都加入线路池，按 worker 随机独占分配。",
   },
   {
     key: "2",
     mode: "SMART_PROXY",
     label: "智能只用代理",
-    description: "不使用本机 IP；先批量检查，坏代理直接跳过。",
+    description: "不使用本机 IP；正式运行只从代理线路池随机独占分配。",
   },
   {
     key: "3",
@@ -42,13 +42,13 @@ const choices: readonly Choice[] = [
     key: "4",
     mode: "DIRECT_THEN_PROXY",
     label: "普通顺序模式",
-    description: "先本机、再逐个代理；出错后等一分钟。",
+    description: "保留旧模式名称；正式运行同样把本机和代理加入线路池。",
   },
   {
     key: "5",
     mode: "PROXY_ONLY",
     label: "普通只用代理",
-    description: "不预检，逐个尝试代理。",
+    description: "保留旧模式名称；正式运行只使用代理线路池。",
   },
 ];
 

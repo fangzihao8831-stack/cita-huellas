@@ -23,6 +23,8 @@ export interface LiveBootstrapOptions {
   }) => Promise<ProductionRuntime>;
   readonly now?: Date;
   readonly writeLine?: (line: string) => void;
+  /** Defaults to true; set false when an outer coordinator owns run rotation. */
+  readonly waitForActionRequiredOperatorStop?: boolean;
 }
 
 type GateOutcome =
@@ -168,6 +170,7 @@ export async function runLiveBootstrap(
       ) &&
       execution.result.browserStarted &&
       !execution.result.cleanup.contextClosed &&
+      options.waitForActionRequiredOperatorStop !== false &&
       runtime.waitUntilOperatorStops
     ) {
       await runtime.waitUntilOperatorStops();

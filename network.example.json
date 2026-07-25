@@ -1,5 +1,8 @@
 {
-  "_说明": "这里只改联网方式。省份自动读取 applicant.local.json；代理放在 proxies.local.txt，一行一个。",
+  "_说明": "threads 控制同时运行的浏览器数量；代理每行一个写在 proxies.local.txt。",
   "networkMode": "smart-auto",
-  "proxyFile": "proxies.local.txt"
+  "proxyFile": "proxies.local.txt",
+  "threads": 1,
+  "routeCooldownSeconds": 300,
+  "cycleDelaySeconds": 300
 }

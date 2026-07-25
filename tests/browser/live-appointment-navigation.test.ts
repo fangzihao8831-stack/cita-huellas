@@ -1,8 +1,12 @@
 import { createServer, type RequestListener, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import {
+  createServer as createTcpServer,
+  type AddressInfo,
+  type Socket,
+} from "node:net";
 
 import { chromium, type Browser } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   LiveAppointmentNavigator,
@@ -310,6 +314,65 @@ function navigator(
 }
 
 describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, () => {
+  it("marks a proxy that accepts connections but never responds as a transport failure", async () => {
+    const sockets = new Set<Socket>();
+    const silentProxy = createTcpServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) =>
+      silentProxy.listen(0, "127.0.0.1", resolve)
+    );
+    const address = silentProxy.address() as AddressInfo;
+    const context = await browser.newContext({
+      proxy: { server: `http://127.0.0.1:${address.port}` },
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await bindFreshRunContext(context, {
+      caseId: record.caseId,
+      runId: "run-silent-proxy",
+    });
+    try {
+      await expect(navigator("http://example.invalid/entry", {
+        deadlineMs: 2_000,
+        transitionDwellMs: 500,
+        initialRequestUsesProxy: true,
+        proxyResponsivenessCheck: async () => false,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-silent-proxy",
+      })).rejects.toMatchObject({ code: "PROXY_TRANSPORT_ERROR" });
+    } finally {
+      await session.close();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => silentProxy.close(() => resolve()));
+    }
+  }, 10_000);
+
+  it("cools a responsive proxy when the appointment target itself times out", async () => {
+    const slowTarget = await localServer((_request, response) => {
+      setTimeout(() => response.end("<main></main>"), 1_000);
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-responsive-proxy-slow-target");
+    try {
+      await expect(navigator(`${slowTarget.origin}/entry`, {
+        deadlineMs: 2_000,
+        transitionDwellMs: 100,
+        initialRequestUsesProxy: true,
+        proxyResponsivenessCheck: async () => true,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-responsive-proxy-slow-target",
+      })).rejects.toMatchObject({ code: "NETWORK_TIMEOUT" });
+    } finally {
+      await session.close();
+      await slowTarget.close();
+    }
+  });
+
   it("continues from an exact public entry loaded before Playwright attached", async () => {
     const server = await appointmentFlowServer({
       result: "empty",
@@ -988,6 +1051,63 @@ describe("LiveAppointmentNavigator bounds and binding", { timeout: 15_000 }, () 
     }
   });
 
+  it.each([
+    [403, "BLOCKED"],
+    [429, "RATE_LIMITED"],
+  ] as const)(
+    "classifies an HTTP %i entry response as %s without relying on page text",
+    async (status, code) => {
+      const server = await localServer((_request, response) => {
+        response.statusCode = status;
+        response.setHeader("content-type", "text/html; charset=utf-8");
+        response.end("<main><p>opaque fixture response</p></main>");
+      });
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      const runId = `run-http-${status}`;
+      const session = await freshSession(record, runId);
+      try {
+        await expect(navigator(`${server.origin}/entry`, {
+          deadlineMs: 1_000,
+          transitionDwellMs: 500,
+          pollIntervalMs: 10,
+          maxNoProgressPolls: 2,
+        }).navigateToOptions({
+          session,
+          bookingCase: record,
+          runId,
+        })).rejects.toMatchObject({ code });
+      } finally {
+        await session.close();
+        await server.close();
+      }
+    },
+  );
+
+  it.each([
+    "ERR_CONNECTION_TIMED_OUT",
+    "ERR_TIMED_OUT",
+  ] as const)(
+    "classifies page.goto %s as NETWORK_TIMEOUT",
+    async (navigationCode) => {
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      const runId = `run-${navigationCode.toLowerCase()}`;
+      const session = await freshSession(record, runId);
+      const page = await session.page();
+      vi.spyOn(page, "goto").mockRejectedValueOnce(
+        new Error(`page.goto: net::${navigationCode}`),
+      );
+      try {
+        await expect(navigator("https://fixture.invalid/entry").navigateToOptions({
+          session,
+          bookingCase: record,
+          runId,
+        })).rejects.toMatchObject({ code: "NETWORK_TIMEOUT" });
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
   it("enforces the overall deadline while opening the public entry", async () => {
     const server = await localServer((_request, response) => {
       setTimeout(() => {
@@ -1112,7 +1232,9 @@ describe("receipt browser fetch", () => {
   });
 
   it("reads bounded same-origin HTML bytes from an explicit receipt button target", async () => {
-    const html = Buffer.from("<!doctype html><html><body>fixture receipt</body></html>");
+    const html = Buffer.from(
+      "<!doctype html><html><body>fixture receipt FIXTURE-LOCATOR-1</body></html>",
+    );
     const server = await localServer((request, response) => {
       if (request.url === "/receipt.html") {
         response.setHeader("content-type", "text/html; charset=utf-8");
@@ -1135,6 +1257,33 @@ describe("receipt browser fetch", () => {
         locator: "FIXTURE-LOCATOR-1",
         maxBytes: 1_024,
       })).resolves.toEqual(html);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("rejects a generic HTML response that does not contain the confirmed locator", async () => {
+    const server = await localServer((request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (request.url === "/login.html") {
+        response.end("<!doctype html><html><body>Iniciar sesi\u00f3n</body></html>");
+        return;
+      }
+      response.end(`<main><h1>Justificante</h1>
+        <a href="/login.html">Descargar justificante</a>
+      </main>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      await (await session.page()).goto(`${server.origin}/confirmed`);
+      await expect(navigator(`${server.origin}/entry`).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+      })).rejects.toMatchObject({ code: "RECEIPT_FORMAT_INVALID" });
     } finally {
       await session.close();
       await server.close();

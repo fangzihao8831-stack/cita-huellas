@@ -1,7 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
-import { reserveFinalSubmission, type BookingCase } from "../domain/index.js";
+import {
+  createAuthorizationRecord,
+  reserveFinalSubmission,
+  type AuthorizationRecord,
+  type BookingCase,
+} from "../domain/index.js";
 import { LeaseLostError, leaseStorageKey } from "../lease/index.js";
 import type { FencingToken } from "../lease/index.js";
 import {
@@ -58,6 +63,13 @@ export class PersistentBookingCaseContractMismatchError extends Error {
   public constructor() {
     super("persistent booking case contract does not match live input");
     this.name = "PersistentBookingCaseContractMismatchError";
+  }
+}
+
+export class ExpiredAuthorizationRenewalError extends Error {
+  public constructor(readonly reason: AuthorizationFailureReason) {
+    super(`expired authorization renewal failed: ${reason}`);
+    this.name = "ExpiredAuthorizationRenewalError";
   }
 }
 
@@ -128,6 +140,42 @@ export class SqliteBookingCaseRepository implements BookingCaseRepository {
           stored.submission.dispatchedByRunId,
         );
       return structuredClone(stored);
+    });
+  }
+
+  /**
+   * Administrative preparation operation. It preserves all durable runtime
+   * state and rotates only an authorization that is already expired.
+   */
+  async renewExpiredAuthorization(
+    caseId: string,
+    replacement: AuthorizationRecord,
+    now: Date,
+  ): Promise<BookingCase> {
+    const nowMs = now.getTime();
+    if (!Number.isFinite(nowMs)) throw new Error("INVALID_AUTHORIZATION_RENEWAL_TIME");
+    const normalizedReplacement = createAuthorizationRecord(replacement);
+    return this.transaction(() => {
+      const row = this.find(caseId);
+      if (!row) throw new BookingCaseNotFoundError(caseId);
+      const current = this.decode(row, caseId);
+      const currentVerification = this.authorizationVerifier.verify(current, now);
+      if (currentVerification.valid) return structuredClone(current);
+      if (currentVerification.reason !== "EXPIRED") {
+        throw new ExpiredAuthorizationRenewalError(currentVerification.reason);
+      }
+      const renewed: BookingCase = {
+        ...structuredClone(current),
+        authorizationRecord: normalizedReplacement,
+        revision: row.revision + 1,
+        updatedAt: now.toISOString(),
+      };
+      const replacementVerification = this.authorizationVerifier.verify(renewed, now);
+      if (!replacementVerification.valid) {
+        throw new ExpiredAuthorizationRenewalError(replacementVerification.reason);
+      }
+      this.write(renewed);
+      return structuredClone(renewed);
     });
   }
 

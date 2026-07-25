@@ -28,8 +28,11 @@ const BLOCK_MARKERS = [
 ];
 
 const EXPLICIT_PROXY_CODES = [
+  "ERR_INVALID_AUTH_CREDENTIALS",
+  "ERR_NO_SUPPORTED_PROXIES",
   "ERR_PROXY_CONNECTION_FAILED",
   "ERR_PROXY_AUTH_UNSUPPORTED",
+  "ERR_PROXY_CERTIFICATE_INVALID",
   "ERR_TUNNEL_CONNECTION_FAILED",
   "PROXY_DNS_FAILED",
   "PROXY_HANDSHAKE_FAILED",
@@ -71,8 +74,10 @@ export class ErrorClassifier {
       return { kind: ErrorKind.ORIGIN_ERROR, reason: "origin-http-status" };
     }
     if (
-      evidence.proxyErrorCode &&
-      EXPLICIT_PROXY_CODES.includes(evidence.proxyErrorCode.toUpperCase())
+      ((evidence.proxyErrorCode &&
+        EXPLICIT_PROXY_CODES.includes(evidence.proxyErrorCode.toUpperCase())) ||
+        (evidence.navigationError &&
+          EXPLICIT_PROXY_CODES.includes(evidence.navigationError.toUpperCase())))
     ) {
       return {
         kind: ErrorKind.PROXY_TRANSPORT_ERROR,

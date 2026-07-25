@@ -11,6 +11,7 @@ import {
   BookingCaseStatus,
   ConfirmationSource,
   ReceiptStatus,
+  createAuthorizationRecord,
   createBookingCase,
   recordAppointmentConfirmation,
 } from "../../src/domain/index.js";
@@ -21,12 +22,26 @@ import {
   ReceiptLeaseLostError,
   ReceiptRecoveryTask,
   SqliteReceiptTaskStore,
+  renderHtmlReceiptToPdf,
   type ReceiptArtifactEnvelope,
 } from "../../src/receipt/index.js";
+import {
+  applicantReference,
+  intentFingerprint,
+} from "../../src/security/authorization-verifier.js";
 import { EncryptedJsonStore } from "../../src/security/encrypted-json-store.js";
 import { SqliteBookingCaseRepository } from "../../src/storage/index.js";
+import { SqliteDiscordOutbox } from "../../src/notifications/index.js";
 
-const PDF = Buffer.from("%PDF-1.7\nsynthetic receipt\n%%EOF", "utf8");
+const PDF = await renderHtmlReceiptToPdf(Buffer.from(
+  "<!doctype html><html><body>Receipt PRIVATE-LOCATOR</body></html>",
+));
+const WRONG_APPOINTMENT_PDF = await renderHtmlReceiptToPdf(Buffer.from(
+  "<!doctype html><html><body>Receipt OTHER-LOCATOR</body></html>",
+));
+const LOCATOR_ERROR_PDF = await renderHtmlReceiptToPdf(Buffer.from(
+  "<!doctype html><html><body><h1>Session expired</h1><p>Request PRIVATE-LOCATOR failed</p></body></html>",
+));
 
 async function paths() {
   const base = await mkdtemp(join(tmpdir(), "cita-receipt-durable-"));
@@ -61,6 +76,7 @@ async function seedConfirmedBookingCase(input: {
   readonly caseId: string;
   readonly locator: string;
   readonly now: number;
+  readonly submitted?: boolean;
 }) {
   const cases = new SqliteBookingCaseRepository(input.database, input.encryptionKey);
   const leases = new SqliteLeaseRepository(input.database);
@@ -84,6 +100,21 @@ async function seedConfirmedBookingCase(input: {
     nextRunAt: null,
     now: new Date(input.now).toISOString(),
   });
+  if (input.submitted === true) {
+    initial.authorizationRecord = createAuthorizationRecord({
+      schemaVersion: "1",
+      authorizationId: "seed-authorization",
+      bookingCaseId: input.caseId,
+      applicantRef: applicantReference(initial),
+      operation: AppointmentIntent.CREATE_NEW,
+      intentFingerprint: intentFingerprint(initial),
+      allowWebsiteNavigation: true,
+      allowFinalSubmit: true,
+      issuedAt: new Date(input.now - 1_000).toISOString(),
+      expiresAt: new Date(input.now + 60_000).toISOString(),
+      revokedAt: null,
+    });
+  }
   await cases.importOrLoadContract(initial);
   const lease = await leases.acquire({
     bookingCaseId: initial.caseId,
@@ -92,14 +123,27 @@ async function seedConfirmedBookingCase(input: {
     now: input.now,
     ttlMs: 60_000,
   });
-  const confirmed = recordAppointmentConfirmation(initial, {
+  const submissionBase = input.submitted === true
+    ? await cases.reserveFinalSubmit(
+        initial.caseId,
+        lease,
+        new Date(input.now + 1).toISOString(),
+        input.now + 1,
+      )
+    : initial;
+  const recorded = recordAppointmentConfirmation(submissionBase, {
     confirmationId: input.locator,
     source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
-    confirmedAt: new Date(input.now + 1).toISOString(),
+    confirmedAt: new Date(input.now + 2).toISOString(),
     appointmentAt: null,
   });
-  const stored = await cases.save(confirmed, initial.revision, lease, input.now + 1);
-  await leases.release(lease, input.now + 2);
+  const stored = await cases.save(
+    recorded,
+    submissionBase.revision,
+    lease,
+    input.now + 2,
+  );
+  await leases.release(lease, input.now + 3);
   return { cases, leases, bookingCase: stored };
 }
 
@@ -293,9 +337,167 @@ describe("SqliteReceiptTaskStore", () => {
     seeded.cases.close();
     seeded.leases.close();
   });
+
+  it("atomically queues only a newly submitted confirmation after verified PDF receipt persistence", async () => {
+    const location = await paths();
+    const receiptKey = randomBytes(32);
+    const stateKey = randomBytes(32);
+    const caseId = "PRIVATE-CASE";
+    const locator = "PRIVATE-LOCATOR";
+    const publicPdf = join(
+      location.workspace,
+      "output",
+      "pdf",
+      "cita-test-private-locator.pdf",
+    );
+    await mkdir(join(location.workspace, "output", "pdf"), { recursive: true });
+    await writeFile(publicPdf, PDF);
+    const seeded = await seedConfirmedBookingCase({
+      database: location.database,
+      encryptionKey: stateKey,
+      caseId,
+      locator,
+      now: 1_000,
+      submitted: true,
+    });
+    const store = new SqliteReceiptTaskStore(location.database, receiptKey, {
+      bookingStateEncryptionKey: stateKey,
+    });
+    const task = await store.ensureTask({
+      caseId,
+      locator,
+      receiptStatus: ReceiptStatus.PENDING,
+      destination: pathToFileURL(location.destination).href,
+      now: 1_003,
+    });
+    const receiptLease = await store.acquire({
+      taskId: task.taskId,
+      taskRunId: "receipt-run-1",
+      workerId: "receipt-worker-1",
+      now: 1_003,
+      ttlMs: 60_000,
+    });
+    const sourceReceipt = Buffer.from(
+      "<html><body>verified source receipt</body></html>",
+      "utf8",
+    );
+    await store.recordExistingVerifiedArtifact(receiptLease, 1_004, {
+      sha256: `sha256:${createHash("sha256").update(sourceReceipt).digest("hex")}`,
+      byteLength: sourceReceipt.length,
+    });
+    await store.persistBookingCaseReceipt({
+      fence: receiptLease,
+      status: ReceiptStatus.SAVED,
+      receiptRef: pathToFileURL(publicPdf).href,
+      updatedAt: new Date(1_005).toISOString(),
+      now: 1_005,
+    });
+
+    const outbox = new SqliteDiscordOutbox(location.database, receiptKey, {
+      workspaceRoot: location.workspace,
+      workerIdFactory: () => "discord-worker",
+    });
+    const claim = outbox.claimDue(1_006);
+    expect(claim?.notification).toMatchObject({
+      receiptTaskId: task.taskId,
+      fullName: "TEST PERSON",
+      locator,
+      pdfUri: pathToFileURL(publicPdf).href,
+      pdfByteLength: PDF.length,
+      pdfSha256: `sha256:${createHash("sha256").update(PDF).digest("hex")}`,
+    });
+    outbox.close();
+    store.close();
+    seeded.cases.close();
+    seeded.leases.close();
+  });
 });
 
 describe("ReceiptRecoveryTask", () => {
+  it("publishes a real PDF reference and rebuilds it from the encrypted archive without downloading again", async () => {
+    const location = await paths();
+    const store = new SqliteReceiptTaskStore(location.database, randomBytes(32));
+    const encryptedStore = new EncryptedJsonStore(randomBytes(32));
+    const downloader = vi.fn(async () => PDF);
+    const publicPdf = join(location.workspace, "output", "pdf", "cita-person-locator.pdf");
+    let publishFails = true;
+    const updateConfirmationStatus = vi.fn(async () => undefined);
+    const recovery = new ReceiptRecoveryTask({
+      store,
+      downloader,
+      encryptedStore,
+      destinationFor: () => pathToFileURL(location.destination).href,
+      publishVerifiedReceipt: async ({ bytes, mediaType }) => {
+        expect(mediaType).toBe("application/pdf");
+        if (publishFails) throw new Error("fixture export failure");
+        await mkdir(join(location.workspace, "output", "pdf"), { recursive: true });
+        await writeFile(publicPdf, bytes);
+        return pathToFileURL(publicPdf).href;
+      },
+      workspaceRoot: location.workspace,
+      updateConfirmationStatus,
+      taskRunIdFactory: idFactory("receipt-run"),
+      workerIdFactory: idFactory("receipt-worker"),
+      clock: () => new Date("2026-07-20T10:00:00.000Z"),
+      leaseTtlMs: 60_000,
+    });
+
+    await expect(recovery.run(input())).resolves.toMatchObject({
+      status: ReceiptStatus.RETRY_REQUIRED,
+    });
+    publishFails = false;
+    await expect(recovery.run(input(ReceiptStatus.RETRY_REQUIRED))).resolves.toMatchObject({
+      status: ReceiptStatus.SAVED,
+    });
+    expect(downloader).toHaveBeenCalledTimes(1);
+    expect(await readFile(publicPdf)).toEqual(PDF);
+    expect(updateConfirmationStatus).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: ReceiptStatus.SAVED,
+        receiptRef: pathToFileURL(publicPdf).href,
+      }),
+    );
+    store.close();
+  });
+
+  it("rejects an error page before archiving it and retries a fresh download", async () => {
+    const location = await paths();
+    const store = new SqliteReceiptTaskStore(location.database, randomBytes(32));
+    const downloader = vi.fn(async () => Buffer.from(
+      "<html><body>TEST PERSON: Error al descargar el justificante de cita previa PRIVATE-LOCATOR</body></html>",
+    ));
+    const publishVerifiedReceipt = vi.fn(async () => "file:///unexpected.pdf");
+    const recovery = new ReceiptRecoveryTask({
+      store,
+      downloader,
+      encryptedStore: new EncryptedJsonStore(randomBytes(32)),
+      destinationFor: () => pathToFileURL(location.destination).href,
+      expectedReceiptFor: async () => ({
+        locator: "PRIVATE-LOCATOR",
+        fullName: "TEST PERSON",
+        appointmentDate: "2026-08-01",
+        appointmentTime: "09:00",
+        office: "OVIEDO",
+        procedure: "TOMA DE HUELLAS",
+      }),
+      publishVerifiedReceipt,
+      workspaceRoot: location.workspace,
+      updateConfirmationStatus: async () => undefined,
+      taskRunIdFactory: idFactory("error-receipt-run"),
+      workerIdFactory: idFactory("error-receipt-worker"),
+      clock: () => new Date("2026-07-20T10:00:00.000Z"),
+    });
+
+    await expect(recovery.run(input())).resolves.toMatchObject({
+      status: ReceiptStatus.RETRY_REQUIRED,
+    });
+    await expect(recovery.run(input(ReceiptStatus.RETRY_REQUIRED))).resolves
+      .toMatchObject({ status: ReceiptStatus.RETRY_REQUIRED });
+    expect(downloader).toHaveBeenCalledTimes(2);
+    expect(publishVerifiedReceipt).not.toHaveBeenCalled();
+    store.close();
+  });
+
   it("uses its receipt-task fence to persist the encrypted BookingCase receipt", async () => {
     const location = await paths();
     const receiptKey = randomBytes(32);
@@ -695,6 +897,47 @@ describe("ReceiptRecoveryTask", () => {
     restartedStore.close();
   });
 
+  it("keeps using a verified legacy archive path after the destination naming changes", async () => {
+    const location = await paths();
+    const databaseKey = randomBytes(32);
+    const artifactKey = randomBytes(32);
+    const legacyDestination = location.destination;
+    const replacementDestination = join(
+      location.vault,
+      "case-and-locator.receipt.enc.json",
+    );
+    const store = new SqliteReceiptTaskStore(location.database, databaseKey);
+    const encryptedStore = new EncryptedJsonStore(artifactKey);
+    const downloader = vi.fn(async () => PDF);
+    const common = {
+      store,
+      downloader,
+      encryptedStore,
+      workspaceRoot: location.workspace,
+      updateConfirmationStatus: async () => undefined,
+      taskRunIdFactory: idFactory("receipt-run-migration"),
+      workerIdFactory: idFactory("receipt-worker-migration"),
+      clock: () => new Date("2026-07-20T10:00:00.000Z"),
+      leaseTtlMs: 60_000,
+    } as const;
+    await new ReceiptRecoveryTask({
+      ...common,
+      destinationFor: () => pathToFileURL(legacyDestination).href,
+    }).run(input());
+
+    await expect(new ReceiptRecoveryTask({
+      ...common,
+      destinationFor: () => pathToFileURL(replacementDestination).href,
+    }).run(input(ReceiptStatus.SAVED))).resolves.toMatchObject({
+      status: ReceiptStatus.SAVED,
+      alreadyComplete: true,
+    });
+    expect(downloader).toHaveBeenCalledTimes(1);
+    await expect(readFile(legacyDestination)).resolves.toBeInstanceOf(Buffer);
+    await expect(readFile(replacementDestination)).rejects.toThrow();
+    store.close();
+  });
+
   it("adopts a verified artifact left by a crash between atomic publish and metadata commit", async () => {
     const location = await paths();
     const databaseKey = randomBytes(32);
@@ -768,6 +1011,39 @@ describe("ReceiptRecoveryTask", () => {
     expect(updateConfirmationStatus).toHaveBeenCalledWith(
       expect.objectContaining({ status: ReceiptStatus.RETRY_REQUIRED }),
     );
+    store.close();
+  });
+
+  it.each([
+    ["another appointment", WRONG_APPOINTMENT_PDF],
+    ["a locator-bearing error page", LOCATOR_ERROR_PDF],
+  ])("does not archive or save %s", async (_label, invalidPdf) => {
+    const location = await paths();
+    const store = new SqliteReceiptTaskStore(location.database, randomBytes(32));
+    const updateConfirmationStatus = vi.fn(async () => undefined);
+    const publishVerifiedReceipt = vi.fn(async () => "file:///unexpected.pdf");
+    const task = new ReceiptRecoveryTask({
+      store,
+      downloader: async () => invalidPdf,
+      encryptedStore: new EncryptedJsonStore(randomBytes(32)),
+      destinationFor: () => pathToFileURL(location.destination).href,
+      publishVerifiedReceipt,
+      workspaceRoot: location.workspace,
+      updateConfirmationStatus,
+      taskRunIdFactory: () => "receipt-run-wrong",
+      workerIdFactory: () => "receipt-worker-wrong",
+      clock: () => new Date("2026-07-20T10:00:00.000Z"),
+      leaseTtlMs: 60_000,
+    });
+
+    await expect(task.run(input())).resolves.toMatchObject({
+      status: ReceiptStatus.RETRY_REQUIRED,
+    });
+    await expect(readFile(location.destination)).rejects.toThrow();
+    expect(updateConfirmationStatus).not.toHaveBeenCalledWith(
+      expect.objectContaining({ status: ReceiptStatus.SAVED }),
+    );
+    expect(publishVerifiedReceipt).not.toHaveBeenCalled();
     store.close();
   });
 });

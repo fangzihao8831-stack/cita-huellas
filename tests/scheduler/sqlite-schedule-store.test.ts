@@ -296,6 +296,23 @@ describe("SqliteScheduleStore atomic NO_SLOTS transition", () => {
     expect(await store.list()).toHaveLength(1);
     store.close();
   });
+
+  it("lets the batch coordinator discard only unclaimed retries for one case", async () => {
+    const path = await databasePath();
+    const key = randomBytes(32);
+    const store = new SqliteScheduleStore(path, {
+      encryptionKey: key,
+      clock: () => new Date(NOW),
+    });
+    await store.put(run({ runId: "case-1-a" }));
+    await store.put(run({ runId: "case-1-b" }));
+    await store.put(run({ caseId: "case-2", runId: "case-2-a" }));
+    await expect(store.discardUnclaimedForCase("case-1")).resolves.toBe(2);
+    await expect(store.list()).resolves.toEqual([
+      run({ caseId: "case-2", runId: "case-2-a" }),
+    ]);
+    store.close();
+  });
 });
 
 describe("SqliteScheduleStore durable claims", () => {

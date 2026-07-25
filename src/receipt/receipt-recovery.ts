@@ -15,6 +15,11 @@ import {
   type ReceiptTaskFence,
   type SqliteReceiptTaskStore,
 } from "./sqlite-receipt-task-store.js";
+import {
+  receiptHasExpectedContent,
+  receiptHasExpectedLocator,
+  type ReceiptContentExpectation,
+} from "./verified-pdf-exporter.js";
 
 export interface ReceiptRecoveryInput {
   readonly caseId: string;
@@ -36,6 +41,8 @@ interface ReceiptConfirmationStatusUpdate {
   readonly caseId: string;
   readonly status: ReceiptStatus.SAVED | ReceiptStatus.RETRY_REQUIRED;
   readonly receiptRef: string | null;
+  readonly publishedPdfSha256: string | null;
+  readonly publishedPdfByteLength: number | null;
   readonly fence: ReceiptTaskFence;
   readonly updatedAt: string;
 }
@@ -57,7 +64,30 @@ export interface ReceiptRecoveryDependencies {
   /** Preferred when the downloader must bind a fresh browser session to the case. */
   readonly downloaderFor?: (input: ReceiptDownloadInput) => Promise<Buffer>;
   readonly encryptedStore: ReceiptEncryptedStore | EncryptedJsonStore;
-  readonly destinationFor: (caseId: string) => string | Promise<string>;
+  readonly destinationFor: (
+    caseId: string,
+    locator: string,
+  ) => string | Promise<string>;
+  /**
+   * Production composition supplies the durable confirmation fields. They are
+   * verified before an artifact becomes the canonical encrypted archive.
+   */
+  readonly expectedReceiptFor?: (
+    input: ReceiptDownloadInput,
+  ) => ReceiptContentExpectation | Promise<ReceiptContentExpectation>;
+  /** Optional verified, human-readable PDF copy. Its evidence becomes receiptRef metadata. */
+  readonly publishVerifiedReceipt?: (input: {
+    readonly caseId: string;
+    readonly locator: string;
+    readonly mediaType: ReceiptArtifactEnvelope["mediaType"];
+    readonly bytes: Buffer;
+    readonly sha256: string;
+    readonly byteLength: number;
+  }) => Promise<string | {
+    readonly uri: string;
+    readonly sha256: string;
+    readonly byteLength: number;
+  }>;
   readonly workspaceRoot: string;
   readonly updateConfirmationStatus: (
     update: ReceiptConfirmationStatusUpdate,
@@ -101,20 +131,19 @@ export class ReceiptRecoveryTask {
 
   async run(input: ReceiptRecoveryInput): Promise<ReceiptRecoveryResult> {
     validateInput(input);
-    let destination: string;
+    let requestedDestination: string;
     try {
-      destination = await this.dependencies.destinationFor(input.caseId);
+      requestedDestination = await this.dependencies.destinationFor(
+        input.caseId,
+        input.locator,
+      );
     } catch {
       throw new ReceiptConfigurationError();
     }
-    const paths = validateExternalDestination(
-      destination,
-      this.dependencies.workspaceRoot,
-    );
     const initialClock = this.readClock();
     const task = await this.dependencies.store.ensureTask({
       ...input,
-      destination,
+      destination: requestedDestination,
       now: initialClock.epochMs,
     });
     const lease = await this.dependencies.store.acquire({
@@ -124,7 +153,7 @@ export class ReceiptRecoveryTask {
       now: initialClock.epochMs,
       ttlMs: this.leaseTtlMs,
     });
-    const temporaryPath = `${paths.destinationPath}.stage.${stageSuffix(lease)}`;
+    let temporaryPath: string | null = null;
     let completed = false;
     let primaryError: unknown;
     try {
@@ -134,11 +163,16 @@ export class ReceiptRecoveryTask {
       );
       if (
         payload.caseId !== input.caseId ||
-        payload.locator !== input.locator ||
-        payload.destination !== destination
+        payload.locator !== input.locator
       ) {
         throw new Error("receipt task binding mismatch");
       }
+      const expectedContent = await this.expectedContent(payload);
+      const paths = validateExternalDestination(
+        payload.destination,
+        this.dependencies.workspaceRoot,
+      );
+      temporaryPath = `${paths.destinationPath}.stage.${stageSuffix(lease)}`;
       const current = await this.dependencies.store.getTask(task.taskId);
       if (!current) throw new Error("receipt task state unavailable");
 
@@ -155,19 +189,27 @@ export class ReceiptRecoveryTask {
           destinationExists
         ) {
           try {
-            const recoveredMetadata = await this.verifyEncryptedArtifact(
+            const recovered = await this.verifyEncryptedArtifact(
               paths.destinationUri,
               task.taskId,
+              payload.locator,
+              expectedContent,
             );
             await this.dependencies.store.recordExistingVerifiedArtifact(
               lease,
               this.readClock().epochMs,
-              recoveredMetadata,
+              recovered,
+            );
+            const published = await this.publishReceipt(
+              payload.caseId,
+              payload.locator,
+              recovered,
+              paths.destinationUri,
             );
             const updated = await this.saved(
               lease,
               payload.caseId,
-              paths.destinationUri,
+              published,
             );
             completed = updated.status === ReceiptStatus.SAVED;
             return { ...updated, alreadyComplete: completed };
@@ -190,27 +232,35 @@ export class ReceiptRecoveryTask {
           };
         }
         try {
-          await this.verifyEncryptedArtifact(
+          const verified = await this.verifyEncryptedArtifact(
             paths.destinationUri,
             task.taskId,
+            payload.locator,
+            expectedContent,
             {
               sha256: current.artifactSha256,
               byteLength: current.artifactByteLength,
             },
           );
+          const published = await this.publishReceipt(
+            payload.caseId,
+            payload.locator,
+            verified,
+            paths.destinationUri,
+          );
+          const updated = await this.saved(
+            lease,
+            payload.caseId,
+            published,
+          );
+          completed = updated.status === ReceiptStatus.SAVED;
+          return { ...updated, alreadyComplete: completed };
         } catch {
           return {
             ...(await this.retryRequired(lease, payload.caseId)),
             alreadyComplete: false,
           };
         }
-        const updated = await this.saved(
-          lease,
-          payload.caseId,
-          paths.destinationUri,
-        );
-        completed = updated.status === ReceiptStatus.SAVED;
-        return { ...updated, alreadyComplete: completed };
       }
 
       await this.dependencies.store.heartbeat(
@@ -227,6 +277,14 @@ export class ReceiptRecoveryTask {
           : this.dependencies.downloader(payload.locator)
       );
       const mediaType = validateReceiptBytes(receipt);
+      if (!(await this.matchesExpectedReceipt(
+        receipt,
+        mediaType,
+        payload.locator,
+        expectedContent,
+      ))) {
+        throw new Error("receipt verification failed");
+      }
       const metadata = receiptMetadata(receipt);
       const artifact: ReceiptArtifactEnvelope = {
         schemaVersion: 1,
@@ -250,6 +308,8 @@ export class ReceiptRecoveryTask {
       await this.verifyEncryptedArtifact(
         pathToFileUri(temporaryPath),
         task.taskId,
+        payload.locator,
+        expectedContent,
         metadata,
       );
       await this.dependencies.store.commitVerifiedArtifact(
@@ -259,20 +319,31 @@ export class ReceiptRecoveryTask {
         paths.destinationPath,
         metadata,
       );
+      const published = await this.publishReceipt(
+        payload.caseId,
+        payload.locator,
+        { ...metadata, bytes: receipt, mediaType },
+        paths.destinationUri,
+      );
       const updated = await this.saved(
         lease,
         payload.caseId,
-        paths.destinationUri,
+        published,
       );
       completed = updated.status === ReceiptStatus.SAVED;
       return { ...updated, alreadyComplete: false };
     } catch (error) {
       primaryError = error;
-      if (error instanceof ReceiptLeaseLostError) throw error;
+      if (
+        error instanceof ReceiptLeaseLostError ||
+        error instanceof ReceiptConfigurationError
+      ) throw error;
       const result = await this.retryRequired(lease, input.caseId);
       return { ...result, alreadyComplete: false };
     } finally {
-      await rm(temporaryPath, { force: true }).catch(() => undefined);
+      if (temporaryPath !== null) {
+        await rm(temporaryPath, { force: true }).catch(() => undefined);
+      }
       try {
         await this.dependencies.store.release(lease, this.readClock().epochMs);
       } catch (releaseError) {
@@ -288,7 +359,11 @@ export class ReceiptRecoveryTask {
   private async saved(
     fence: ReceiptTaskFence,
     caseId: string,
-    receiptRef: string,
+    published: {
+      readonly uri: string;
+      readonly sha256: string;
+      readonly byteLength: number;
+    },
   ): Promise<Pick<ReceiptRecoveryResult, "status" | "taskId">> {
     const clock = this.readClock();
     await this.dependencies.store.assertFence(fence, clock.epochMs);
@@ -296,7 +371,9 @@ export class ReceiptRecoveryTask {
       await this.dependencies.updateConfirmationStatus({
         caseId,
         status: ReceiptStatus.SAVED,
-        receiptRef,
+        receiptRef: published.uri,
+        publishedPdfSha256: published.sha256,
+        publishedPdfByteLength: published.byteLength,
         fence,
         updatedAt: clock.iso,
       });
@@ -318,6 +395,8 @@ export class ReceiptRecoveryTask {
         caseId,
         status: ReceiptStatus.RETRY_REQUIRED,
         receiptRef: null,
+        publishedPdfSha256: null,
+        publishedPdfByteLength: null,
         fence,
         updatedAt: clock.iso,
       });
@@ -330,8 +409,13 @@ export class ReceiptRecoveryTask {
   private async verifyEncryptedArtifact(
     uri: string,
     expectedTaskId: string,
+    expectedLocator: string,
+    expectedContent: ReceiptContentExpectation | null,
     expected?: ReceiptArtifactMetadata,
-  ): Promise<ReceiptArtifactMetadata> {
+  ): Promise<ReceiptArtifactMetadata & {
+    readonly bytes: Buffer;
+    readonly mediaType: ReceiptArtifactEnvelope["mediaType"];
+  }> {
     const value = await this.dependencies.encryptedStore.read(uri);
     if (!isRecord(value)) throw new Error("receipt verification failed");
     if (
@@ -349,6 +433,14 @@ export class ReceiptRecoveryTask {
     }
     const bytes = strictBase64(value.content);
     const detectedMediaType = validateReceiptBytes(bytes);
+    if (!(await this.matchesExpectedReceipt(
+      bytes,
+      detectedMediaType,
+      expectedLocator,
+      expectedContent,
+    ))) {
+      throw new Error("receipt verification failed");
+    }
     const actual = receiptMetadata(bytes);
     if (
       detectedMediaType !== value.mediaType ||
@@ -359,7 +451,68 @@ export class ReceiptRecoveryTask {
     ) {
       throw new Error("receipt verification failed");
     }
-    return actual;
+    return { ...actual, bytes, mediaType: detectedMediaType };
+  }
+
+  private async expectedContent(
+    input: ReceiptDownloadInput,
+  ): Promise<ReceiptContentExpectation | null> {
+    if (!this.dependencies.expectedReceiptFor) return null;
+    const expected = await this.dependencies.expectedReceiptFor(input);
+    if (
+      expected.locator !== input.locator ||
+      typeof expected.fullName !== "string" ||
+      expected.fullName.trim() === ""
+    ) throw new Error("receipt verification failed");
+    return expected;
+  }
+
+  private matchesExpectedReceipt(
+    bytes: Buffer,
+    mediaType: ReceiptArtifactEnvelope["mediaType"],
+    locator: string,
+    expected: ReceiptContentExpectation | null,
+  ): Promise<boolean> {
+    return expected === null
+      ? receiptHasExpectedLocator(bytes, mediaType, locator)
+      : receiptHasExpectedContent(bytes, mediaType, expected);
+  }
+
+  private async publishReceipt(
+    caseId: string,
+    locator: string,
+    verified: ReceiptArtifactMetadata & {
+      readonly bytes: Buffer;
+      readonly mediaType: ReceiptArtifactEnvelope["mediaType"];
+    },
+    fallbackRef: string,
+  ): Promise<{
+    readonly uri: string;
+    readonly sha256: string;
+    readonly byteLength: number;
+  }> {
+    if (!this.dependencies.publishVerifiedReceipt) {
+      return {
+        uri: fallbackRef,
+        sha256: verified.sha256,
+        byteLength: verified.byteLength,
+      };
+    }
+    const published = await this.dependencies.publishVerifiedReceipt({
+      caseId,
+      locator,
+      mediaType: verified.mediaType,
+      bytes: verified.bytes,
+      sha256: verified.sha256,
+      byteLength: verified.byteLength,
+    });
+    return typeof published === "string"
+      ? {
+          uri: published,
+          sha256: verified.sha256,
+          byteLength: verified.byteLength,
+        }
+      : published;
   }
 
   private readClock(): { epochMs: number; iso: string } {

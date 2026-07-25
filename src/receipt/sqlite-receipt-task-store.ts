@@ -1,6 +1,7 @@
-import { createHmac } from "node:crypto";
-import { renameSync } from "node:fs";
+import { createHash, createHmac } from "node:crypto";
+import { readFileSync, renameSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 
 import {
   ReceiptStatus,
@@ -13,6 +14,11 @@ import {
   encryptJsonValue,
   type EncryptedEnvelope,
 } from "../security/encrypted-json-store.js";
+import {
+  enqueueDiscordBookingNotificationInTransaction,
+  ensureDiscordNotificationOutboxSchema,
+  isDiscordBookingNotificationEligible,
+} from "../notifications/sqlite-discord-outbox.js";
 import { bookingCaseAdditionalData } from "../storage/sqlite-booking-case-repository.js";
 
 export class ReceiptLeaseConflictError extends Error {
@@ -102,6 +108,8 @@ export interface PersistBookingCaseReceiptInput {
   readonly fence: ReceiptTaskFence;
   readonly status: ReceiptStatus.SAVED | ReceiptStatus.RETRY_REQUIRED;
   readonly receiptRef: string | null;
+  readonly publishedPdfSha256?: string | null;
+  readonly publishedPdfByteLength?: number | null;
   readonly updatedAt: string;
   readonly now: number;
 }
@@ -177,6 +185,7 @@ export class SqliteReceiptTaskStore {
         updated_at INTEGER NOT NULL
       ) STRICT;
     `);
+    ensureDiscordNotificationOutboxSchema(this.database);
   }
 
   close(): void {
@@ -195,8 +204,7 @@ export class SqliteReceiptTaskStore {
         const payload = this.decodePayload(current);
         if (
           payload.caseId !== input.caseId ||
-          payload.locator !== input.locator ||
-          payload.destination !== input.destination
+          payload.locator !== input.locator
         ) {
           throw new ReceiptTaskIntegrityError();
         }
@@ -461,6 +469,40 @@ export class SqliteReceiptTaskStore {
           row.submit_run_id,
         );
       if (result.changes !== 1) throw new ReceiptTaskIntegrityError();
+      if (
+        input.status === ReceiptStatus.SAVED &&
+        input.receiptRef !== null &&
+        task.artifact_sha256 !== null &&
+        task.artifact_byte_length !== null &&
+        isDiscordBookingNotificationEligible(
+          updated,
+          payload.locator,
+          input.receiptRef,
+        )
+      ) {
+        const publishedPdf =
+          input.publishedPdfSha256 !== undefined &&
+            input.publishedPdfSha256 !== null &&
+            input.publishedPdfByteLength !== undefined &&
+            input.publishedPdfByteLength !== null
+            ? {
+                sha256: input.publishedPdfSha256,
+                byteLength: input.publishedPdfByteLength,
+              }
+            : verifiedPublishedPdfMetadata(input.receiptRef);
+        validateMetadata(publishedPdf);
+        enqueueDiscordBookingNotificationInTransaction({
+          database: this.database,
+          encryptionKey: this.encryptionKey,
+          bookingCase: updated,
+          receiptTaskId: task.task_id,
+          receiptLocator: payload.locator,
+          receiptRef: input.receiptRef,
+          artifactSha256: publishedPdf.sha256,
+          artifactByteLength: publishedPdf.byteLength,
+          now: input.now,
+        });
+      }
     });
   }
 
@@ -657,6 +699,32 @@ function taskAdditionalData(taskId: string): string {
   return `cita-huellas:receipt-task:v1:${taskId}`;
 }
 
+function verifiedPublishedPdfMetadata(
+  receiptRef: string,
+): ReceiptArtifactMetadata {
+  let bytes: Buffer;
+  try {
+    if (!receiptRef.startsWith("file:")) throw new Error();
+    bytes = readFileSync(fileURLToPath(receiptRef));
+  } catch {
+    throw new ReceiptTaskIntegrityError();
+  }
+  if (
+    bytes.length < 10 ||
+    !bytes.subarray(0, 5).equals(Buffer.from("%PDF-", "ascii")) ||
+    !bytes
+      .subarray(Math.max(0, bytes.length - 128))
+      .toString("ascii")
+      .includes("%%EOF")
+  ) {
+    throw new ReceiptTaskIntegrityError();
+  }
+  return {
+    sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+    byteLength: bytes.length,
+  };
+}
+
 function validateAcquire(input: AcquireReceiptTaskInput): void {
   requireIdentifier(input.taskId, "taskId");
   requireIdentifier(input.taskRunId, "taskRunId");
@@ -696,6 +764,20 @@ function validatePersistBookingCaseReceipt(
   }
   if (input.receiptRef !== null && typeof input.receiptRef !== "string") {
     throw new TypeError("receipt persistence reference is invalid");
+  }
+  const publishedHash = input.publishedPdfSha256;
+  const publishedLength = input.publishedPdfByteLength;
+  if (
+    (publishedHash === null || publishedHash === undefined) !==
+      (publishedLength === null || publishedLength === undefined)
+  ) {
+    throw new TypeError("published PDF metadata is incomplete");
+  }
+  if (publishedHash !== null && publishedHash !== undefined) {
+    validateMetadata({
+      sha256: publishedHash,
+      byteLength: publishedLength!,
+    });
   }
   if (
     typeof input.updatedAt !== "string" ||

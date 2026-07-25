@@ -16,6 +16,7 @@ import { resolveProcedureChoice } from "../src/config/procedure-options.js";
 import {
   AuthorizationVerifier,
   EncryptedJsonStore,
+  applicantCaseFingerprint,
   applicantReference,
   intentFingerprint,
   type LocalApplicant,
@@ -28,8 +29,14 @@ interface ApplicantVault {
 }
 
 interface LiveRunConfig {
-  readonly schemaVersion: 1;
-  readonly caseId: string;
+  readonly schemaVersion: 2;
+  readonly caseId: string | null;
+  readonly cases: readonly {
+    readonly applicantId: string;
+    readonly applicantFingerprint: string;
+    readonly caseId: string;
+    readonly interactionEventUri: string;
+  }[];
   readonly bookingCaseUri: string;
   readonly bookingCaseKeyPath: string;
   readonly interactionEventUri: string;
@@ -56,6 +63,7 @@ const bookingCasePath = join(liveDataDirectory, "cases.enc.json");
 const bookingCaseKeyPath = join(liveKeyDirectory, "booking-case.key");
 const interactionHmacKeyPath = join(liveKeyDirectory, "interaction-hmac.key");
 const interactionEventPath = join(liveDataDirectory, "interaction-event.json");
+const interactionEventDirectory = join(liveDataDirectory, "interaction-events");
 const liveRunConfigPath = join(liveDataDirectory, "run-config.json");
 const productionStatePath = join(
   localAppData,
@@ -73,77 +81,100 @@ if (vault.schemaVersion !== 1 || !Array.isArray(vault.applicants)) {
   throw new Error("applicant vault schema is invalid");
 }
 const enabled = vault.applicants.filter(({ enabled }) => enabled);
-if (enabled.length !== 1) {
-  throw new Error("exactly one enabled applicant is required for a live run");
+if (new Set(vault.applicants.map(({ id }) => id)).size !== vault.applicants.length) {
+  throw new Error("applicant ids must be unique");
 }
-const applicant = enabled[0]!;
-validateLiveApplicant(applicant);
-const procedure = resolveProcedureChoice(applicant.procedure);
 
 const now = new Date();
-const caseId = `asturias-${applicant.id}-${procedureKey(procedure)}`;
 const bookingCaseKey = await loadOrCreateKey(bookingCaseKeyPath);
-const durable = await loadDurableCase(
-  caseId,
-  bookingCaseKey,
-  applicant,
-  procedure,
-  now,
-);
-const provisional = durable ?? createBookingCase({
-  caseId,
-  documentType: applicant.documentType,
-  documentNumber: applicant.documentNumber,
-  fullName: applicant.fullName,
-  nationality: applicant.nationality,
-  phone: applicant.phone,
-  email: applicant.email,
-  provincePreference: applicant.province,
-  procedure,
-  acceptableOffices: [],
-  acceptableDates: [],
-  acceptableTimeRanges: [],
-  appointmentIntent: AppointmentIntent.CREATE_NEW,
-  existingAppointmentLocator: null,
-  authorizationRecord: null,
-  status: BookingCaseStatus.READY,
-  nextRunAt: null,
-  now: now.toISOString(),
-});
-const bookingCase = durable ?? {
-  ...provisional,
-  authorizationRecord: createAuthorizationRecord({
-    schemaVersion: "1",
-    authorizationId: randomUUID(),
-    bookingCaseId: provisional.caseId,
-    applicantRef: applicantReference(provisional),
-    operation: provisional.appointmentIntent,
-    intentFingerprint: intentFingerprint(provisional),
-    allowWebsiteNavigation: true,
-    allowFinalSubmit: true,
-    issuedAt: new Date(now.getTime() - 1_000).toISOString(),
-    expiresAt: new Date(now.getTime() + 12 * 60 * 60_000).toISOString(),
-    revokedAt: null,
-  }),
-};
+const preparedCases = [] as Array<{
+  applicantId: string;
+  applicantFingerprint: string;
+  caseId: string;
+  interactionEventUri: string;
+  bookingCase: Awaited<ReturnType<typeof createOrLoadCase>>["bookingCase"];
+  reusedDurableCase: boolean;
+}>;
+for (const applicant of vault.applicants) {
+  let procedure: string;
+  try {
+    procedure = resolveProcedureChoice(applicant.procedure);
+  } catch (error) {
+    if (!applicant.enabled) continue;
+    throw error;
+  }
+  const caseId = `asturias-${applicant.id}-${procedureKey(procedure)}`;
+  let result: Awaited<ReturnType<typeof createOrLoadCase>> | null;
+  if (applicant.enabled) {
+    validateLiveApplicant(applicant);
+    result = await createOrLoadCase(
+      caseId,
+      bookingCaseKey,
+      applicant,
+      procedure,
+      now,
+    );
+  } else {
+    result = await loadExistingDisabledCase(
+      caseId,
+      bookingCaseKey,
+      applicant,
+      procedure,
+      now,
+    );
+  }
+  if (result === null) continue;
+  const interactionEventPath = join(
+    interactionEventDirectory,
+    `${createHash("sha256").update(caseId).digest("hex").slice(0, 24)}.json`,
+  );
+  preparedCases.push({
+    applicantId: applicant.id,
+    applicantFingerprint: applicantCaseFingerprint(applicant),
+    caseId,
+    interactionEventUri: pathToFileURL(interactionEventPath).href,
+    ...result,
+  });
+}
 
 await mkdir(liveDataDirectory, { recursive: true, mode: 0o700 });
+await mkdir(interactionEventDirectory, { recursive: true, mode: 0o700 });
 await mkdir(liveKeyDirectory, { recursive: true, mode: 0o700 });
 await new EncryptedJsonStore(bookingCaseKey).write(
   pathToFileURL(bookingCasePath).href,
-  { cases: [bookingCase] },
+  { cases: preparedCases.map(({ bookingCase }) => bookingCase) },
 );
 bookingCaseKey.fill(0);
 const interactionHmacKey = await loadOrCreateKey(interactionHmacKeyPath);
 interactionHmacKey.fill(0);
 await rm(interactionEventPath, { force: true });
+await Promise.all(preparedCases.map(({ interactionEventUri }) =>
+  rm(new URL(interactionEventUri), { force: true })
+));
 
 const config: LiveRunConfig = {
-  schemaVersion: 1,
-  caseId,
+  schemaVersion: 2,
+  caseId:
+    preparedCases.find(({ applicantId }) =>
+      enabled.some(({ id }) => id === applicantId)
+    )?.caseId ??
+    preparedCases[0]?.caseId ??
+    null,
+  cases: preparedCases.map(({
+    applicantId,
+    applicantFingerprint,
+    caseId,
+    interactionEventUri,
+  }) => ({
+    applicantId,
+    applicantFingerprint,
+    caseId,
+    interactionEventUri,
+  })),
   bookingCaseUri: pathToFileURL(bookingCasePath).href,
   bookingCaseKeyPath,
-  interactionEventUri: pathToFileURL(interactionEventPath).href,
+  interactionEventUri:
+    preparedCases[0]?.interactionEventUri ?? pathToFileURL(interactionEventPath).href,
   interactionHmacKeyPath,
 };
 await atomicWrite(liveRunConfigPath, JSON.stringify(config));
@@ -151,13 +182,75 @@ console.log(
   JSON.stringify({
     schemaVersion: 1,
     prepared: true,
-    caseId,
-    applicantCount: 1,
-    reusedDurableCase: durable !== null,
-    finalSubmitAuthorized: true,
+    caseIds: preparedCases.map(({ caseId }) => caseId),
+    applicantCount: preparedCases.length,
+    enabledApplicantCount: enabled.length,
+    reusedDurableCases: preparedCases.filter(({ reusedDurableCase }) => reusedDurableCase).length,
+    finalSubmitAuthorized: enabled.length > 0,
     preferences: "FIRST_AVAILABLE_CONFIGURED_PROCEDURE",
   }),
 );
+
+async function createOrLoadCase(
+  caseId: string,
+  bookingCaseKey: Buffer,
+  applicant: LocalApplicant,
+  procedure: string,
+  now: Date,
+) {
+  const durable = await loadDurableCase(
+    caseId,
+    bookingCaseKey,
+    applicant,
+    procedure,
+    now,
+  );
+  const provisional = durable ?? createBookingCase({
+    caseId,
+    documentType: applicant.documentType,
+    documentNumber: applicant.documentNumber,
+    fullName: applicant.fullName,
+    nationality: applicant.nationality,
+    phone: applicant.phone,
+    email: applicant.email,
+    provincePreference: applicant.province,
+    procedure,
+    acceptableOffices: [],
+    acceptableDates: [],
+    acceptableTimeRanges: [],
+    appointmentIntent: AppointmentIntent.CREATE_NEW,
+    existingAppointmentLocator: null,
+    authorizationRecord: null,
+    status: BookingCaseStatus.READY,
+    nextRunAt: null,
+    now: now.toISOString(),
+  });
+  const bookingCase = durable ?? {
+    ...provisional,
+    authorizationRecord: createLiveAuthorization(provisional, now),
+  };
+  return { bookingCase, reusedDurableCase: durable !== null };
+}
+
+async function loadExistingDisabledCase(
+  caseId: string,
+  bookingCaseKey: Buffer,
+  applicant: LocalApplicant,
+  procedure: string,
+  now: Date,
+) {
+  const bookingCase = await loadDurableCase(
+    caseId,
+    bookingCaseKey,
+    applicant,
+    procedure,
+    now,
+    false,
+  );
+  return bookingCase === null
+    ? null
+    : { bookingCase, reusedDurableCase: true };
+}
 
 function requireEnvironment(name: string): string {
   const value = process.env[name];
@@ -224,12 +317,32 @@ function validateLiveApplicant(applicant: LocalApplicant): void {
   }
 }
 
+function createLiveAuthorization(
+  bookingCase: Parameters<typeof applicantReference>[0],
+  now: Date,
+) {
+  return createAuthorizationRecord({
+    schemaVersion: "1",
+    authorizationId: randomUUID(),
+    bookingCaseId: bookingCase.caseId,
+    applicantRef: applicantReference(bookingCase),
+    operation: bookingCase.appointmentIntent,
+    intentFingerprint: intentFingerprint(bookingCase),
+    allowWebsiteNavigation: true,
+    allowFinalSubmit: true,
+    issuedAt: new Date(now.getTime() - 1_000).toISOString(),
+    expiresAt: new Date(now.getTime() + 30 * 24 * 60 * 60_000).toISOString(),
+    revokedAt: null,
+  });
+}
+
 async function loadDurableCase(
   caseId: string,
   masterKey: Buffer,
   applicant: LocalApplicant,
   procedure: string,
   now: Date,
+  requireValidAuthorization = true,
 ) {
   if (!(await exists(productionStatePath))) return null;
   const keys = deriveProductionSubkeys(masterKey);
@@ -253,8 +366,20 @@ async function loadDurableCase(
     if (!sameApplicant) {
       throw new Error("the durable booking case belongs to different input");
     }
-    if (!new AuthorizationVerifier().verify(stored, now).valid) {
-      throw new Error("the durable booking authorization is no longer valid");
+    if (requireValidAuthorization) {
+      const verification = new AuthorizationVerifier().verify(stored, now);
+      if (!verification.valid) {
+        if (verification.reason !== "EXPIRED") {
+          throw new Error(
+            `the durable booking authorization is no longer valid: ${verification.reason}`,
+          );
+        }
+        return await repository.renewExpiredAuthorization(
+          stored.caseId,
+          createLiveAuthorization(stored, now),
+          now,
+        );
+      }
     }
     return stored;
   } finally {

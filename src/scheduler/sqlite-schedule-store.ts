@@ -240,6 +240,25 @@ export class SqliteScheduleStore implements ScheduleStore {
     ).map((row) => this.decodeScheduledRun(row));
   }
 
+  /**
+   * Removes unclaimed retry rows after an external durable coordinator has
+   * copied nextRunAt into its own checkpoint. Active claims are never touched.
+   */
+  public async discardUnclaimedForCase(caseId: string): Promise<number> {
+    const caseKey = leaseStorageKey(requireIdentity(caseId, "caseId"));
+    const now = this.clockReading().epochMs;
+    return this.transaction(() => {
+      const result = this.database
+        .prepare(`
+          DELETE FROM scheduled_runs
+          WHERE case_key = ?
+            AND (claim_expires_at IS NULL OR claim_expires_at <= ?)
+        `)
+        .run(caseKey, now);
+      return Number(result.changes);
+    });
+  }
+
   public async scheduleNoSlots(
     input: AtomicScheduleNoSlotsInput,
   ): Promise<ScheduledRun> {

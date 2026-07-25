@@ -107,6 +107,8 @@ export interface TomaDeHuellasAdapterOptions {
     bookingCase: BookingCase,
   ) => Promise<ReviewSummaryObservation>;
   readonly pageChangeObserver?: PageChangeObserver;
+  /** Runs only after an otherwise unattributed browser timeout. */
+  readonly proxyResponsivenessCheck?: () => Promise<boolean>;
   /** Stop as soon as availability is observed, before selecting a slot. */
   readonly stopAtAvailableSlot?: boolean;
 }
@@ -236,6 +238,10 @@ function isAllowedAfterInteraction(state: PageState): boolean {
   ].includes(state);
 }
 
+function isBrowserTimeoutError(error: unknown): boolean {
+  return error instanceof Error && error.name === "TimeoutError";
+}
+
 export class TomaDeHuellasAdapter {
   readonly #session: RunBoundBrowserContext;
   readonly #bookingCase: BookingCase;
@@ -254,6 +260,7 @@ export class TomaDeHuellasAdapter {
   readonly #reviewSummaryProvider: TomaDeHuellasAdapterOptions["reviewSummaryProvider"];
   readonly #pageChangeObserver: PageChangeObserver | null;
   readonly #stopAtAvailableSlot: boolean;
+  readonly #proxyResponsivenessCheck: (() => Promise<boolean>) | undefined;
   #started = false;
   #confirmationPersisted = false;
   #verificationAttempted = false;
@@ -278,6 +285,7 @@ export class TomaDeHuellasAdapter {
       options.reviewSummaryProvider ?? createDomReviewSummaryProvider();
     this.#pageChangeObserver = options.pageChangeObserver ?? null;
     this.#stopAtAvailableSlot = options.stopAtAvailableSlot ?? false;
+    this.#proxyResponsivenessCheck = options.proxyResponsivenessCheck;
 
     const binding = this.#session.binding;
     if (
@@ -391,18 +399,12 @@ export class TomaDeHuellasAdapter {
           wallDeadlineAt,
         );
         if (error) {
-          return this.#durability
-            ? await this.#bounded(
-                () => this.#durability!.transitionError(error),
-                wallDeadlineAt,
-              )
-            : {
-                outcome: RunOutcome.VALIDATION_ERROR,
-                finalState: PageState.SITE_ERROR,
-                transitions: transition,
-                lastMarker,
-                reason: "UNPERSISTED_ERROR_TRANSITION",
-              };
+          return this.#errorTransition(
+            error,
+            transition,
+            lastMarker,
+            wallDeadlineAt,
+          );
         }
 
         const beforeCapabilities = await this.#bounded(
@@ -420,6 +422,13 @@ export class TomaDeHuellasAdapter {
           page,
           capabilities: beforeCapabilities,
         });
+        const beforeError = await this.#terminalError(
+          beforeState,
+          transition,
+          lastMarker,
+          wallDeadlineAt,
+        );
+        if (beforeError !== null) return beforeError;
         if (this.#stopAtAvailableSlot && beforeState === PageState.SLOT) {
           return {
             outcome: RunOutcome.ACTION_REQUIRED,
@@ -586,6 +595,25 @@ export class TomaDeHuellasAdapter {
           page,
           capabilities: after.capabilities,
         });
+        const capturedAfterAction = await this.#bounded(
+          () => this.#captureErrorEvidence(),
+          wallDeadlineAt,
+        );
+        if (capturedAfterAction !== null) {
+          return this.#errorTransition(
+            capturedAfterAction,
+            transition + 1,
+            action.marker,
+            wallDeadlineAt,
+          );
+        }
+        const afterError = await this.#terminalError(
+          after.state,
+          transition + 1,
+          action.marker,
+          wallDeadlineAt,
+        );
+        if (afterError !== null) return afterError;
         const postconditionVerified = await this.#bounded(
           () => handler.verifyPostcondition({
             before,
@@ -672,6 +700,22 @@ export class TomaDeHuellasAdapter {
           "DEADLINE_EXCEEDED",
         );
       }
+      if (isBrowserTimeoutError(error)) {
+        let captured = await this.#captureErrorEvidence().catch(() => null);
+        if (captured === null && this.#proxyResponsivenessCheck !== undefined) {
+          const proxyResponded = await this.#proxyResponsivenessCheck()
+            .catch(() => false);
+          if (!proxyResponded) {
+            captured = { proxyErrorCode: "PROXY_HANDSHAKE_FAILED" };
+          }
+        }
+        return this.#errorTransition(
+          captured ?? { browserError: "BROWSER_TIMEOUT" },
+          limits.maxTransitions,
+          lastMarker,
+          Date.now() + 5_000,
+        );
+      }
       throw error;
     }
   }
@@ -746,6 +790,51 @@ export class TomaDeHuellasAdapter {
       };
     }
     return null;
+  }
+
+  #terminalError(
+    state: PageState,
+    transitions: number,
+    lastMarker: string | null,
+    wallDeadlineAt: number,
+  ): Promise<AdapterRunResult | null> {
+    if (state === PageState.BLOCKED) {
+      return this.#errorTransition(
+        { httpStatus: 403 },
+        transitions,
+        lastMarker,
+        wallDeadlineAt,
+      );
+    }
+    if (state === PageState.SITE_ERROR) {
+      return this.#errorTransition(
+        { httpStatus: 503 },
+        transitions,
+        lastMarker,
+        wallDeadlineAt,
+      );
+    }
+    return Promise.resolve(null);
+  }
+
+  #errorTransition(
+    evidence: ErrorEvidence,
+    transitions: number,
+    lastMarker: string | null,
+    wallDeadlineAt: number,
+  ): Promise<AdapterRunResult> {
+    return this.#durability
+      ? this.#bounded(
+          () => this.#durability!.transitionError(evidence),
+          wallDeadlineAt,
+        )
+      : Promise.resolve({
+          outcome: RunOutcome.VALIDATION_ERROR,
+          finalState: PageState.SITE_ERROR,
+          transitions,
+          lastMarker,
+          reason: "UNPERSISTED_ERROR_TRANSITION",
+        });
   }
 
   async #stalled(

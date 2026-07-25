@@ -8,11 +8,13 @@ import {
   interactionEventSigningPayload,
   type InteractionEvent,
 } from "../src/interaction/index.js";
+import { leaseStorageKey } from "../src/lease/index.js";
 
 interface LiveRunConfig {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly interactionEventUri: string;
   readonly interactionHmacKeyPath: string;
+  readonly cases?: readonly { readonly caseId: string; readonly interactionEventUri: string }[];
 }
 
 interface WaitingCheckpointRow {
@@ -20,6 +22,7 @@ interface WaitingCheckpointRow {
   readonly run_id: string;
   readonly worker_id: string;
   readonly lease_version: number;
+  readonly case_key: string;
 }
 
 const localAppData = requireEnvironment("LOCALAPPDATA");
@@ -34,7 +37,7 @@ const config = JSON.parse(
     "utf8",
   ),
 ) as LiveRunConfig;
-if (config.schemaVersion !== 1) throw new Error("live run config is invalid");
+if (![1, 2].includes(config.schemaVersion)) throw new Error("live run config is invalid");
 
 const database = new DatabaseSync(
   join(localAppData, "cita-huellas-assistant", "state.sqlite"),
@@ -43,8 +46,9 @@ const database = new DatabaseSync(
 let checkpoint: WaitingCheckpointRow | undefined;
 try {
   checkpoint = database.prepare(`
-    SELECT checkpoint_id, run_id, worker_id, lease_version
-    FROM interaction_checkpoints
+    SELECT ic.checkpoint_id, ic.run_id, ic.worker_id, ic.lease_version, br.case_key
+    FROM interaction_checkpoints ic
+    JOIN booking_runs br ON br.run_id = ic.run_id
     WHERE state = 'WAITING'
     ORDER BY created_at DESC
     LIMIT 1
@@ -79,7 +83,15 @@ const event: InteractionEvent = {
 };
 key.fill(0);
 
-const eventPath = new URL(config.interactionEventUri);
+const configuredCase = config.cases?.find(({ caseId }) =>
+  leaseStorageKey(caseId) === checkpoint.case_key
+);
+if (config.schemaVersion === 2 && configuredCase === undefined) {
+  throw new Error("waiting interaction case is not configured");
+}
+const interactionEventUri =
+  configuredCase?.interactionEventUri ?? config.interactionEventUri;
+const eventPath = new URL(interactionEventUri);
 if (eventPath.protocol !== "file:") {
   throw new Error("interaction event URI is invalid");
 }

@@ -40,7 +40,9 @@ import {
   type InteractionEventSource,
 } from "../interaction/index.js";
 import { SqliteLeaseRepository } from "../lease/index.js";
+import type { PageChangeObserver } from "../observability/index.js";
 import { SubmitCoordinator } from "../orchestration/index.js";
+import { proxyResponds } from "../network/index.js";
 import { SqliteReceiptTaskStore } from "../receipt/index.js";
 import {
   RunBoundBrowserContext,
@@ -156,6 +158,7 @@ export interface DefaultProductionRuntimeOptions {
   readonly adapterLimits?: AdapterRunLimits;
   readonly browserActionDelayMs?: number;
   readonly browserActionSleep?: BrowserActionSleep;
+  readonly pageChangeObserver?: PageChangeObserver;
 }
 
 export interface ResolveProductionDataPathOptions {
@@ -655,6 +658,14 @@ export async function createDefaultProductionRuntime(
     const completeSite = {
       ...createDefaultLiveSiteDependencies({
         publicEntryUrl: options.publicEntryUrl ?? PUBLIC_ENTRY_URL,
+        usingProxy: environment.CITA_REQUIRE_PROXY === "1",
+        ...(environment.CITA_REQUIRE_PROXY === "1" &&
+          environment.CITA_PROXY_URL !== undefined
+          ? {
+              proxyResponsivenessCheck: () =>
+                proxyResponds(environment.CITA_PROXY_URL!, { timeoutMs: 2_000 }),
+            }
+          : {}),
         workspaceRoot,
         receiptDirectory: resolve(
           options.receiptDirectory ?? resolveDefaultReceiptDirectory(dataPath),
@@ -671,6 +682,9 @@ export async function createDefaultProductionRuntime(
                 environment.CAPTCHA_MODEL_EVAL_DIR,
             }),
         verificationLog: (message) => console.info(message),
+        ...(options.pageChangeObserver === undefined
+          ? {}
+          : { pageChangeObserver: options.pageChangeObserver }),
         ...(options.browserActionDelayMs === undefined
           ? {}
           : { actionDelayMs: options.browserActionDelayMs }),
@@ -708,7 +722,7 @@ export async function createDefaultProductionRuntime(
       interactionEvents,
       scheduler,
       receipts,
-      options.launchBrowser ?? launchHeadedChrome,
+      options.launchBrowser ?? (() => launchHeadedChrome({}, environment)),
       clock,
       options.runIdFactory ?? randomUUID,
       options.workerIdFactory ?? randomUUID,
@@ -748,8 +762,12 @@ function closeHandles(handles: Array<{ close(): void }>): void {
 
 export async function launchHeadedChrome(
   interactive: InteractiveChromeOptions = {},
+  environment: NodeJS.ProcessEnv = process.env,
 ): Promise<Browser> {
-  return launchInteractiveChrome(resolveLiveBrowserLaunchOptions(), interactive);
+  return launchInteractiveChrome(
+    resolveLiveBrowserLaunchOptions(environment),
+    interactive,
+  );
 }
 
 function missingDependencies(

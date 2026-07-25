@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -6,8 +7,9 @@ import { SqliteScheduleStore } from "../src/scheduler/index.js";
 import { SqliteBookingCaseRepository } from "../src/storage/index.js";
 
 interface LiveRunConfig {
-  readonly schemaVersion: 1;
-  readonly caseId: string;
+  readonly schemaVersion: 1 | 2;
+  readonly caseId: string | null;
+  readonly cases?: readonly { readonly applicantId: string; readonly caseId: string }[];
   readonly bookingCaseKeyPath: string;
 }
 
@@ -30,18 +32,30 @@ const schedules = new SqliteScheduleStore(databasePath, {
   encryptionKey: keys.state,
 });
 try {
-  const bookingCase = await cases.get(config.caseId);
-  if (bookingCase === null) throw new Error("durable live case is missing");
-  const queued = (await schedules.list()).filter(
-    ({ caseId }) => caseId === bookingCase.caseId,
+  const configured = config.cases ?? (
+    config.caseId === null ? [] : [{ applicantId: "legacy", caseId: config.caseId }]
   );
+  const bookingCases = (await Promise.all(configured.map(async (item) => ({
+    ...item,
+    bookingCase: await cases.get(item.caseId),
+  })))).filter((item) => item.bookingCase !== null);
+  const allQueued = await schedules.list();
   console.log(JSON.stringify({
     schemaVersion: 1,
-    status: bookingCase.status,
-    nextRunAt: bookingCase.nextRunAt,
-    finalSubmitCount: bookingCase.submission.count,
-    queuedRuns: queued.length,
-    latestQueueReason: queued.at(-1)?.reason ?? null,
+    applicantCount: bookingCases.length,
+    confirmedCount: bookingCases.filter(({ bookingCase }) =>
+      bookingCase!.status === "CONFIRMED"
+    ).length,
+    queuedRuns: allQueued.filter(({ caseId }) =>
+      configured.some((item) => item.caseId === caseId)
+    ).length,
+    cases: bookingCases.map(({ applicantId, bookingCase }) => ({
+      applicant: createHash("sha256").update(applicantId).digest("hex").slice(0, 12),
+      status: bookingCase!.status,
+      nextRunAt: bookingCase!.nextRunAt,
+      finalSubmitCount: bookingCase!.submission.count,
+      receiptStatus: bookingCase!.receipt.status,
+    })),
   }));
 } finally {
   cases.close();

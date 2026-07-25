@@ -7,17 +7,26 @@ import {
 export interface LiveNetworkSettings {
   readonly networkMode: LiveNetworkMode;
   readonly proxyFile: string | null;
+  readonly threads: number;
+  readonly routeCooldownSeconds: number;
+  readonly cycleDelaySeconds: number;
 }
 
 export const DEFAULT_LIVE_NETWORK_SETTINGS: LiveNetworkSettings = Object.freeze({
   networkMode: "DIRECT_ONLY",
   proxyFile: "proxies.local.txt",
+  threads: 1,
+  routeCooldownSeconds: 300,
+  cycleDelaySeconds: 300,
 });
 
 const ALLOWED_KEYS = new Set([
   "_说明",
   "networkMode",
   "proxyFile",
+  "threads",
+  "routeCooldownSeconds",
+  "cycleDelaySeconds",
 ]);
 
 export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
@@ -39,9 +48,30 @@ export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
   const proxyFile = record.proxyFile === undefined
     ? DEFAULT_LIVE_NETWORK_SETTINGS.proxyFile
     : parseProxyFile(record.proxyFile);
+  const threads = parseIntegerSetting(
+    record.threads,
+    DEFAULT_LIVE_NETWORK_SETTINGS.threads,
+    1,
+    10,
+  );
+  const routeCooldownSeconds = parseIntegerSetting(
+    record.routeCooldownSeconds,
+    DEFAULT_LIVE_NETWORK_SETTINGS.routeCooldownSeconds,
+    60,
+    86_400,
+  );
+  const cycleDelaySeconds = parseIntegerSetting(
+    record.cycleDelaySeconds,
+    DEFAULT_LIVE_NETWORK_SETTINGS.cycleDelaySeconds,
+    1,
+    86_400,
+  );
   return Object.freeze({
     networkMode,
     proxyFile,
+    threads,
+    routeCooldownSeconds,
+    cycleDelaySeconds,
   });
 }
 
@@ -49,10 +79,29 @@ export function serializeLiveNetworkSettings(
   settings: LiveNetworkSettings,
 ): Readonly<Record<string, unknown>> {
   return {
-    _说明: "这里只改联网方式。省份自动读取 applicant.local.json；代理放在 proxies.local.txt，一行一个。",
+    _说明: "threads 控制同时运行的浏览器数量；代理每行一个写在 proxies.local.txt。",
     networkMode: formatLiveNetworkMode(settings.networkMode),
     proxyFile: settings.proxyFile,
+    threads: settings.threads,
+    routeCooldownSeconds: settings.routeCooldownSeconds,
+    cycleDelaySeconds: settings.cycleDelaySeconds,
   };
+}
+
+function parseIntegerSetting(
+  value: unknown,
+  fallback: number,
+  minimum: number,
+  maximum: number,
+): number {
+  const selected = value === undefined ? fallback : value;
+  if (
+    typeof selected !== "number" ||
+    !Number.isSafeInteger(selected) ||
+    selected < minimum ||
+    selected > maximum
+  ) invalidConfig();
+  return selected;
 }
 
 function parseProxyFile(value: unknown): string | null {

@@ -246,6 +246,50 @@ describe("live bootstrap CLI", () => {
     },
   );
 
+  it("can close an action-required run without waiting for the operator", async () => {
+    const environment = environmentWithSentinels();
+    const bookingCase = createBookingCase({
+      caseId: environment.BOOKING_CASE_ID!, documentType: "NIE",
+      documentNumber: "TEST", fullName: "TEST PERSON", nationality: "ES",
+      phone: "0", email: "person@example.test", provincePreference: "ASTURIAS",
+      procedure: "TOMA DE HUELLAS", acceptableOffices: [], acceptableDates: [],
+      acceptableTimeRanges: [], appointmentIntent: AppointmentIntent.CREATE_NEW,
+      existingAppointmentLocator: null, authorizationRecord: null,
+      status: BookingCaseStatus.READY, nextRunAt: null, now: NOW.toISOString(),
+    });
+    const waitUntilOperatorStops = vi.fn(async () => undefined);
+    const closeRuntime = vi.fn(async () => undefined);
+    const runtime: ProductionRuntime & {
+      waitUntilOperatorStops(): Promise<void>;
+    } = {
+      run: vi.fn(async () => ({
+        kind: "RUN_RESULT" as const,
+        result: {
+          outcome: RunOutcome.ACTION_REQUIRED,
+          reason: "SITE_ACTION_REQUIRED" as const,
+          runId: "run-page-visible",
+          nextRunId: null,
+          browserStarted: true,
+          submitted: false,
+          finalSubmitCount: 0 as const,
+          cleanup: { contextClosed: false, leaseReleased: true },
+        },
+      })),
+      waitUntilOperatorStops,
+      close: closeRuntime,
+    };
+
+    await expect(runLiveBootstrap({
+      environment,
+      gate: mockGate({ outcome: null, bookingCase }),
+      runtime,
+      waitForActionRequiredOperatorStop: false,
+      writeLine: vi.fn(),
+    })).resolves.toBe(0);
+    expect(waitUntilOperatorStops).not.toHaveBeenCalled();
+    expect(closeRuntime).toHaveBeenCalledOnce();
+  });
+
   it("drops fields outside the ProductionRunResult output schema", async () => {
     const environment = environmentWithSentinels();
     const bookingCase = createBookingCase({

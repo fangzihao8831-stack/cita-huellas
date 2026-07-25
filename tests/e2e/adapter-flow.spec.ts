@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { expect, test, type BrowserContext } from "@playwright/test";
+import { errors as playwrightErrors } from "playwright";
 
 import {
   TomaDeHuellasAdapter,
@@ -114,6 +115,141 @@ function bookingCase(caseId: string, intent = AppointmentIntent.CREATE_NEW) {
     });
   return value;
 }
+
+test("adapter classifies a 403 reached after OPTIONS before postcondition handling", async ({
+  browser,
+}) => {
+  const record = bookingCase("case-post-options-403");
+  const runId = "run-post-options-403";
+  const session = await createFreshRunContext(browser, {
+    caseId: record.caseId,
+    runId,
+  });
+  const page = await session.page();
+  let mainStatus: number | null = null;
+  let capturedStatus: number | null = null;
+  page.on("response", (response) => {
+    if (
+      response.request().resourceType() === "document" &&
+      response.frame() === page.mainFrame()
+    ) mainStatus = response.status();
+  });
+  await page.route("http://fixture.local/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/options") {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: `<!doctype html><html><body><main>
+          <h1>CITA PREVIA EXTRANJERÍA</h1><h2>Opciones</h2>
+          <a role="button" href="/blocked">Solicitar cita</a>
+        </main></body></html>`,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 403,
+      contentType: "text/html",
+      body: "<!doctype html><html><body><h1>Request Rejected</h1></body></html>",
+    });
+  });
+  await page.goto("http://fixture.local/options");
+  const dispatcher: FinalSubmitDispatcher = {
+    binding: { caseId: record.caseId, runId },
+    dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
+      throw new Error("submit not expected");
+    },
+  };
+  const durability: AdapterDurabilityRuntime = {
+    now: () => Date.parse("2026-07-25T10:00:00.000Z"),
+    heartbeat: async () => undefined,
+    checkpoint: async () => undefined,
+    captureErrorEvidence: async () =>
+      mainStatus === 403 ? { httpStatus: 403 } : null,
+    transitionError: async (evidence) => {
+      capturedStatus = evidence.httpStatus ?? null;
+      return {
+        outcome: RunOutcome.ACTION_REQUIRED,
+        finalState: PageState.SITE_ERROR,
+        transitions: 1,
+        lastMarker: null,
+        reason: "SITE_ERROR_EVIDENCE",
+      };
+    },
+  };
+  try {
+    await expect(new TomaDeHuellasAdapter({
+      session,
+      bookingCase: record,
+      finalSubmitDispatcher: dispatcher,
+      durability,
+    }).run({ maxTransitions: 3 })).resolves.toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      finalState: PageState.SITE_ERROR,
+    });
+    expect(capturedStatus).toBe(403);
+  } finally {
+    await session.close();
+  }
+});
+
+test("adapter diagnoses a proxy that stops responding after OPTIONS", async ({
+  browser,
+}) => {
+  const record = bookingCase("case-post-options-proxy-timeout");
+  const runId = "run-post-options-proxy-timeout";
+  const session = await createFreshRunContext(browser, {
+    caseId: record.caseId,
+    runId,
+  });
+  const page = await session.page();
+  await page.setContent("<main><p>Complete el CAPTCHA</p></main>");
+  let capturedProxyCode: string | null = null;
+  let diagnosticCalls = 0;
+  const durability: AdapterDurabilityRuntime = {
+    now: () => Date.parse("2026-07-25T10:00:00.000Z"),
+    heartbeat: async () => undefined,
+    checkpoint: async () => undefined,
+    captureErrorEvidence: async () => null,
+    transitionError: async (evidence) => {
+      capturedProxyCode = evidence.proxyErrorCode ?? null;
+      return {
+        outcome: RunOutcome.ACTION_REQUIRED,
+        finalState: PageState.SITE_ERROR,
+        transitions: 1,
+        lastMarker: null,
+        reason: "PROXY_TIMEOUT_EVIDENCE",
+      };
+    },
+  };
+  try {
+    await expect(new TomaDeHuellasAdapter({
+      session,
+      bookingCase: record,
+      finalSubmitDispatcher: {
+        binding: { caseId: record.caseId, runId },
+        dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
+          throw new Error("submit not expected");
+        },
+      },
+      durability,
+      verification: async () => {
+        throw new playwrightErrors.TimeoutError("fixture browser timeout");
+      },
+      proxyResponsivenessCheck: async () => {
+        diagnosticCalls += 1;
+        return false;
+      },
+    }).run({ maxTransitions: 2 })).resolves.toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "PROXY_TIMEOUT_EVIDENCE",
+    });
+    expect(diagnosticCalls).toBe(1);
+    expect(capturedProxyCode).toBe("PROXY_HANDSHAKE_FAILED");
+  } finally {
+    await session.close();
+  }
+});
 
 test("adapter drives the sanitized Asturias flow and fences final submit once", async ({
   browser,

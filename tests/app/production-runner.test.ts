@@ -250,6 +250,10 @@ function dependencies(
 describe("ProductionRunCoordinator", () => {
   it("maps rejected-request navigation to the durable BLOCKED category", () => {
     expect(productionNavigationErrorKind("BLOCKED")).toBe(ErrorKind.BLOCKED);
+    expect(productionNavigationErrorKind("PROXY_TRANSPORT_ERROR"))
+      .toBe(ErrorKind.PROXY_TRANSPORT_ERROR);
+    expect(productionNavigationErrorKind("NETWORK_TIMEOUT"))
+      .toBe(ErrorKind.NETWORK_ERROR);
   });
 
   it("persists the exact blocked-page category from pre-adapter navigation", async () => {

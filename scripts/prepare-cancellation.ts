@@ -25,8 +25,9 @@ import {
 import { SqliteBookingCaseRepository } from "../src/storage/index.js";
 
 interface LiveRunConfig {
-  readonly schemaVersion: 1;
-  readonly caseId: string;
+  readonly schemaVersion: 1 | 2;
+  readonly caseId: string | null;
+  readonly cases?: readonly { readonly caseId: string }[];
   readonly bookingCaseKeyPath: string;
 }
 
@@ -37,7 +38,9 @@ const config = JSON.parse(
     "utf8",
   ),
 ) as LiveRunConfig;
-if (config.schemaVersion !== 1) throw new Error("live run config is invalid");
+if (![1, 2].includes(config.schemaVersion)) throw new Error("live run config is invalid");
+const selectedCaseId = process.env.CITA_CASE_ID ?? config.caseId ?? config.cases?.[0]?.caseId;
+if (!selectedCaseId) throw new Error("live case is missing");
 
 const masterKey = Buffer.from(
   (await readFile(config.bookingCaseKeyPath, "utf8")).trim(),
@@ -49,7 +52,7 @@ const cases = new SqliteBookingCaseRepository(
   join(localAppData, "cita-huellas-assistant", "state.sqlite"),
   keys.state,
 );
-const bookingCase = await cases.get(config.caseId);
+const bookingCase = await cases.get(selectedCaseId);
 cases.close();
 keys.state.fill(0);
 keys.receipt.fill(0);

@@ -75,6 +75,9 @@ export async function prepareEncryptedApplicantVault(options: {
   };
   if (!Array.isArray(parsed.applicants)) throw new Error("applicants must be an array");
   const applicants = parsed.applicants.map(validateApplicant);
+  if (new Set(applicants.map(({ id }) => id)).size !== applicants.length) {
+    throw new Error("applicant ids must be unique");
+  }
   await mkdir(dirname(options.destination), { recursive: true });
   await mkdir(dirname(options.keyPath), { recursive: true });
   const key = (await exists(options.keyPath))

@@ -109,10 +109,12 @@ export class LiveInputGate {
       ) {
         return { outcome: RunOutcome.LIVE_INPUT_INVALID };
       }
-      const verification = (
-        this.dependencies.authorizationVerifier ?? new AuthorizationVerifier()
-      ).verify(bookingCase, now);
-      if (!verification.valid) return { outcome: RunOutcome.LIVE_INPUT_INVALID };
+      if (bookingCase.status !== BookingCaseStatus.CONFIRMED) {
+        const verification = (
+          this.dependencies.authorizationVerifier ?? new AuthorizationVerifier()
+        ).verify(bookingCase, now);
+        if (!verification.valid) return { outcome: RunOutcome.LIVE_INPUT_INVALID };
+      }
       return { outcome: null, bookingCase };
     } catch {
       return { outcome: RunOutcome.LIVE_INPUT_INVALID };

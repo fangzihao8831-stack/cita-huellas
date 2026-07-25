@@ -9,16 +9,23 @@ import { BookingCaseStatus } from "../src/domain/index.js";
 import { BrowserActionSequence, LIVE_BROWSER_ACTION_DELAY_MS, LIVE_BROWSER_ACTION_JITTER_MS, LIVE_BROWSER_INITIAL_DWELL_MS, LIVE_BROWSER_TARGET_SETTLE_JITTER_MS, LIVE_BROWSER_TARGET_SETTLE_MS, createFreshRunContext } from "../src/runtime/index.js";
 import { SqliteBookingCaseRepository } from "../src/storage/index.js";
 
-interface LiveRunConfig { readonly schemaVersion: 1; readonly caseId: string; readonly bookingCaseKeyPath: string; }
+interface LiveRunConfig {
+  readonly schemaVersion: 1 | 2;
+  readonly caseId: string | null;
+  readonly cases?: readonly { readonly caseId: string }[];
+  readonly bookingCaseKeyPath: string;
+}
 
 const localAppData = requiredEnvironment("LOCALAPPDATA");
 const config = JSON.parse(await readFile(join(localAppData, "cita-huellas-assistant", "live", "run-config.json"), "utf8")) as LiveRunConfig;
-if (config.schemaVersion !== 1) throw new Error("live run config is invalid");
+if (![1, 2].includes(config.schemaVersion)) throw new Error("live run config is invalid");
+const selectedCaseId = process.env.CITA_CASE_ID ?? config.caseId ?? config.cases?.[0]?.caseId;
+if (!selectedCaseId) throw new Error("live case is missing");
 const masterKey = Buffer.from((await readFile(config.bookingCaseKeyPath, "utf8")).trim(), "base64");
 const keys = deriveProductionSubkeys(masterKey);
 masterKey.fill(0);
 const cases = new SqliteBookingCaseRepository(join(localAppData, "cita-huellas-assistant", "state.sqlite"), keys.state);
-const bookingCase = await cases.get(config.caseId);
+const bookingCase = await cases.get(selectedCaseId);
 cases.close(); keys.state.fill(0); keys.receipt.fill(0);
 if (bookingCase === null || bookingCase.status !== BookingCaseStatus.CONFIRMED || bookingCase.confirmation === null) {
   throw new Error("confirmed appointment is missing");

@@ -35,11 +35,13 @@
     "cancel:prepare": "tsx scripts/prepare-cancellation.ts",
     "cancel:execute": "tsx scripts/execute-cancellation.ts",
     "prototype:ocr": "python prototypes/ocr-model-light-prototype/analyze.py",
-    "start": "tsx scripts/run-live-once.ts"
+    "start": "tsx scripts/run-live-batch.ts",
+    "start:once": "tsx scripts/run-live-once.ts"
   },
   "dependencies": {
     "fingerprint-generator": "^2.1.82",
     "fingerprint-injector": "^2.1.82",
+    "pdfjs-dist": "6.1.200",
     "playwright": "^1.58.2"
   },
   "devDependencies": {

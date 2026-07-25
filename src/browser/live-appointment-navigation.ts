@@ -53,6 +53,7 @@ import {
   type BrowserActionSleep,
   type RunBoundBrowserContext,
 } from "../runtime/index.js";
+import { receiptHasExpectedLocator } from "../receipt/verified-pdf-exporter.js";
 
 export type LiveNavigationErrorCode =
   | "DEADLINE_EXCEEDED"
@@ -61,6 +62,8 @@ export type LiveNavigationErrorCode =
   | "NO_PROGRESS"
   | "POSTCONDITION_FAILED"
   | "NAVIGATION_FAILED"
+  | "PROXY_TRANSPORT_ERROR"
+  | "NETWORK_TIMEOUT"
   | "UNSAFE_OPTIONS_ACTION"
   | "UNRECOGNIZED_RESULT"
   | "AMBIGUOUS_RESULT"
@@ -87,6 +90,16 @@ export class LiveNavigationError extends Error {
 
 export interface LiveAppointmentNavigatorOptions {
   readonly publicEntryUrl: string;
+  /**
+   * The initial request is going through a configured proxy. If that request
+   * never receives any response, the proxy itself is treated as unresponsive.
+   */
+  readonly initialRequestUsesProxy?: boolean;
+  /**
+   * Runs only after an ambiguous browser timeout. true proves the proxy
+   * answered, so the target is cooled instead of disabling a healthy proxy.
+   */
+  readonly proxyResponsivenessCheck?: () => Promise<boolean>;
   readonly actionDelayMs?: number;
   readonly actionSleep?: BrowserActionSleep;
   /** Reuse one run-level sequence when navigation and adapter actions share a Page. */
@@ -300,7 +313,10 @@ const EXPLICIT_EMPTY_PATTERNS = [
 ];
 
 const SAFE_PROXY_ERROR_CODES = new Set([
+  "ERR_INVALID_AUTH_CREDENTIALS",
+  "ERR_NO_SUPPORTED_PROXIES",
   "ERR_PROXY_AUTH_UNSUPPORTED",
+  "ERR_PROXY_CERTIFICATE_INVALID",
   "ERR_PROXY_CONNECTION_FAILED",
   "ERR_TUNNEL_CONNECTION_FAILED",
   "PROXY_DNS_FAILED",
@@ -506,6 +522,8 @@ export class LiveAppointmentNavigator {
     | undefined;
   readonly #actions: BrowserActionSequence;
   readonly #randomOfficeIndex: RandomIndex | undefined;
+  readonly #initialRequestUsesProxy: boolean;
+  readonly #proxyResponsivenessCheck: (() => Promise<boolean>) | undefined;
 
   public constructor(options: LiveAppointmentNavigatorOptions) {
     this.#publicEntryUrl = httpUrl(options.publicEntryUrl);
@@ -548,6 +566,8 @@ export class LiveAppointmentNavigator {
     this.#pageChangeObserver = options.pageChangeObserver;
     this.#beforeProcedureSubmit = options.beforeProcedureSubmit;
     this.#randomOfficeIndex = options.randomOfficeIndex;
+    this.#initialRequestUsesProxy = options.initialRequestUsesProxy ?? false;
+    this.#proxyResponsivenessCheck = options.proxyResponsivenessCheck;
   }
 
   public async navigateToOptions(input: BoundNavigationInput): Promise<NavigationProof> {
@@ -675,7 +695,13 @@ export class LiveAppointmentNavigator {
       throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
     }
     const maxBytes = positiveInteger(input.maxBytes ?? this.#maxReceiptBytes, "maxBytes");
-    return this.#fetchReceiptTarget(page, target, pageOrigin, maxBytes);
+    return this.#fetchReceiptTarget(
+      page,
+      target,
+      pageOrigin,
+      maxBytes,
+      input.locator,
+    );
   }
 
   #budget(): NavigationBudget {
@@ -711,6 +737,7 @@ export class LiveAppointmentNavigator {
     preloadedEntry = false,
   ): Promise<PageObservation> {
     let timeoutWasDeadlineBound = false;
+    let entryHttpStatus: number | undefined;
     try {
       await budget.actions.perform(
         page,
@@ -723,20 +750,46 @@ export class LiveAppointmentNavigator {
             await page.waitForLoadState("domcontentloaded", { timeout });
             return;
           }
-          await page.goto(this.#publicEntryUrl.href, {
+          const response = await page.goto(this.#publicEntryUrl.href, {
             waitUntil: "domcontentloaded",
             timeout,
           });
+          entryHttpStatus = response?.status();
         },
         "goto",
       );
     } catch (error) {
+      const navigationCode = safeErrorCode(
+        error instanceof Error ? error.message : error,
+      );
+      if (
+        navigationCode !== undefined &&
+        SAFE_PROXY_ERROR_CODES.has(navigationCode)
+      ) {
+        throw new LiveNavigationError("PROXY_TRANSPORT_ERROR");
+      }
       if (
         (timeoutWasDeadlineBound && isBrowserTimeout(error)) ||
         remainingMs(budget) <= 0
       ) throw new LiveNavigationError("DEADLINE_EXCEEDED");
+      if (
+        navigationCode === "ERR_CONNECTION_TIMED_OUT" ||
+        navigationCode === "ERR_TIMED_OUT"
+      ) throw new LiveNavigationError("NETWORK_TIMEOUT");
+      if (isBrowserTimeout(error)) {
+        const proxyResponded = this.#initialRequestUsesProxy
+          ? await this.#proxyResponsivenessCheck?.().catch(() => false)
+          : undefined;
+        throw new LiveNavigationError(
+          this.#initialRequestUsesProxy && proxyResponded === false
+            ? "PROXY_TRANSPORT_ERROR"
+            : "NETWORK_TIMEOUT",
+        );
+      }
       throw new LiveNavigationError("NAVIGATION_FAILED");
     }
+    if (entryHttpStatus === 403) throw new LiveNavigationError("BLOCKED");
+    if (entryHttpStatus === 429) throw new LiveNavigationError("RATE_LIMITED");
     let observation = await this.#waitForState(
       page,
       budget,
@@ -1368,6 +1421,7 @@ export class LiveAppointmentNavigator {
     initialTarget: URL,
     origin: string,
     maxBytes: number,
+    locator: string,
   ): Promise<Buffer> {
     let target = initialTarget;
     let response: APIResponse | undefined;
@@ -1403,7 +1457,8 @@ export class LiveAppointmentNavigator {
         const valid = mediaType === "application/pdf"
           ? validPdf(body)
           : mediaType === "text/html"
-            ? validHtml(body)
+            ? validHtml(body) &&
+              await receiptHasExpectedLocator(body, "text/html", locator)
             : false;
         if (!valid) throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
         return Buffer.from(body);
@@ -1464,13 +1519,19 @@ export class SanitizedErrorEvidenceCollector {
       if (
         response.request().resourceType() === "document" &&
         response.frame() === response.frame().page().mainFrame()
-      ) this.#httpStatus = response.status();
+      ) {
+        this.#httpStatus = response.status();
+        this.#navigationError = undefined;
+      }
     };
     this.#onRequestFailed = (request) => {
       if (
         request.resourceType() === "document" &&
         request.frame() === request.frame().page().mainFrame()
-      ) this.#navigationError = safeErrorCode(request.failure()?.errorText);
+      ) {
+        this.#httpStatus = undefined;
+        this.#navigationError = safeErrorCode(request.failure()?.errorText);
+      }
     };
     page?.on("response", this.#onResponse);
     page?.on("requestfailed", this.#onRequestFailed);

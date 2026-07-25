@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createDefaultProductionRuntime,
   DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
+  launchHeadedChrome,
   ProductionSiteActionRequiredError,
   resolveLiveBrowserLaunchOptions,
   deriveProductionSubkeys,
@@ -299,6 +300,13 @@ describe("default production runtime", () => {
       CITA_FORCE_DIRECT: "1",
       CITA_PROXY_URL: "http://127.0.0.1:8080/",
     })).toThrow("LIVE_NETWORK_ROUTE_CONFLICT");
+  });
+
+  it("uses the supplied worker environment when launching headed Chrome", async () => {
+    await expect(launchHeadedChrome({}, {
+      CITA_FORCE_DIRECT: "1",
+      CITA_PROXY_URL: "http://127.0.0.1:8080/",
+    })).rejects.toThrow("LIVE_NETWORK_ROUTE_CONFLICT");
   });
 
   it("derives distinct deterministic 32-byte state and receipt subkeys", () => {

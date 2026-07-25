@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+
+import type { Page } from "playwright";
 
 import {
   TomaDeHuellasAdapter,
@@ -12,6 +15,7 @@ import {
 import {
   LiveAppointmentNavigator,
   LiveNavigationError,
+  SanitizedErrorEvidenceCollector,
 } from "../browser/index.js";
 import {
   AppointmentIntent,
@@ -21,6 +25,7 @@ import {
   ReceiptStatus,
   type BookingCase,
 } from "../domain/index.js";
+import type { ErrorEvidence } from "../errors/index.js";
 import {
   advanceAfterVerification,
   discardVerification,
@@ -32,7 +37,11 @@ import {
   VerificationTextRecognizerError,
   VerificationWorkflowError,
 } from "../interaction/index.js";
-import { ReceiptRecoveryTask, SqliteReceiptTaskStore } from "../receipt/index.js";
+import {
+  ReceiptRecoveryTask,
+  SqliteReceiptTaskStore,
+  VerifiedPdfExporter,
+} from "../receipt/index.js";
 import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,
@@ -42,7 +51,10 @@ import {
   LIVE_BROWSER_TARGET_SETTLE_MS,
   type BrowserActionSleep,
 } from "../runtime/index.js";
-import { JsonlPageChangeMonitor } from "../observability/index.js";
+import {
+  JsonlPageChangeMonitor,
+  type PageChangeObserver,
+} from "../observability/index.js";
 import { EncryptedJsonStore } from "../security/encrypted-json-store.js";
 import {
   SqliteBookingCaseRepository,
@@ -59,8 +71,11 @@ import {
 
 export interface DefaultLiveSiteOptions {
   readonly publicEntryUrl: string;
+  readonly usingProxy?: boolean;
+  readonly proxyResponsivenessCheck?: () => Promise<boolean>;
   readonly workspaceRoot: string;
   readonly receiptDirectory: string;
+  readonly publicReceiptDirectory?: string;
   readonly clock: () => Date;
   readonly cases: SqliteBookingCaseRepository;
   readonly runs: SqliteBookingRunRepository;
@@ -68,6 +83,7 @@ export interface DefaultLiveSiteOptions {
   readonly receiptEncryptionKey: Buffer;
   readonly verificationModelEvalDir?: string;
   readonly verificationLog?: (message: string) => void;
+  readonly pageChangeObserver?: PageChangeObserver;
   readonly actionDelayMs?: number;
   readonly actionSleep?: BrowserActionSleep;
 }
@@ -91,26 +107,17 @@ function activeReceiptKey(caseId: string, locator: string): string {
   return `${caseId}\u0000${locator}`;
 }
 
-function receiptDestination(
+export function resolveOpaqueReceiptDestination(
   directory: string,
-  fullName: string,
+  caseId: string,
   locator: string,
 ): string {
-  return pathToFileURL(join(
-    directory,
-    `cita-${fileNamePart(fullName)}-${fileNamePart(locator)}.pdf.enc.json`,
-  )).href;
-}
-
-function fileNamePart(value: string): string {
-  const normalized = value
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLocaleLowerCase("en")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  if (normalized === "") throw new ProductionSiteActionRequiredError();
-  return normalized.slice(0, 96);
+  const name = createHash("sha256")
+    .update(caseId, "utf8")
+    .update("\0")
+    .update(locator, "utf8")
+    .digest("hex");
+  return pathToFileURL(join(directory, `${name}.receipt.enc.json`)).href;
 }
 
 function requireConfirmedCase(
@@ -167,11 +174,23 @@ export function createDefaultLiveSiteDependencies(
   });
   const navigator = new LiveAppointmentNavigator({
     publicEntryUrl: options.publicEntryUrl,
+    initialRequestUsesProxy: options.usingProxy ?? false,
+    ...(options.proxyResponsivenessCheck === undefined
+      ? {}
+      : { proxyResponsivenessCheck: options.proxyResponsivenessCheck }),
     actionSequence,
     clock: options.clock,
   });
   const activeReceiptPages = new Map<string, ActiveReceiptPage>();
+  const errorCollectors =
+    new WeakMap<
+      ProductionRuntimeAdapterFactoryInput["session"],
+      SanitizedErrorEvidenceCollector
+    >();
   const receiptStore = new EncryptedJsonStore(options.receiptEncryptionKey);
+  const pdfExporter = new VerifiedPdfExporter(
+    options.publicReceiptDirectory ?? resolve(options.workspaceRoot, "output", "pdf"),
+  );
   const receiptRecoveryTask = new ReceiptRecoveryTask({
     store: options.receipts,
     // The task always prefers downloaderFor. Keep this narrow fallback so the
@@ -195,16 +214,57 @@ export function createDefaultLiveSiteDependencies(
       }
     },
     encryptedStore: receiptStore,
-    destinationFor: async (caseId) => {
+    destinationFor: (caseId, locator) => resolveOpaqueReceiptDestination(
+      options.receiptDirectory,
+      caseId,
+      locator,
+    ),
+    expectedReceiptFor: async ({ caseId, locator }) => {
       const bookingCase = requireConfirmedCase(
         await options.cases.get(caseId),
         caseId,
       );
-      return receiptDestination(
-        options.receiptDirectory,
-        bookingCase.fullName,
-        bookingCase.confirmation!.confirmationId,
+      if (bookingCase.confirmation?.confirmationId !== locator) {
+        throw new ProductionSiteActionRequiredError();
+      }
+      return {
+        locator,
+        fullName: bookingCase.fullName,
+        ...(bookingCase.confirmation.appointmentDate === undefined
+          ? {}
+          : { appointmentDate: bookingCase.confirmation.appointmentDate }),
+        ...(bookingCase.confirmation.appointmentTime === undefined
+          ? {}
+          : { appointmentTime: bookingCase.confirmation.appointmentTime }),
+        ...(bookingCase.confirmation.office === undefined
+          ? {}
+          : { office: bookingCase.confirmation.office }),
+        ...(bookingCase.confirmation.procedure === undefined
+          ? {}
+          : { procedure: bookingCase.confirmation.procedure }),
+      };
+    },
+    publishVerifiedReceipt: async (receipt) => {
+      const bookingCase = requireConfirmedCase(
+        await options.cases.get(receipt.caseId),
+        receipt.caseId,
       );
+      return pdfExporter.publishWithEvidence({
+        ...receipt,
+        fullName: bookingCase.fullName,
+        ...(bookingCase.confirmation?.appointmentDate === undefined
+          ? {}
+          : { appointmentDate: bookingCase.confirmation.appointmentDate }),
+        ...(bookingCase.confirmation?.appointmentTime === undefined
+          ? {}
+          : { appointmentTime: bookingCase.confirmation.appointmentTime }),
+        ...(bookingCase.confirmation?.office === undefined
+          ? {}
+          : { office: bookingCase.confirmation.office }),
+        ...(bookingCase.confirmation?.procedure === undefined
+          ? {}
+          : { procedure: bookingCase.confirmation.procedure }),
+      });
     },
     workspaceRoot: options.workspaceRoot,
     updateConfirmationStatus: async (update) => {
@@ -212,6 +272,8 @@ export function createDefaultLiveSiteDependencies(
         fence: update.fence,
         status: update.status,
         receiptRef: update.receiptRef,
+        publishedPdfSha256: update.publishedPdfSha256,
+        publishedPdfByteLength: update.publishedPdfByteLength,
         updatedAt: update.updatedAt,
         now: Date.parse(update.updatedAt),
       });
@@ -345,16 +407,23 @@ export function createDefaultLiveSiteDependencies(
         }
       },
       confirmationProvider,
-      pageChangeObserver: new JsonlPageChangeMonitor({
-        outputDirectory: resolve(options.workspaceRoot, "reports", "page-changes"),
-        caseId: input.bookingCase.caseId,
-        runId: input.fence.runId,
-      }),
+      pageChangeObserver: combinedPageChangeObserver(
+        new JsonlPageChangeMonitor({
+          outputDirectory: resolve(options.workspaceRoot, "reports", "page-changes"),
+          caseId: input.bookingCase.caseId,
+          runId: input.fence.runId,
+        }),
+        options.pageChangeObserver,
+      ),
+      ...(options.proxyResponsivenessCheck === undefined
+        ? {}
+        : { proxyResponsivenessCheck: options.proxyResponsivenessCheck }),
     });
   };
 
   return {
     navigate: async ({ bookingCase, session }) => {
+      await errorCollectorFor(errorCollectors, session);
       try {
         await navigator.navigateToOptions({
           session,
@@ -403,6 +472,15 @@ export function createDefaultLiveSiteDependencies(
       }
     },
     adapterFactory,
+    captureErrorEvidence: async ({ session }) => {
+      const page = await session.page();
+      const captured = (await errorCollectorFor(
+        errorCollectors,
+        session,
+      )).capture();
+      if (actionableErrorEvidence(captured)) return captured;
+      return stablePageErrorEvidence(page);
+    },
     reconcilePendingCommit: async (input) => {
       const durableCase = await options.cases.get(input.bookingCase.caseId);
       if (
@@ -497,6 +575,74 @@ export function createDefaultLiveSiteDependencies(
   };
 }
 
+function combinedPageChangeObserver(
+  durable: PageChangeObserver,
+  external: PageChangeObserver | undefined,
+): PageChangeObserver {
+  if (external === undefined) return durable;
+  return {
+    observe: async (input) => {
+      await durable.observe(input);
+      await external.observe(input).catch(() => undefined);
+    },
+  };
+}
+
+async function errorCollectorFor(
+  collectors: WeakMap<
+    ProductionRuntimeAdapterFactoryInput["session"],
+    SanitizedErrorEvidenceCollector
+  >,
+  session: ProductionRuntimeAdapterFactoryInput["session"],
+): Promise<SanitizedErrorEvidenceCollector> {
+  const existing = collectors.get(session);
+  if (existing !== undefined) return existing;
+  const collector = new SanitizedErrorEvidenceCollector(await session.page());
+  collectors.set(session, collector);
+  return collector;
+}
+
+function actionableErrorEvidence(evidence: ErrorEvidence): boolean {
+  return evidence.httpStatus === 403 ||
+    evidence.httpStatus === 429 ||
+    (
+      typeof evidence.httpStatus === "number" &&
+      evidence.httpStatus >= 500 &&
+      evidence.httpStatus <= 599
+    ) ||
+    typeof evidence.navigationError === "string" ||
+    typeof evidence.browserError === "string" ||
+    typeof evidence.proxyErrorCode === "string" ||
+    evidence.sessionExpired === true ||
+    evidence.validationError === true;
+}
+
+async function stablePageErrorEvidence(
+  page: Page,
+): Promise<ErrorEvidence | null> {
+  const text = await page.locator("body").innerText({ timeout: 1_000 })
+    .catch(() => "");
+  const normalized = text
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .toLocaleLowerCase("en");
+  if (
+    /request rejected|access denied|access blocked|acceso denegado|ip bloqueada/
+      .test(normalized)
+  ) return { semanticText: ["request rejected"] };
+  if (/too many requests|demasiadas solicitudes/.test(normalized)) {
+    return { semanticText: ["too many requests"] };
+  }
+  if (/session expired|sesion caducada|sesion expirada/.test(normalized)) {
+    return { sessionExpired: true };
+  }
+  if (/service unavailable|servicio no disponible/.test(normalized)) {
+    return { httpStatus: 503 };
+  }
+  return null;
+}
+
 function verificationFailureLabel(
   code: import("../interaction/index.js").VerificationWorkflowErrorCode,
 ): string {
@@ -528,6 +674,11 @@ export function productionNavigationErrorKind(
       return ErrorKind.BLOCKED;
     case "RATE_LIMITED":
       return ErrorKind.RATE_LIMITED;
+    case "PROXY_TRANSPORT_ERROR":
+      return ErrorKind.PROXY_TRANSPORT_ERROR;
+    case "NETWORK_TIMEOUT":
+    case "DEADLINE_EXCEEDED":
+      return ErrorKind.NETWORK_ERROR;
     case "INTERACTION_REQUIRED":
       return ErrorKind.INTERACTION_REQUIRED;
     case "AMBIGUOUS_RESULT":

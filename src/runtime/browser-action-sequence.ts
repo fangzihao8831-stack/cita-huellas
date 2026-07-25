@@ -285,6 +285,30 @@ export class BrowserActionSequence {
         ? 0
         : unchangedSteps + 1;
       if (unchangedSteps >= 3) {
+        // Wheel scrolling can stop a few pixels before the browser's exact
+        // scroll limit (notably after a modal expands at the document bottom).
+        // Use the browser's native reveal only as a bounded final correction.
+        await locator.scrollIntoViewIfNeeded();
+        const revealed = await locator.boundingBox();
+        if (
+          revealed !== null &&
+          requiredVerticalScroll(revealed, viewport.height, false) === 0
+        ) {
+          await page.mouse.move(
+            clamp(
+              revealed.x + revealed.width / 2,
+              LIVE_BROWSER_TARGET_MARGIN_PX,
+              viewport.width - LIVE_BROWSER_TARGET_MARGIN_PX,
+            ),
+            clamp(
+              revealed.y + revealed.height / 2,
+              LIVE_BROWSER_TARGET_MARGIN_PX,
+              viewport.height - LIVE_BROWSER_TARGET_MARGIN_PX,
+            ),
+            { steps: LIVE_BROWSER_MOUSE_MOVE_STEPS },
+          );
+          return;
+        }
         throw new Error("interactive target could not be revealed by gradual scrolling");
       }
       previousY = box.y;

@@ -128,14 +128,16 @@ npx playwright install chromium
 | `province` | 目标省份。当前正式任务准备程序要求是 `Asturias`。 |
 | `procedure` | 要办理的事项，建议使用下表里的简短代码。 |
 
-正式准备任务时，必须只有一个申请人的 `enabled` 是 `true`。
+可以同时把多个申请人的 `enabled` 设为 `true`。程序会按照
+`network.local.json` 中的 `threads` 数量并发运行，其余申请人公平排队。
+同一个申请人不会同时出现在两个浏览器里。
 
-如果有三四个申请人，可以全部保存在同一个 `applicants` 数组里，但正式运行时要逐个处理：
+- 3 个启用申请人、`threads: 1`：按队列逐个运行，走完 A、B、C 后再回到 A。
+- 3 个启用申请人、`threads: 2`：先同时运行两个，任一 worker 空闲后立即接手第三个。
+- 1 个启用申请人、`threads: 2`：只会打开一个浏览器，不会重复运行同一个人。
 
-1. 只把当前申请人的 `enabled` 设为 `true`；
-2. 其他申请人设为 `false`；
-3. 执行 `prepare:private-data`、`prepare:live-case` 和 `npm start`；
-4. 当前申请人处理完成后，再启用下一个申请人并重复以上步骤。
+取得真实预约代码并确认命名 PDF 已经写入 `output/pdf/` 后，程序会自动把对应申请人的 `enabled` 改成 `false`，
+其他仍为 `true` 的申请人继续运行。全部变成 `false` 后程序自动结束。
 
 每次正式运行会创建新的隔离浏览器上下文和新的随机指纹，不会沿用上一个申请人的 Cookie。
 
@@ -176,6 +178,8 @@ npm run prepare:live-case
 ```
 
 正常情况下，修改申请人资料以后需要重新执行这两条指令。如果已经用同一个 `id` 建立过持久化正式任务，再修改该申请人的身份字段，程序会拒绝把新资料覆盖到旧任务上；这种情况应使用新的申请人 `id`。
+准备结果会保存申请人资料指纹；`npm start` 会在打开浏览器前重新核对，防止同一个 `id`
+修改资料后误跑旧任务。显式重新执行 `prepare:live-case` 时，也会为仍启用且仅授权已过期的旧任务续期。
 
 ### 4. 先做不提交的检查
 
@@ -193,13 +197,47 @@ npm run test:live-random-5 -- --count=1
 npm start
 ```
 
-这是唯一的用户页面流程入口。流程满足条件时，它可能真正提交一次申请。
+这是唯一的用户页面流程入口。它会持续处理所有启用的申请人，直到全部预约成功、
+线路全部失效或你按 `Ctrl+C` 停止。流程满足条件时，它可能为每个启用申请人分别提交一次申请。
+同一时间只允许一个 `npm start` 批次；重复启动会直接显示 `BATCH_ALREADY_RUNNING`，
+不会突破 `threads` 限制。
 
 运行以后查看状态：
 
 ```powershell
 npm run status:live
 ```
+
+### Discord 双频道通知
+
+项目根目录的 `.env` 控制两个互不混用的 Discord 频道：
+
+- `DISCORD_LIVE_WEBHOOK_URL`：只发浏览器的真实运行情况，例如当前进入哪个页面、没有名额、被网站拒绝、线路超时、网站异常、卡住和恢复。这里不发申请人的姓名、证件号、联系方式或 PDF。
+- `DISCORD_BOOKED_WEBHOOK_URL`：只发本次程序真正新建成功的预约。预约必须已经持久化，公开回执必须是可解析、包含对应预约号的 PDF，之后才会发送预约详情和该 PDF 附件。
+
+把 `.env.example` 里的 Discord 配置复制到本机 `.env`，填写两个 Webhook 后开启：
+
+```dotenv
+DISCORD_NOTIFICATIONS_ENABLED=1
+DISCORD_LIVE_WEBHOOK_URL=https://discord.com/api/webhooks/填写第一个频道
+DISCORD_BOOKED_WEBHOOK_URL=https://discord.com/api/webhooks/填写第二个频道
+DISCORD_BROWSER_STUCK_SECONDS=30
+DISCORD_BROWSER_REPEAT_SECONDS=300
+DISCORD_WEBHOOK_TIMEOUT_MS=10000
+DISCORD_WEBHOOK_MAX_RETRIES=5
+DISCORD_WEBHOOK_RETRY_BASE_MS=1000
+```
+
+| 配置 | 作用 |
+|---|---|
+| `DISCORD_NOTIFICATIONS_ENABLED` | `1` 开启两个频道，`0` 全部关闭。开启时两个 Webhook 都必须存在。 |
+| `DISCORD_BROWSER_STUCK_SECONDS` | 同一页面多久没有变化才报告“卡住”；默认 30 秒。 |
+| `DISCORD_BROWSER_REPEAT_SECONDS` | 同类故障在多久内不重复刷屏；默认 300 秒，设为 `0` 表示不抑制。 |
+| `DISCORD_WEBHOOK_TIMEOUT_MS` | 每次 Discord 请求的最长等待时间；默认 10000 毫秒。 |
+| `DISCORD_WEBHOOK_MAX_RETRIES` | 实时状态消息遇到超时、限流或 Discord 服务器错误时最多重试几次；默认 5 次。预约成功消息每次只请求一次，失败后由持久化待发队列按时间重新发送，避免发送租约被长时间请求占用。 |
+| `DISCORD_WEBHOOK_RETRY_BASE_MS` | 重试等待的起始时间；默认 1000 毫秒，之后逐次增加。 |
+
+第二频道不会因为进入确认页就提前发送，也不会为恢复出来的旧预约、没有最终提交的任务、失败或损坏的 PDF 发送成功通知。待发通知会加密保存在现有 SQLite 状态库中；Discord 临时不可用、程序重启或没有启用申请人时，`npm start` 仍会继续补发。相同回执任务在本地只建立一条待发记录。Discord Webhook 本身不提供幂等键；如果 Discord 已收到消息但网络响应丢失，极少数情况下远端可能看到重复消息，本地状态库不会主动为同一回执建立第二条通知。
 
 ### 6. 准备取消已确认的预约
 
@@ -236,13 +274,21 @@ npm run cancel:execute
 
 ## 预约回执文件名
 
-成功保存的预约回执会按下面格式命名：
+成功保存的预约回执是真正可以打开的 PDF，位置是 `output/pdf/`，命名格式为：
 
 ```text
-cita-姓名-预约代码.pdf.enc.json
+cita-姓名-预约代码.pdf
 ```
 
-例如：`cita-zihao-fang-x76df.pdf.enc.json`。文件内容仍保持加密；`.pdf` 表示其中保存的是预约 PDF。
+例如：`output/pdf/cita-zihao-fang-x76df4es.pdf`。
+程序仍会在操作系统应用数据目录保留一份加密内部归档，用于 PDF 丢失后的恢复；
+用户看到的 `output/pdf/*.pdf` 不是 JSON。
+如果网站给出的回执是完整 HTML 页面，程序会在禁用脚本和外部网络请求的本地打印页面中把它转换成真正的 PDF；
+只有最终文件能被 PDF 解析器完整打开、至少有一页、正文包含对应预约代码和预约确认内容，
+而且不是登录失效、拒绝访问或下载失败页面时，申请人才会被停用。
+不同预约即使清理后的姓名和代码碰巧形成同一个文件名，也会自动加短哈希后缀，互不覆盖。
+即使申请人已经是 `enabled: false`，`npm start` 也会先检查其已确认预约；公开 PDF 被删除时，
+会从项目外的加密归档重新生成，不会再次预约。
 
 ## 指令为什么有 `test`
 
@@ -263,7 +309,7 @@ npm run test:live-random-5
 | 指令 | 用途 | 会不会最终提交 |
 |---|---|---|
 | `npm run prepare:private-data` | 将本地申请人 JSON 转成加密资料。 | 不会 |
-| `npm run prepare:live-case` | 从唯一启用的申请人准备正式任务、密钥和状态。 | 不会 |
+| `npm run prepare:live-case` | 为所有启用的申请人分别准备正式任务、密钥和状态。 | 不会 |
 | `npm start` | 使用已经准备好的配置运行唯一标准页面流程。 | **可能会** |
 | `npm run status:live` | 查看正式任务状态、下次运行时间、提交次数和排队数量。 | 不会 |
 | `npm run complete:interaction` | 为最新的等待中 verification 检查点写入“已经完成”事件。 | 本指令本身不会 |
@@ -476,10 +522,10 @@ npm run network:setup -- --mode=smart-auto
 | 参数 | 意思 |
 |---|---|
 | `--mode=direct-only` | 只使用本机网络。 |
-| `--mode=direct-then-proxy` | 先使用本机网络，失败后再按顺序尝试代理。 |
-| `--mode=proxy-only` | 不预先筛选，按顺序只尝试代理。 |
-| `--mode=smart-auto` | 先批量检查本机和代理，使用可用线路，本机优先。 |
-| `--mode=smart-proxy` | 不使用本机网络，先批量检查代理，只使用可用代理。 |
+| `--mode=direct-then-proxy` | 正式运行时把本机和代理都放入随机线路池。 |
+| `--mode=proxy-only` | 正式运行时只建立代理线路池。 |
+| `--mode=smart-auto` | 正式运行时把本机和代理都放入随机线路池；不会先发预检请求。 |
+| `--mode=smart-proxy` | 正式运行时只建立代理线路池；不会先发预检请求。 |
 | `--config=PATH` | 指定要读取和写入的网络配置文件。路径必须在项目目录内。 |
 
 例子：
@@ -580,13 +626,16 @@ npm run scout:provinces -- --proxy-file=proxies.local.txt --proxy-index=0 --star
 
 ### `network.local.json`
 
-这个文件只保存网络方式和代理文件位置：
+这个文件保存并发数量、联网方式、冷却时间和代理文件位置：
 
 ```json
 {
-  "_说明": "这里只改联网方式。",
+  "_说明": "threads 控制同时运行的浏览器数量；代理每行一个写在 proxies.local.txt。",
   "networkMode": "smart-auto",
-  "proxyFile": "proxies.local.txt"
+  "proxyFile": "proxies.local.txt",
+  "threads": 2,
+  "routeCooldownSeconds": 300,
+  "cycleDelaySeconds": 300
 }
 ```
 
@@ -594,7 +643,21 @@ npm run scout:provinces -- --proxy-file=proxies.local.txt --proxy-index=0 --star
 |---|---|
 | `networkMode` | 使用哪一种网络模式。值与前面的五种模式相同。 |
 | `proxyFile` | 代理列表文件的项目内相对路径。填 `null` 表示不读取代理。 |
+| `threads` | 最多同时运行的浏览器数量，范围 1 至 10。实际数量不会超过启用申请人数和可用线路数。 |
+| `routeCooldownSeconds` | 页面拒绝、请求过多或目标超时时的线路冷却时间，默认 300 秒。 |
+| `cycleDelaySeconds` | 普通失败后候选人再次进入队列前的等待时间，默认 300 秒。 |
 | `_说明` | 只给人看的说明文字，不影响程序。 |
+
+对正式入口 `npm start` 来说，`direct-only` 只建立本机线路；
+`direct-then-proxy` 和 `smart-auto` 都建立“本机 + 代理”线路池；
+`proxy-only` 和 `smart-proxy` 都只建立代理线路池。worker 从当前可用线路中随机选择，不会先发送额外的预检请求。
+
+每条线路同时只分配给一个浏览器。无法连接、认证失败或连接后一直没有响应的代理会标记为
+`DISABLED` 并加密保存，重启后仍会跳过；403、429、页面拒绝和目标超时会进入
+`COOLDOWN`，默认等待 5 分钟后自动恢复。
+发生含糊的浏览器超时时，程序只在失败后询问代理本身是否会响应，不会重新请求预约网站；
+代理能响应就按目标超时冷却，只有代理也完全不响应才停用。
+`NO_SLOTS` 是正常“没有预约”结果，不会把代理判定为失效。
 
 ### `proxies.local.txt`
 
@@ -610,7 +673,13 @@ http://username:password@host:port
 
 ## 标准入口 `npm start`
 
-`npm start` 会读取 `prepare:live-case` 已经准备好的配置，再把正式参数传给底层运行器。
+`npm start` 会读取 `prepare:live-case` 准备好的多申请人配置和 `network.local.json`，
+建立工作池、候选人队列和线路池。队列顺序、下一次可运行时间、失效代理及线路冷却状态都会加密保存，
+重启后继续。
+确认后停用申请人时，会先写可恢复事务记录，再依次更新加密资料和
+`applicant.local.json`；进程在中间退出时，下次启动会自动完成剩余更新。
+正式批次遇到页面拒绝、限流或网络超时后会关闭当前浏览器、归还或冷却线路并继续轮换，
+不会停在失败页面等待人工关闭。
 用户不需要手工拼接下列环境参数：
 
 | 环境参数 | 意思 |
@@ -633,7 +702,7 @@ http://username:password@host:port
 - 下一个新的 `BrowserContext` 会再次调用 `getFingerprint()`，并使用独立的 Cookie 和本地存储。
 - 新页面创建以后，程序会通过 Chrome 控制接口把窗口设为最大化。这里是“最大化窗口”，不是 F11 隐藏浏览器工具栏的全屏模式。
 - 关闭 `BrowserContext` 后，本次上下文中的页面、Cookie 和本地存储会一起销毁。
-- 多个上下文可以属于同一个 Chrome 进程；“独立上下文”不等于“每个申请人启动一个完全独立的 Chrome 进程”。
+- 批量正式运行时，每个活动 worker 使用自己独立的 Chrome 和网络线路。
 
 `test:live-random-5` 使用一个可见 Chrome 进程，为每个被检查省份建立新的隔离上下文，并禁止最终提交。
 
@@ -680,11 +749,13 @@ http://username:password@host:port
 ### 正式运行的关键约束
 
 - 每次运行只绑定一个 `BookingCase`、一个 `BrowserContext` 和一份有效租约。
+- 当前申请人资料必须与准备任务里的加密指纹完全匹配。
 - 每次状态写入都由 `runId + leaseVersion` 保护。
 - 恢复已有预约的流程不会发送新的最终提交。
 - 新建预约必须先确认没有已有预约，并且最多只发送一次最终提交。
 - 最终提交后的不确定错误会进入结果核对，不会直接重复提交。
 - 确认结果先持久化，之后的回执重试不会重新打开预约流程。
+- 只有包含对应预约代码的可解析命名 PDF 存在后，申请人才会原子停用；公开 PDF 丢失可由加密归档恢复。
 - 正式输入和回执数据在项目目录外加密保存。
 - 报告和页面指纹不保存申请人字段、Cookie 或会话值。
 - 程序会记录 verification 检查点并等待完成事件。
@@ -716,7 +787,8 @@ CapabilityExtractor(page)
 8. 先保存确认结果，再处理回执恢复。
 9. 无论成功或失败，都在清理阶段关闭上下文并释放租约。
 
-`npm start` 只执行一次，不会自动安装无限循环。持续检查应使用明确的 `watch:` 指令或外部调度器。
+`npm start` 会持续轮换所有仍启用的申请人；没有预约时按持久化时间等待，直到全部完成、
+线路全部失效，或你按 `Ctrl+C` 停止。重启后会从加密保存的队列和冷却状态继续。
 
 ### 取消预约准备顺序
 

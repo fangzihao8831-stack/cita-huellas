@@ -9,6 +9,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AppointmentIntent,
   BookingCaseStatus,
+  ConfirmationSource,
+  ReceiptStatus,
   RunOutcome,
   createAuthorizationRecord,
   createBookingCase,
@@ -124,6 +126,41 @@ describe("LiveInputGate", () => {
     );
     expect(result.outcome).toBeNull();
     expect(result.bookingCase?.caseId).toBe("case-1");
+  });
+
+  it("allows an expired confirmed case only for local receipt recovery", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "cita-live-"));
+    const uri = pathToFileURL(join(directory, "cases.enc.json")).href;
+    const key = randomBytes(32);
+    const bookingCase = authorize(caseWithoutAuthorization());
+    bookingCase.status = BookingCaseStatus.CONFIRMED;
+    bookingCase.confirmation = {
+      confirmationId: "CONFIRMED-LOCATOR-1",
+      source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+      confirmedAt: "2026-07-20T10:00:00.000Z",
+      appointmentAt: null,
+    };
+    bookingCase.receipt = {
+      status: ReceiptStatus.RETRY_REQUIRED,
+      receiptRef: null,
+      updatedAt: "2026-07-20T10:00:00.000Z",
+    };
+    await new EncryptedJsonStore(key).write(uri, { cases: [bookingCase] });
+
+    const result = await new LiveInputGate({ resolveKey: async () => key }).prepare(
+      {
+        LIVE_ACCEPTANCE: "YES",
+        BOOKING_CASE_URI: uri,
+        BOOKING_CASE_KEY_REF: "env:KEY",
+        BOOKING_CASE_ID: "case-1",
+        INTERACTION_PROVIDER_KIND: "PRODUCTION",
+        INTERACTION_PROVIDER_URI: "https://provider.invalid/events",
+      },
+      new Date("2026-08-20T12:00:00.000Z"),
+    );
+
+    expect(result.outcome).toBeNull();
+    expect(result.bookingCase?.status).toBe(BookingCaseStatus.CONFIRMED);
   });
 
   it.each([
