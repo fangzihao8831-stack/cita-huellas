@@ -1082,7 +1082,7 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
       <main><h1>Verificacion humana</h1><p>Complete el CAPTCHA</p></main>`,
     "/post-captcha/slot": `
       <main><h1>Seleccion de cita</h1>
-        <form action="/post-captcha/review">
+        <form id="slot-form">
           <fieldset><legend>Horario disponible</legend>
             <article class="cita">
               <h2>CITA 2</h2>
@@ -1103,8 +1103,24 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
               <input id="cita-3" name="rdbCita" type="radio" value="SLOT-3">
             </article>
           </fieldset>
-          <input id="btnSiguiente" type="submit" value="Siguiente">
+          <input id="btnSiguiente" type="button" value="Siguiente">
         </form>
+        <section id="slot-confirmation" hidden>
+          <h2>VAS A RESERVAR LA CITA SELECCIONADA</h2>
+          <p>¿Estás seguro?</p>
+          <button type="button">Sí</button>
+          <button type="button">No</button>
+        </section>
+        <script>
+          const form = document.querySelector("#slot-form");
+          document.querySelector("#btnSiguiente").addEventListener("click", () => {
+            document.querySelector("#slot-confirmation").hidden = false;
+          });
+          document.querySelector("#slot-confirmation button").addEventListener("click", () => {
+            const query = new URLSearchParams(new FormData(form));
+            location.href = "/post-captcha/review?" + query.toString();
+          });
+        </script>
       </main>`,
     "/post-captcha/review": `
       <main><h1>Confirmacion de cita</h1>
@@ -1117,6 +1133,10 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
           <dt>Hora</dt><dd>09:30</dd>
         </dl>
         <form action="/post-captcha/confirmed">
+          <label>
+            <input id="chkTotal" name="chkTotal" type="checkbox" value="1" required>
+            Estoy conforme con la información mostrada en pantalla.
+          </label>
           <input id="btnConfirmar" name="btnConfirmar" type="submit" value="Confirmar">
         </form>
       </main>`,
@@ -1137,10 +1157,12 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
   } as const;
   const gateRequests: URL[] = [];
   const slotRequests: URL[] = [];
+  const reviewRequests: URL[] = [];
   await session.browserContext.route("http://fixture.local/post-captcha/**", async (route) => {
     const requestUrl = new URL(route.request().url());
     if (requestUrl.pathname === "/post-captcha/gate") gateRequests.push(requestUrl);
     if (requestUrl.pathname === "/post-captcha/review") slotRequests.push(requestUrl);
+    if (requestUrl.pathname === "/post-captcha/confirmed") reviewRequests.push(requestUrl);
     const html = pages[requestUrl.pathname as keyof typeof pages];
     await route.fulfill(
       html === undefined
@@ -1243,6 +1265,8 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
   expect(gateRequests[0]!.searchParams.get("emailDOS")).toBe(record.email);
   expect(slotRequests).toHaveLength(1);
   expect(slotRequests[0]!.searchParams.get("rdbCita")).toBe("SLOT-1");
+  expect(reviewRequests).toHaveLength(1);
+  expect(reviewRequests[0]!.searchParams.get("chkTotal")).toBe("1");
   expect(session.selectedSlot).toBe("selected-in-this-run");
   expect(session.browserContext.pages()).toEqual([page]);
   await session.close();

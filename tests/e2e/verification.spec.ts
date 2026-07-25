@@ -2,7 +2,10 @@ import { expect, test } from "@playwright/test";
 
 import { findEarliestSlot } from "../../src/handlers/index.js";
 import {
+  advanceAfterVerification,
   discardVerification,
+  fillVerificationAnswer,
+  reloadVerificationChallenge,
   verification,
 } from "../../src/interaction/index.js";
 
@@ -176,6 +179,275 @@ test("returns null when no verification visual exists", async ({
   await expect(
     verification(page, { timeoutMs: 0 }),
   ).resolves.toBeNull();
+});
+
+test("fills an accepted five-character answer without submitting", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <form>
+      <input id="captcha" name="txtCaptcha">
+      <button type="submit">Continuar</button>
+    </form>
+    <script>
+      window.submitCount = 0;
+      document.querySelector("form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        window.submitCount += 1;
+      });
+    </script>
+  `);
+
+  const result = await fillVerificationAnswer(page, {
+    answer: "5hfm8",
+    confidence: 0.996938,
+    accepted: true,
+    review: false,
+  });
+
+  expect(result).toEqual({
+    answer: "5hfm8",
+    selector: "#captcha",
+    immediateValue: "5hfm8",
+    settledValue: "5hfm8",
+  });
+  await expect(page.locator("#captcha")).toHaveValue("5hfm8");
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { submitCount: number }).submitCount,
+    ),
+  ).toBe(0);
+});
+
+test("prefers #captcha over input[name=txtCaptcha]", async ({ page }) => {
+  await page.setContent(`
+    <input name="txtCaptcha">
+    <input id="captcha">
+  `);
+
+  await fillVerificationAnswer(page, {
+    answer: "A1B2C",
+    confidence: 1,
+    accepted: true,
+    review: false,
+  });
+
+  await expect(page.locator("#captcha")).toHaveValue("A1B2C");
+  await expect(page.locator('input[name="txtCaptcha"]')).toHaveValue("");
+});
+
+test('fills input[name="txtCaptcha"] when #captcha is absent', async ({
+  page,
+}) => {
+  await page.setContent('<input name="txtCaptcha">');
+
+  const result = await fillVerificationAnswer(page, {
+    answer: "A1B2C",
+    confidence: 1,
+    accepted: true,
+    review: false,
+  });
+
+  expect(result.selector).toBe('input[name="txtCaptcha"]');
+  await expect(page.locator('input[name="txtCaptcha"]')).toHaveValue("A1B2C");
+});
+
+test("waits briefly for the verification input to appear", async ({ page }) => {
+  await page.setContent(`
+    <main></main>
+    <script>
+      setTimeout(() => {
+        const input = document.createElement("input");
+        input.id = "captcha";
+        document.querySelector("main").append(input);
+      }, 50);
+    </script>
+  `);
+
+  await fillVerificationAnswer(page, {
+    answer: "A1B2C",
+    confidence: 1,
+    accepted: true,
+    review: false,
+  });
+
+  await expect(page.locator("#captcha")).toHaveValue("A1B2C");
+});
+
+test("does not fill a model-rejected answer", async ({ page }) => {
+  await page.setContent('<input id="captcha">');
+
+  const operation = fillVerificationAnswer(page, {
+    answer: "5hfm8",
+    confidence: 0.2,
+    accepted: false,
+    review: true,
+  });
+
+  await expect(operation).rejects.toMatchObject({
+    name: "VerificationWorkflowError",
+    code: "VERIFICATION_MODEL_REJECTED",
+  });
+  await expect(page.locator("#captcha")).toHaveValue("");
+});
+
+test("reloads a rejected captcha and waits for the image to change", async ({
+  page,
+}) => {
+  const reloadedCaptcha =
+    "data:image/svg+xml," +
+    encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text y="30">NEW12</text></svg>');
+  await page.setContent(`
+    <form>
+      <img alt="captcha" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <a href="#" title="Recargar Captcha"><img alt="Recargar Captcha"></a>
+      <input id="captcha">
+      <button type="submit">Continuar</button>
+    </form>
+    <script>
+      window.reloadCount = 0;
+      window.submitCount = 0;
+      document.querySelector('a[title="Recargar Captcha"]').addEventListener("click", (event) => {
+        event.preventDefault();
+        window.reloadCount += 1;
+        document.querySelector('img[alt="captcha"]').src = ${JSON.stringify(reloadedCaptcha)};
+      });
+      document.querySelector("form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        window.submitCount += 1;
+      });
+    </script>
+  `);
+
+  await reloadVerificationChallenge(page);
+
+  expect(await page.locator('img[alt="captcha"]').getAttribute("src"))
+    .toBe(reloadedCaptcha);
+  expect(await page.evaluate(
+    () => (window as unknown as { reloadCount: number }).reloadCount,
+  )).toBe(1);
+  expect(await page.evaluate(
+    () => (window as unknown as { submitCount: number }).submitCount,
+  )).toBe(0);
+});
+
+test("reports when Recargar Captcha does not produce a new image", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <img alt="captcha" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+    <a href="#" title="Recargar Captcha">Recargar Captcha</a>
+  `);
+
+  await expect(
+    reloadVerificationChallenge(page, { timeoutMs: 50 }),
+  ).rejects.toMatchObject({
+    name: "VerificationWorkflowError",
+    code: "VERIFICATION_RELOAD_FAILED",
+  });
+});
+
+test("clicks Siguiente and confirms the selected slot with Sí", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <section id="slot">
+      <input id="btnSiguiente" type="button" value="Siguiente">
+    </section>
+    <section id="confirmation" hidden>
+      <h2>VAS A RESERVAR LA CITA SELECCIONADA</h2>
+      <p>¿Estás seguro?</p>
+      <button type="button">Sí</button>
+      <button type="button">No</button>
+    </section>
+    <section id="review" hidden>Debes confirmar los datos de la cita asignada</section>
+    <script>
+      window.nextCount = 0;
+      window.yesCount = 0;
+      document.querySelector("#btnSiguiente").addEventListener("click", () => {
+        window.nextCount += 1;
+        document.querySelector("#confirmation").hidden = false;
+      });
+      document.querySelector("#confirmation button").addEventListener("click", () => {
+        window.yesCount += 1;
+        document.querySelector("#slot").hidden = true;
+        document.querySelector("#confirmation").hidden = true;
+        document.querySelector("#review").hidden = false;
+      });
+    </script>
+  `);
+
+  await advanceAfterVerification(page);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { nextCount: number }).nextCount,
+  )).toBe(1);
+  expect(await page.evaluate(
+    () => (window as unknown as { yesCount: number }).yesCount,
+  )).toBe(1);
+  await expect(page.locator("#review")).toBeVisible();
+});
+
+test("reports when the verification input is missing", async ({ page }) => {
+  await page.setContent("<main>Captcha</main>");
+
+  await expect(
+    fillVerificationAnswer(page, {
+      answer: "5hfm8",
+      confidence: 1,
+      accepted: true,
+      review: false,
+    }, { inputTimeoutMs: 0 }),
+  ).rejects.toMatchObject({
+    name: "VerificationWorkflowError",
+    code: "VERIFICATION_INPUT_NOT_FOUND",
+  });
+});
+
+test("reports when the page clears a filled answer", async ({ page }) => {
+  await page.setContent(`
+    <input id="captcha">
+    <script>
+      const input = document.querySelector("#captcha");
+      input.addEventListener("input", () => {
+        setTimeout(() => { input.value = ""; }, 25);
+      });
+    </script>
+  `);
+
+  await expect(
+    fillVerificationAnswer(page, {
+      answer: "5hfm8",
+      confidence: 1,
+      accepted: true,
+      review: false,
+    }),
+  ).rejects.toMatchObject({
+    name: "VerificationWorkflowError",
+    code: "VERIFICATION_CLEARED_AFTER_FILL",
+  });
+});
+
+test("reports when the page rejects the filled answer", async ({ page }) => {
+  await page.setContent(`
+    <input id="captcha">
+    <script>
+      const input = document.querySelector("#captcha");
+      input.addEventListener("input", () => { input.value = "wrong"; });
+    </script>
+  `);
+
+  await expect(
+    fillVerificationAnswer(page, {
+      answer: "5hfm8",
+      confidence: 1,
+      accepted: true,
+      review: false,
+    }),
+  ).rejects.toMatchObject({
+    name: "VerificationWorkflowError",
+    code: "VERIFICATION_FILL_FAILED",
+  });
 });
 
 function readPngSize(image: Buffer): { width: number; height: number } {

@@ -61,6 +61,7 @@ npm run 调试指令 -- 调试参数
 | 准备一次正式任务 | `npm run prepare:live-case` |
 | 运行标准页面流程 | `npm start` |
 | 查看正式任务状态 | `npm run status:live` |
+| 准备取消当前已确认预约，停在最终取消前 | `npm run cancel:prepare` |
 | 检查代码是否正常 | `npm run test:offline` |
 
 ## 第一次使用
@@ -199,6 +200,29 @@ npm start
 npm run status:live
 ```
 
+### 6. 准备取消已确认的预约
+
+```powershell
+npm run cancel:prepare
+```
+
+这个指令只处理当前加密状态中已经确认的预约。它会：
+
+1. 创建新的隔离浏览器上下文并从公开入口重新开始；
+2. 使用当前申请人的资料走到预约操作页面；
+3. 只点击唯一的 `Anular Cita`；
+4. 在前面的身份页面填写当前申请人的 NIE，再从已保存的确认结果读取预约号并填写取消查询页；
+5. 立即读取预约号输入框，再稍等后重新读取，确认网页没有自动清空；
+6. 点击 `Consultar` 找到对应预约，保留浏览器并停在最终取消操作之前。
+
+它不会点击最终的取消或确认按钮，也不会把任务状态改成 `CANCELLED`。浏览器保留期间可以人工检查；关闭该 Chrome 窗口或在终端按 `Ctrl+C` 后，临时浏览器上下文会被清理。
+
+自动检查时可以临时设置 `CANCEL_KEEP_BROWSER_OPEN=0`，这样核对完取消准备结果后会自动关闭浏览器；普通运行默认保留浏览器。
+
+成功时会输出 `CANCELLATION_PREPARED`，并明确显示
+`finalCancellationClicked: false`。失败时会区分没有进入操作页、没有找到
+`Anular Cita`、没有找到预约号或 NIE 输入框、填写失败、填写后被网页清空。
+
 ## 指令为什么有 `test`
 
 例如：
@@ -222,6 +246,7 @@ npm run test:live-random-5
 | `npm start` | 使用已经准备好的配置运行唯一标准页面流程。 | **可能会** |
 | `npm run status:live` | 查看正式任务状态、下次运行时间、提交次数和排队数量。 | 不会 |
 | `npm run complete:interaction` | 为最新的等待中 verification 检查点写入“已经完成”事件。 | 本指令本身不会 |
+| `npm run cancel:prepare` | 从公开入口进入 `Anular Cita`，填写已确认预约号和 NIE，并停在最终取消前。 | **不会取消** |
 
 ### 真实网页安全检查
 
@@ -641,6 +666,8 @@ http://username:password@host:port
 - 正式输入和回执数据在项目目录外加密保存。
 - 报告和页面指纹不保存申请人字段、Cookie 或会话值。
 - 程序会记录 verification 检查点并等待完成事件。
+- 取消预约准备使用独立流程，不复用新建预约的最终提交协调器，也不会修改已确认预约状态。
+- 取消预约准备只输出布尔验证结果和错误类别，不在日志中输出 NIE 或预约号。
 
 ### 页面识别流程
 
@@ -668,6 +695,15 @@ CapabilityExtractor(page)
 9. 无论成功或失败，都在清理阶段关闭上下文并释放租约。
 
 `npm start` 只执行一次，不会自动安装无限循环。持续检查应使用明确的 `watch:` 指令或外部调度器。
+
+### 取消预约准备顺序
+
+1. 从项目目录外的加密状态读取当前已确认预约。
+2. 创建新的空白 `BrowserContext`，从公开入口重新进入。
+3. 到达预约操作页后，精确点击 `Anular Cita`，不会误点申请或查询按钮。
+4. 身份页面填写当前申请人的 NIE，取消查询页填写确认结果中的预约号。
+5. 两次读取并核对预约号，再点击 `Consultar` 找到对应预约。
+6. 停在最终取消按钮之前，保持 `finalCancellationClicked: false`。
 
 ### 浏览器动作和清理
 

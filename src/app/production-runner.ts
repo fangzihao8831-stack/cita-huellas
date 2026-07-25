@@ -60,6 +60,14 @@ export type ProductionRunReason =
   | "RECONCILIATION_SLOT_LOST"
   | "ADAPTER_ACTION_REQUIRED"
   | "SITE_ACTION_REQUIRED"
+  | "VERIFICATION_IMAGE_NOT_FOUND"
+  | "VERIFICATION_MODEL_NOT_STARTED"
+  | "VERIFICATION_MODEL_REJECTED"
+  | "VERIFICATION_RELOAD_FAILED"
+  | "VERIFICATION_ADVANCE_FAILED"
+  | "VERIFICATION_INPUT_NOT_FOUND"
+  | "VERIFICATION_FILL_FAILED"
+  | "VERIFICATION_CLEARED_AFTER_FILL"
   | "ADAPTER_FAILED"
   | "CLEANUP_FAILED"
   | "INTERNAL_ERROR"
@@ -80,6 +88,19 @@ export class ProductionSiteActionRequiredError extends Error {
     super("site flow requires operator action");
     this.name = "ProductionSiteActionRequiredError";
   }
+}
+
+function isVerificationReason(
+  reason: string | null | undefined,
+): reason is Extract<ProductionRunReason, `VERIFICATION_${string}`> {
+  return reason === "VERIFICATION_IMAGE_NOT_FOUND" ||
+    reason === "VERIFICATION_MODEL_NOT_STARTED" ||
+    reason === "VERIFICATION_MODEL_REJECTED" ||
+    reason === "VERIFICATION_RELOAD_FAILED" ||
+    reason === "VERIFICATION_ADVANCE_FAILED" ||
+    reason === "VERIFICATION_INPUT_NOT_FOUND" ||
+    reason === "VERIFICATION_FILL_FAILED" ||
+    reason === "VERIFICATION_CLEARED_AFTER_FILL";
 }
 
 /** A reversible terminal discovered before the adapter can be created. */
@@ -538,7 +559,8 @@ export class ProductionRunCoordinator {
           draft.outcome === RunOutcome.ACTION_REQUIRED &&
           (
             draft.reason === "SITE_ACTION_REQUIRED" ||
-            draft.reason === "ADAPTER_ACTION_REQUIRED"
+            draft.reason === "ADAPTER_ACTION_REQUIRED" ||
+            isVerificationReason(draft.reason)
           ) &&
           this.dependencies.retainSiteActionSession
         ) {
@@ -766,7 +788,9 @@ export class ProductionRunCoordinator {
     if (result.outcome === RunOutcome.ACTION_REQUIRED) {
       return {
         outcome: RunOutcome.ACTION_REQUIRED,
-        reason: "ADAPTER_ACTION_REQUIRED",
+        reason: isVerificationReason(result.reason)
+          ? result.reason
+          : "ADAPTER_ACTION_REQUIRED",
         nextRunId: null,
       };
     }

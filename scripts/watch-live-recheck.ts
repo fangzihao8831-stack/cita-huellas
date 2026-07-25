@@ -10,10 +10,8 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 
-import { PUBLIC_ENTRY_URL } from "../src/browser/index.js";
 import {
   createLiveNetworkRoutes,
-  isLiveAppointmentEntryResponse,
   isLiveRouteRetryOutcome,
   isSmartLiveNetworkMode,
   liveNetworkModeIncludesDirect,
@@ -26,14 +24,8 @@ import {
   type LiveNetworkRoute,
 } from "../src/network/index.js";
 
-const PROBE_BODY_LIMIT_BYTES = 1024 * 1024;
 const RETRY_DELAY_MS = 60_000;
 const AVAILABILITY_POLL_MS = 120_000;
-const ROUTE_CHECK_TIMEOUT_MS = 20_000;
-const ROUTE_CHECK_ATTEMPTS = 2;
-const PREFLIGHT_TIMEOUT_MS = 12_000;
-const PREFLIGHT_CONCURRENCY = 3;
-const HTTP_STATUS_MARKER = "__CITA_HTTP_STATUS_9E36B7__=";
 
 interface LiveSummary {
   readonly allExpected?: boolean;
@@ -72,8 +64,6 @@ const attemptedRouteIds: string[] = [];
 let lock: FileHandle | null = null;
 let stopping = false;
 let runAttempts = 0;
-let smartPoolSignature: string | null = null;
-let smartEligibleFingerprints: ReadonlySet<string> | null = null;
 
 await mkdir(outputDirectory, { recursive: true });
 lock = await acquireLock();
@@ -97,36 +87,10 @@ try {
       currentOptionsSignature = refreshedSignature;
       attempted.clear();
       attemptedRouteIds.length = 0;
-      smartPoolSignature = null;
-      smartEligibleFingerprints = null;
     }
     const allRoutes = await loadRoutes();
     const smartMode = isSmartLiveNetworkMode(options.networkMode);
-    let routes = allRoutes;
-    if (smartMode) {
-      const currentPoolSignature = routePoolSignature(allRoutes);
-      if (
-        smartEligibleFingerprints === null ||
-        currentPoolSignature !== smartPoolSignature
-      ) {
-        attempted.clear();
-        attemptedRouteIds.length = 0;
-        smartPoolSignature = currentPoolSignature;
-        smartEligibleFingerprints = await preflightRoutes(allRoutes);
-      }
-      routes = allRoutes.filter((route) =>
-        smartEligibleFingerprints?.has(route.fingerprint()) === true
-      );
-      if (routes.length === 0) {
-        await recordStatus("NO_WORKING_ROUTE", {
-          checkedRouteCount: allRoutes.length,
-          nextCheckAt: new Date(Date.now() + retryDelayMs()).toISOString(),
-        });
-        await delay(retryDelayMs());
-        smartEligibleFingerprints = null;
-        continue;
-      }
-    }
+    const routes = allRoutes;
 
     const route = routes.find((candidate) => !attempted.has(candidate.fingerprint()));
     if (!route) {
@@ -147,48 +111,10 @@ try {
         attempted.clear();
         attemptedRouteIds.length = 0;
       }
-      if (smartMode) smartEligibleFingerprints = null;
       continue;
     }
 
     const routeEnvironment = route.environment(process.env);
-    let reachable = smartMode;
-    if (!smartMode) {
-      for (
-        let probeAttempt = 1;
-        probeAttempt <= ROUTE_CHECK_ATTEMPTS;
-        probeAttempt += 1
-      ) {
-        await recordStatus("CHECKING_ROUTE", {
-          currentRoute: route.id,
-          probeAttempt,
-          attemptedRoutes: attemptedRouteIds,
-        });
-        reachable = await probeEntry(
-          route,
-          routeEnvironment,
-          ROUTE_CHECK_TIMEOUT_MS,
-          "ENTRY_PROBE",
-        );
-        if (reachable) break;
-        if (probeAttempt < ROUTE_CHECK_ATTEMPTS) {
-          await recordStatus("WAITING_AFTER_ERROR", {
-            currentRoute: route.id,
-            nextCheckAt: new Date(Date.now() + retryDelayMs()).toISOString(),
-          });
-          await delay(retryDelayMs());
-        }
-      }
-    }
-
-    if (!reachable) {
-      rememberAttempt(route);
-      await recordStatus("ROUTE_UNAVAILABLE", {
-        currentRoute: route.id,
-        attemptedRoutes: attemptedRouteIds,
-      });
-      continue;
-    }
 
     const attemptStartedAt = Date.now();
     runAttempts += 1;
@@ -224,8 +150,6 @@ try {
       await delay(Math.max(0, nextAttemptAt - Date.now()));
       attempted.clear();
       attemptedRouteIds.length = 0;
-      smartPoolSignature = null;
-      smartEligibleFingerprints = null;
       continue;
     }
     if (result.exitCode === 0 && summary?.allExpected === true) {
@@ -322,130 +246,6 @@ async function acquireLock(): Promise<FileHandle | null> {
   const handle = await open(lockPath, "wx", 0o600);
   await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: startedAt.toISOString() }));
   return handle;
-}
-
-async function probeEntry(
-  route: LiveNetworkRoute,
-  environment: NodeJS.ProcessEnv,
-  timeoutMs: number,
-  event: "ENTRY_PROBE" | "ENTRY_PREFLIGHT",
-): Promise<boolean> {
-  const result = await runProcess(
-    process.platform === "win32" ? "curl.exe" : "curl",
-    [
-      "-sS",
-      "--location",
-      "--max-redirs",
-      "3",
-      "--compressed",
-      "--max-filesize",
-      String(PROBE_BODY_LIMIT_BYTES),
-      "--connect-timeout",
-      String(Math.min(8, timeoutMs / 1_000)),
-      "--max-time",
-      String(timeoutMs / 1_000),
-      "--noproxy",
-      route.kind === "DIRECT" ? "*" : "",
-      "--user-agent",
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/138 Safari/537.36",
-      "--header",
-      "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "--write-out",
-      `\n${HTTP_STATUS_MARKER}%{http_code}\n`,
-      PUBLIC_ENTRY_URL,
-    ],
-    environment,
-    false,
-    PROBE_BODY_LIMIT_BYTES * 2,
-  );
-  const parsed = parseProbeOutput(result.output);
-  const appReady = result.exitCode === 0 &&
-    isLiveAppointmentEntryResponse(parsed.body, parsed.httpStatus);
-  const transportReady = result.exitCode === 0 &&
-    parsed.httpStatus >= 200 && parsed.httpStatus < 400;
-  const browserReady = appReady || (route.kind === "DIRECT" && transportReady);
-  await appendEvent(event, {
-    route: route.id,
-    appReady,
-    browserReady,
-    status: parsed.status,
-    exitCode: result.exitCode,
-  });
-  return browserReady;
-}
-
-async function preflightRoutes(
-  routes: readonly LiveNetworkRoute[],
-): Promise<ReadonlySet<string>> {
-  await recordStatus("PREFLIGHTING_ROUTES", {
-    routeCount: routes.length,
-    routes: routes.map(({ id }) => id),
-  });
-  const results = await mapWithConcurrency(
-    routes,
-    PREFLIGHT_CONCURRENCY,
-    async (route) => ({
-      route,
-      appReady: await probeEntry(
-        route,
-        route.environment(process.env),
-        PREFLIGHT_TIMEOUT_MS,
-        "ENTRY_PREFLIGHT",
-      ),
-    }),
-  );
-  const working = results.filter(({ appReady }) => appReady).map(({ route }) => route);
-  await recordStatus("PREFLIGHT_COMPLETE", {
-    checkedRouteCount: routes.length,
-    workingRouteCount: working.length,
-    workingRoutes: working.map(({ id }) => id),
-  });
-  return new Set(working.map((route) => route.fingerprint()));
-}
-
-function parseProbeOutput(output: string): {
-  readonly body: string;
-  readonly httpStatus: number;
-  readonly status: string;
-} {
-  const pattern = new RegExp(`${HTTP_STATUS_MARKER}(\\d{3})`, "g");
-  let match: RegExpExecArray | null;
-  let lastMatch: RegExpExecArray | null = null;
-  while ((match = pattern.exec(output)) !== null) lastMatch = match;
-  if (lastMatch === null || lastMatch.index === undefined) {
-    return { body: output, httpStatus: 0, status: "000" };
-  }
-  const status = lastMatch[1] ?? "000";
-  return {
-    body: output.slice(0, lastMatch.index),
-    httpStatus: Number(status),
-    status,
-  };
-}
-
-function routePoolSignature(routes: readonly LiveNetworkRoute[]): string {
-  return routes.map((route) => route.fingerprint()).join("\u0000");
-}
-
-async function mapWithConcurrency<T, R>(
-  values: readonly T[],
-  concurrency: number,
-  mapper: (value: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(values.length);
-  let nextIndex = 0;
-  const worker = async (): Promise<void> => {
-    while (true) {
-      const index = nextIndex;
-      nextIndex += 1;
-      if (index >= values.length) return;
-      results[index] = await mapper(values[index]!);
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, values.length) }, worker),
-  );
-  return results;
 }
 
 async function runLiveCheck(

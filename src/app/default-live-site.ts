@@ -23,9 +23,15 @@ import {
   type BookingCase,
 } from "../domain/index.js";
 import {
+  advanceAfterVerification,
   discardVerification,
+  fillVerificationAnswer,
+  reloadVerificationChallenge,
+  recognizeVerificationText,
   verification,
   VerificationStorage,
+  VerificationTextRecognizerError,
+  VerificationWorkflowError,
 } from "../interaction/index.js";
 import { ReceiptRecoveryTask, SqliteReceiptTaskStore } from "../receipt/index.js";
 import {
@@ -61,6 +67,8 @@ export interface DefaultLiveSiteOptions {
   readonly runs: SqliteBookingRunRepository;
   readonly receipts: SqliteReceiptTaskStore;
   readonly receiptEncryptionKey: Buffer;
+  readonly verificationModelEvalDir?: string;
+  readonly verificationLog?: (message: string) => void;
   readonly actionDelayMs?: number;
   readonly actionSleep?: BrowserActionSleep;
 }
@@ -233,9 +241,84 @@ export function createDefaultLiveSiteDependencies(
       durability: input.durability,
       interactionProvider: input.interactionProvider,
       verification: async (page) => {
-        const result = await verification(page);
+        let result: Awaited<ReturnType<typeof verification>> = null;
         try {
-          if (result) await verificationStorage.store(result);
+          for (let attempt = 1; attempt <= 4; attempt += 1) {
+            result = await verification(page);
+            if (result === null) {
+              throw new VerificationWorkflowError(
+                "VERIFICATION_IMAGE_NOT_FOUND",
+              );
+            }
+            options.verificationLog?.(
+              `[verification] 第${attempt}次：已截到图片 source=${result.source} width=${result.width} height=${result.height} imageBytes=${result.bytes}`,
+            );
+            await verificationStorage.store(result);
+
+            let recognition;
+            try {
+              recognition = await recognizeVerificationText(result.image, {
+                ...(options.verificationModelEvalDir === undefined
+                  ? {}
+                  : { modelEvalDir: options.verificationModelEvalDir }),
+                ...(options.verificationLog === undefined
+                  ? {}
+                  : { log: options.verificationLog }),
+              });
+            } catch (error) {
+              if (error instanceof VerificationWorkflowError) throw error;
+              if (error instanceof VerificationTextRecognizerError) {
+                throw new VerificationWorkflowError(
+                  "VERIFICATION_MODEL_NOT_STARTED",
+                );
+              }
+              throw error;
+            }
+
+            if (!recognition.accepted) {
+              if (attempt === 4) {
+                throw new VerificationWorkflowError(
+                  "VERIFICATION_MODEL_REJECTED",
+                );
+              }
+              options.verificationLog?.(
+                `[verification] 第${attempt}次 accepted=false，点击 Recargar Captcha（第${attempt}次刷新，最多3次）`,
+              );
+              discardVerification(result);
+              result = null;
+              await reloadVerificationChallenge(page);
+              options.verificationLog?.(
+                "[verification] Recargar Captcha 已点击，验证码图片已更新",
+              );
+              continue;
+            }
+
+            options.verificationLog?.(
+              `[verification] 第${attempt}次 accepted=true，执行 fillVerificationAnswer`,
+            );
+            const filled = await fillVerificationAnswer(page, recognition);
+            options.verificationLog?.(
+              `[verification] 输入框 selector=${filled.selector}`,
+            );
+            options.verificationLog?.(
+              `[verification] 填写后立即读取 inputValue=${JSON.stringify(filled.immediateValue)}`,
+            );
+            options.verificationLog?.(
+              `[verification] 等待150ms后 inputValue=${JSON.stringify(filled.settledValue)}`,
+            );
+            options.verificationLog?.(
+              "[verification] 点击 Siguiente，并确认 Sí",
+            );
+            await advanceAfterVerification(page);
+            return;
+          }
+        } catch (error) {
+          if (error instanceof VerificationWorkflowError) {
+            options.verificationLog?.(
+              `[verification] 停在：${verificationFailureLabel(error.code)} (${error.code})`,
+            );
+          }
+          throw error;
         } finally {
           discardVerification(result);
         }
@@ -391,6 +474,29 @@ export function createDefaultLiveSiteDependencies(
     },
     receiptRecoveryTask,
   };
+}
+
+function verificationFailureLabel(
+  code: import("../interaction/index.js").VerificationWorkflowErrorCode,
+): string {
+  switch (code) {
+    case "VERIFICATION_IMAGE_NOT_FOUND":
+      return "没截到图片";
+    case "VERIFICATION_MODEL_NOT_STARTED":
+      return "模型没有启动";
+    case "VERIFICATION_MODEL_REJECTED":
+      return "模型拒绝结果";
+    case "VERIFICATION_RELOAD_FAILED":
+      return "刷新验证码失败";
+    case "VERIFICATION_ADVANCE_FAILED":
+      return "验证码填写后无法进入下一步";
+    case "VERIFICATION_INPUT_NOT_FOUND":
+      return "没找到输入框";
+    case "VERIFICATION_FILL_FAILED":
+      return "填写失败";
+    case "VERIFICATION_CLEARED_AFTER_FILL":
+      return "填写后被网页清空";
+  }
 }
 
 export function productionNavigationErrorKind(

@@ -163,7 +163,8 @@ export async function runLiveBootstrap(
       execution.result.outcome === RunOutcome.ACTION_REQUIRED &&
       (
         execution.result.reason === "SITE_ACTION_REQUIRED" ||
-        execution.result.reason === "ADAPTER_ACTION_REQUIRED"
+        execution.result.reason === "ADAPTER_ACTION_REQUIRED" ||
+        execution.result.reason?.startsWith("VERIFICATION_")
       ) &&
       execution.result.browserStarted &&
       !execution.result.cleanup.contextClosed &&

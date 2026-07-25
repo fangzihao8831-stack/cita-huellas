@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -32,6 +33,9 @@ const environment: NodeJS.ProcessEnv = {
   BOOKING_CASE_ID: config.caseId,
   INTERACTION_PROVIDER_KIND: "PRODUCTION",
   INTERACTION_PROVIDER_URI: config.interactionEventUri,
+  CAPTCHA_MODEL_EVAL_DIR:
+    process.env.CAPTCHA_MODEL_EVAL_DIR ??
+    join(homedir(), "Downloads", "captcha_model_eval"),
 };
 
 process.exitCode = await main({ environment });

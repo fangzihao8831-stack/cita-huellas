@@ -1,0 +1,276 @@
+import { createServer, type Server } from "node:http";
+
+import { expect, test } from "@playwright/test";
+
+import { CancellationPreparer } from "../../src/cancellation/index.js";
+import { LiveAppointmentNavigator } from "../../src/browser/index.js";
+import {
+  AppointmentIntent,
+  BookingCaseStatus,
+  createBookingCase,
+} from "../../src/domain/index.js";
+import {
+  BrowserActionSequence,
+  createFreshRunContext,
+} from "../../src/runtime/index.js";
+
+interface CancellationFixture {
+  readonly origin: string;
+  readonly server: Server;
+  readonly counts: { lookup: number; finalCancellation: number };
+}
+
+test("从入口到取消表单，填写预约号和 NIE，但不执行最终取消", async ({
+  browser,
+}) => {
+  const fixture = await cancellationFixture();
+  const bookingCase = testBookingCase();
+  const runId = "cancel-prepare-success";
+  const session = await createFreshRunContext(browser, {
+    caseId: bookingCase.caseId,
+    runId,
+  });
+  try {
+    const result = await preparer(fixture.origin).prepare({
+      session,
+      bookingCase,
+      runId,
+      appointmentLocator: "FIX-LOC-1",
+    });
+    const page = await session.page();
+
+    expect(result).toEqual({
+      kind: "CANCELLATION_PREPARED",
+      optionsReached: true,
+      cancelOptionClicked: true,
+      appointmentLocatorVerified: true,
+      documentNumberVerified: true,
+      finalCancellationClicked: false,
+      observedAt: "2026-07-25T16:00:00.000Z",
+    });
+    expect(new URL(page.url()).pathname).toBe("/acVerAnularCita");
+    expect(fixture.counts.lookup).toBe(1);
+    expect(fixture.counts.finalCancellation).toBe(0);
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
+test("网页在填写后清空预约号时明确失败，且不执行最终取消", async ({
+  browser,
+}) => {
+  const fixture = await cancellationFixture({ clearLocatorAfterFill: true });
+  const bookingCase = testBookingCase();
+  const runId = "cancel-prepare-cleared";
+  const session = await createFreshRunContext(browser, {
+    caseId: bookingCase.caseId,
+    runId,
+  });
+  try {
+    await expect(
+      preparer(fixture.origin, { verificationDelayMs: 250 }).prepare({
+        session,
+        bookingCase,
+        runId,
+        appointmentLocator: "FIX-LOC-1",
+      }),
+    ).rejects.toMatchObject({
+      code: "VALUE_CLEARED",
+    });
+    expect(fixture.counts.finalCancellation).toBe(0);
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
+test("取消表单缺少预约号输入框时停止，不执行最终取消", async ({
+  browser,
+}) => {
+  const fixture = await cancellationFixture({ missingAppointmentField: true });
+  const bookingCase = testBookingCase();
+  const runId = "cancel-prepare-missing-document";
+  const session = await createFreshRunContext(browser, {
+    caseId: bookingCase.caseId,
+    runId,
+  });
+  try {
+    await expect(
+      preparer(fixture.origin, { controlTimeoutMs: 1_000 }).prepare({
+        session,
+        bookingCase,
+        runId,
+        appointmentLocator: "FIX-LOC-1",
+      }),
+    ).rejects.toMatchObject({ code: "APPOINTMENT_FIELD_NOT_FOUND" });
+    expect(fixture.counts.finalCancellation).toBe(0);
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
+function preparer(
+  origin: string,
+  overrides: {
+    readonly controlTimeoutMs?: number;
+    readonly verificationDelayMs?: number;
+  } = {},
+): CancellationPreparer {
+  const actions = new BrowserActionSequence({
+    delayMs: 0,
+    initialDwellMs: 0,
+    targetSettleMs: 0,
+  });
+  const navigator = new LiveAppointmentNavigator({
+    publicEntryUrl: `${origin}/entry`,
+    actionSequence: actions,
+    deadlineMs: 5_000,
+    transitionDwellMs: 1_000,
+    pollIntervalMs: 10,
+    maxTransitions: 6,
+    maxNoProgressPolls: 20,
+  });
+  return new CancellationPreparer({
+    navigator,
+    actionSequence: actions,
+    controlTimeoutMs: overrides.controlTimeoutMs ?? 1_000,
+    verificationDelayMs: overrides.verificationDelayMs ?? 50,
+    clock: () => new Date("2026-07-25T16:00:00.000Z"),
+  });
+}
+
+function testBookingCase() {
+  return createBookingCase({
+    caseId: "cancel-case",
+    documentType: "NIE",
+    documentNumber: "X0000000T",
+    fullName: "FIXTURE USER",
+    nationality: "ESPAÑA",
+    phone: "FIXTURE_PHONE",
+    email: "fixture@example.test",
+    provincePreference: "ASTURIAS",
+    procedure: "POLICÍA-TOMA DE HUELLAS",
+    acceptableOffices: [],
+    acceptableDates: [],
+    acceptableTimeRanges: [],
+    appointmentIntent: AppointmentIntent.CREATE_NEW,
+    existingAppointmentLocator: null,
+    authorizationRecord: null,
+    status: BookingCaseStatus.READY,
+    nextRunAt: null,
+    now: "2026-07-25T15:00:00.000Z",
+  });
+}
+
+async function cancellationFixture(
+  options: {
+    readonly clearLocatorAfterFill?: boolean;
+    readonly missingAppointmentField?: boolean;
+  } = {},
+): Promise<CancellationFixture> {
+  const counts = { lookup: 0, finalCancellation: 0 };
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    response.setHeader("content-type", "text/html; charset=utf-8");
+    if (url.pathname === "/entry") {
+      response.end(`
+        <main>
+          <h1>Cita previa</h1>
+          <label for="province">Seleccione provincia</label>
+          <select id="province" name="province">
+            <option value="">Seleccione</option>
+            <option value="ASTURIAS">ASTURIAS</option>
+          </select>
+          <button type="button" onclick="location.href='/identity'">Aceptar</button>
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/identity") {
+      response.end(`
+        <main>
+          <h1>Identidad</h1>
+          <label for="documentType">Tipo de documento</label>
+          <select id="documentType"><option value="NIE">NIE</option></select>
+          <label for="documentNumber">Número de documento</label>
+          <input id="documentNumber" name="documentNumber">
+          <label for="fullName">Nombre completo</label>
+          <input id="fullName" name="fullName">
+          <button type="button" onclick="location.href='/options'">Aceptar</button>
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/options") {
+      response.end(`
+        <main>
+          <h1>Opciones de la cita</h1>
+          <input id="btnEnviar" type="button" value="Solicitar Cita">
+          <input id="btnConsultar" type="button" value="Consultar Citas Confirmadas">
+          <input id="btnAnular" type="button" value="Anular Cita"
+            onclick="location.href='/cancel'">
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/cancel") {
+      response.end(`
+        <main>
+          <h1>Anular Cita</h1>
+          <section>
+            ${options.missingAppointmentField
+              ? ""
+              : `<label for="txtIdLoca">JUSTIFICANTE DE CITA PREVIA:</label>
+                 <input id="txtIdLoca" name="txtIdLoca"
+                   ${options.clearLocatorAfterFill
+                     ? `oninput="if(this.value==='FIX-LOC-1') setTimeout(() => this.value='', 120)"`
+                     : ""}>`}
+            <input id="btnConsultar" type="button" value="Consultar"
+              onclick="if(document.querySelector('#txtIdLoca')?.value==='FIX-LOC-1') location.href='/acVerAnularCita'">
+          </section>
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/acVerAnularCita") {
+      counts.lookup += 1;
+      response.end(`
+        <main>
+          <h1>Información</h1>
+          <input id="btnSubmit" type="button" value="Aceptar"
+            onclick="location.href='/cancel/confirm'">
+        </main>
+      `);
+      return;
+    }
+    if (url.pathname === "/cancel/confirm") {
+      counts.finalCancellation += 1;
+      response.end("<h1>Cita anulada</h1>");
+      return;
+    }
+    response.statusCode = 404;
+    response.end("not found");
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    await closeServer(server);
+    throw new Error("fixture server address is unavailable");
+  }
+  return {
+    origin: `http://127.0.0.1:${address.port}`,
+    server,
+    counts,
+  };
+}
+
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => error ? reject(error) : resolve())
+  );
+}

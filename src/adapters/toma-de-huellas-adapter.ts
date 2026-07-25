@@ -42,6 +42,7 @@ import type {
   InteractionResult,
   PersistedInteractionCheckpoint,
 } from "../interaction/index.js";
+import { VerificationWorkflowError } from "../interaction/index.js";
 import { createDomReviewSummaryProvider } from "./dom-production-providers.js";
 
 export interface AdapterTerminalTransitionInput {
@@ -789,7 +790,21 @@ export class TomaDeHuellasAdapter {
     );
     if (!this.#verificationAttempted && this.#verification) {
       this.#verificationAttempted = true;
-      await this.#verification(page);
+      try {
+        await this.#verification(page);
+      } catch (error) {
+        if (error instanceof VerificationWorkflowError) {
+          return failure(error.code);
+        }
+        throw error;
+      }
+    }
+    const afterVerification = await this.#bounded(
+      () => observePostActionPage(page, this.#extractor, this.#recognizer),
+      wallDeadlineAt,
+    );
+    if (isAllowedAfterInteraction(afterVerification.state)) {
+      return null;
     }
     if (
       this.#interactionProvider?.kind !== "PRODUCTION" ||

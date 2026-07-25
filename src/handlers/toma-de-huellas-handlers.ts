@@ -675,11 +675,16 @@ export function createTomaDeHuellasHandlers(
         // Deliberately retain only a constant run-local marker, never a live
         // slot value/token that could be replayed by another run.
         dependencies.selectedSlot.remember("selected-in-this-run");
-        return click(
+        await click(
           perform,
           await requireSemanticControl(page, NEXT, "slot continue"),
           "slot-selected",
         );
+        const confirmation = await waitForSlotConfirmation(page);
+        if (confirmation) {
+          await click(perform, confirmation, "slot-reservation-confirmed");
+        }
+        return { changed: true, marker: "slot-selected" };
       },
       postStates: [PageState.REVIEW],
     },
@@ -699,6 +704,26 @@ export function createTomaDeHuellasHandlers(
       execute: async () => {
         if (bookingCase.appointmentIntent === AppointmentIntent.RECOVER_EXISTING) {
           throw new Error("RECOVER_EXISTING must never execute review submit");
+        }
+        const agreement = page.locator(
+          '#chkTotal, input[name="chkTotal"]',
+        ).first();
+        if (
+          await agreement.count() > 0 &&
+          await agreement.isVisible().catch(() => false)
+        ) {
+          await perform(
+            async () => {
+              if (!(await agreement.isChecked())) {
+                await agreement.check();
+              }
+              if (!(await agreement.isChecked())) {
+                throw new Error("review agreement checkbox was not checked");
+              }
+            },
+            "check",
+            agreement,
+          );
         }
         const submit = await requireSemanticControl(
           page,
@@ -748,6 +773,30 @@ async function hasSelectableSlot(page: Page): Promise<boolean> {
     if ((await radio.isVisible()) && (await radio.isEnabled())) return true;
   }
   return false;
+}
+
+async function waitForSlotConfirmation(
+  page: Page,
+  timeoutMs = 1_500,
+): Promise<Locator | null> {
+  const deadlineAt = Date.now() + timeoutMs;
+  do {
+    const buttons = page.locator("button:visible");
+    const matching: Locator[] = [];
+    for (let index = 0; index < await buttons.count(); index += 1) {
+      const button = buttons.nth(index);
+      if (normalizeText(await button.innerText()) === "si") {
+        matching.push(button);
+      }
+    }
+    if (matching.length === 1) return matching[0]!;
+    if (matching.length > 1) {
+      throw new Error("slot confirmation control is ambiguous");
+    }
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return null;
+    await page.waitForTimeout(Math.min(50, remainingMs));
+  } while (true);
 }
 
 export async function findEarliestSlot(

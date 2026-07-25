@@ -664,6 +664,13 @@ export async function createDefaultProductionRuntime(
         runs,
         receipts,
         receiptEncryptionKey: keys.receipt,
+        ...(environment.CAPTCHA_MODEL_EVAL_DIR === undefined
+          ? {}
+          : {
+              verificationModelEvalDir:
+                environment.CAPTCHA_MODEL_EVAL_DIR,
+            }),
+        verificationLog: (message) => console.info(message),
         ...(options.browserActionDelayMs === undefined
           ? {}
           : { actionDelayMs: options.browserActionDelayMs }),

@@ -32,6 +32,7 @@
     "prepare:live-case": "tsx scripts/prepare-live-case.ts",
     "status:live": "tsx scripts/inspect-live-status.ts",
     "complete:interaction": "tsx scripts/complete-interaction.ts",
+    "cancel:prepare": "tsx scripts/prepare-cancellation.ts",
     "prototype:ocr": "python prototypes/ocr-model-light-prototype/analyze.py",
     "start": "tsx scripts/run-live-once.ts"
   },

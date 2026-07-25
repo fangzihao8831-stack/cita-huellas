@@ -20,6 +20,49 @@ export interface VerificationResult {
   readonly bytes: number;
 }
 
+export type VerificationWorkflowErrorCode =
+  | "VERIFICATION_IMAGE_NOT_FOUND"
+  | "VERIFICATION_MODEL_NOT_STARTED"
+  | "VERIFICATION_MODEL_REJECTED"
+  | "VERIFICATION_RELOAD_FAILED"
+  | "VERIFICATION_ADVANCE_FAILED"
+  | "VERIFICATION_INPUT_NOT_FOUND"
+  | "VERIFICATION_FILL_FAILED"
+  | "VERIFICATION_CLEARED_AFTER_FILL";
+
+export class VerificationWorkflowError extends Error {
+  public constructor(readonly code: VerificationWorkflowErrorCode) {
+    super(code);
+    this.name = "VerificationWorkflowError";
+  }
+}
+
+export interface VerificationRecognitionDecision {
+  readonly answer: string;
+  readonly confidence: number;
+  readonly accepted: boolean;
+  readonly review: boolean;
+}
+
+export interface VerificationFillResult {
+  readonly answer: string;
+  readonly selector: "#captcha" | 'input[name="txtCaptcha"]';
+  readonly immediateValue: string;
+  readonly settledValue: string;
+}
+
+export interface VerificationFillOptions {
+  readonly inputTimeoutMs?: number;
+}
+
+export interface VerificationReloadOptions {
+  readonly timeoutMs?: number;
+}
+
+export interface VerificationAdvanceOptions {
+  readonly timeoutMs?: number;
+}
+
 interface VerificationCandidate {
   readonly locator: Locator;
   readonly source: VerificationSource;
@@ -100,6 +143,219 @@ export function discardVerification(
   result: VerificationResult | null,
 ): void {
   result?.image.fill(0);
+}
+
+export async function fillVerificationAnswer(
+  page: Page,
+  decision: VerificationRecognitionDecision,
+  options: VerificationFillOptions = {},
+): Promise<VerificationFillResult> {
+  if (!decision.accepted) {
+    throw new VerificationWorkflowError("VERIFICATION_MODEL_REJECTED");
+  }
+
+  const target = await findVerificationInput(
+    page,
+    nonNegativeInteger(options.inputTimeoutMs ?? 5_000, "inputTimeoutMs"),
+  );
+  if (target === null) {
+    throw new VerificationWorkflowError("VERIFICATION_INPUT_NOT_FOUND");
+  }
+
+  try {
+    await target.locator.fill(decision.answer);
+  } catch {
+    throw new VerificationWorkflowError("VERIFICATION_FILL_FAILED");
+  }
+
+  let immediateValue: string;
+  try {
+    immediateValue = await target.locator.inputValue();
+  } catch {
+    throw new VerificationWorkflowError("VERIFICATION_FILL_FAILED");
+  }
+  if (immediateValue !== decision.answer) {
+    throw new VerificationWorkflowError("VERIFICATION_FILL_FAILED");
+  }
+
+  await page.waitForTimeout(150);
+
+  let settledValue: string;
+  try {
+    settledValue = await target.locator.inputValue();
+  } catch {
+    throw new VerificationWorkflowError("VERIFICATION_FILL_FAILED");
+  }
+  if (settledValue.length === 0) {
+    throw new VerificationWorkflowError("VERIFICATION_CLEARED_AFTER_FILL");
+  }
+  if (settledValue !== decision.answer) {
+    throw new VerificationWorkflowError("VERIFICATION_FILL_FAILED");
+  }
+
+  return {
+    answer: decision.answer,
+    selector: target.selector,
+    immediateValue,
+    settledValue,
+  };
+}
+
+export async function reloadVerificationChallenge(
+  page: Page,
+  options: VerificationReloadOptions = {},
+): Promise<void> {
+  const timeoutMs = nonNegativeInteger(options.timeoutMs ?? 5_000, "timeoutMs");
+  const imageSelector = 'img[alt="captcha" i]';
+  const image = page.locator(imageSelector).first();
+  const previousSource = await image.getAttribute("src").catch(() => null);
+  const reload = page.locator('a[title="Recargar Captcha" i]').first();
+
+  if (
+    previousSource === null ||
+    await reload.count() === 0 ||
+    !(await reload.isVisible().catch(() => false))
+  ) {
+    throw new VerificationWorkflowError("VERIFICATION_RELOAD_FAILED");
+  }
+
+  try {
+    await reload.click();
+    await page.waitForFunction(
+      ({ selector, previous }) => {
+        const element = document.querySelector(selector);
+        return element instanceof HTMLImageElement &&
+          element.complete &&
+          element.naturalWidth > 0 &&
+          element.naturalHeight > 0 &&
+          element.getAttribute("src") !== previous;
+      },
+      { selector: imageSelector, previous: previousSource },
+      { timeout: timeoutMs },
+    );
+  } catch {
+    throw new VerificationWorkflowError("VERIFICATION_RELOAD_FAILED");
+  }
+}
+
+export async function advanceAfterVerification(
+  page: Page,
+  options: VerificationAdvanceOptions = {},
+): Promise<void> {
+  const timeoutMs = nonNegativeInteger(options.timeoutMs ?? 5_000, "timeoutMs");
+  const next = page.locator([
+    "#btnSiguiente",
+    'input[type="submit"][value="Siguiente" i]',
+    'input[type="button"][value="Siguiente" i]',
+    'button:has-text("Siguiente")',
+  ].join(",")).first();
+  if (
+    await next.count() === 0 ||
+    !(await next.isVisible().catch(() => false)) ||
+    !(await next.isEnabled().catch(() => false))
+  ) {
+    throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+  }
+
+  try {
+    await next.click();
+    const deadlineAt = Date.now() + timeoutMs;
+    do {
+      const yes = await findVisibleSlotConfirmation(page);
+      if (yes !== null) {
+        await yes.click();
+        await waitUntilControlLeaves(page, next, deadlineAt);
+        return;
+      }
+      if (!(await next.isVisible().catch(() => false))) return;
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) break;
+      await page.waitForTimeout(Math.min(50, remainingMs));
+    } while (true);
+  } catch (error) {
+    if (
+      error instanceof VerificationWorkflowError &&
+      error.code === "VERIFICATION_ADVANCE_FAILED"
+    ) {
+      throw error;
+    }
+    throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+  }
+
+  throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+}
+
+async function findVisibleSlotConfirmation(page: Page): Promise<Locator | null> {
+  const buttons = page.locator("button:visible");
+  let match: Locator | null = null;
+  for (let index = 0; index < await buttons.count(); index += 1) {
+    const button = buttons.nth(index);
+    const label = (await button.innerText())
+      .normalize("NFD")
+      .replace(/\p{M}+/gu, "")
+      .trim()
+      .toLocaleLowerCase("es");
+    if (label !== "si") continue;
+    if (match !== null) {
+      throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+    }
+    match = button;
+  }
+  return match;
+}
+
+async function waitUntilControlLeaves(
+  page: Page,
+  control: Locator,
+  deadlineAt: number,
+): Promise<void> {
+  do {
+    if (!(await control.isVisible().catch(() => false))) return;
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+    }
+    await page.waitForTimeout(Math.min(50, remainingMs));
+  } while (true);
+}
+
+async function findVerificationInput(
+  page: Page,
+  timeoutMs: number,
+): Promise<{
+  readonly locator: Locator;
+  readonly selector: "#captcha" | 'input[name="txtCaptcha"]';
+} | null> {
+  const candidates = [
+    {
+      selector: "#captcha" as const,
+      locator: page.locator("input#captcha, textarea#captcha"),
+    },
+    {
+      selector: 'input[name="txtCaptcha"]' as const,
+      locator: page.locator('input[name="txtCaptcha"]'),
+    },
+  ];
+
+  const deadlineAt = Date.now() + timeoutMs;
+  do {
+    for (const candidate of candidates) {
+      const count = await candidate.locator.count();
+      for (let index = 0; index < count; index += 1) {
+        const locator = candidate.locator.nth(index);
+        if (
+          await locator.isVisible().catch(() => false) &&
+          await locator.isEditable().catch(() => false)
+        ) {
+          return { locator, selector: candidate.selector };
+        }
+      }
+    }
+
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return null;
+    await page.waitForTimeout(Math.min(50, remainingMs));
+  } while (true);
 }
 
 async function captureStableVerification(
