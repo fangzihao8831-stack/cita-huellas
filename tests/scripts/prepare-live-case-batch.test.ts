@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -14,7 +13,6 @@ import {
   EncryptedJsonStore,
   AuthorizationVerifier,
   applicantCaseFingerprint,
-  prepareEncryptedApplicantVault,
 } from "../../src/security/index.js";
 import { SqliteBookingCaseRepository } from "../../src/storage/index.js";
 
@@ -22,33 +20,17 @@ const run = promisify(execFile);
 
 describe("prepare-live-case batch config", () => {
   it("prepares one independent case and interaction file per enabled applicant", async () => {
-    const workspace = process.cwd();
+    const repository = process.cwd();
     const root = await mkdtemp(join(tmpdir(), "cita-batch-prepare-"));
+    const workspace = join(root, "workspace");
     const local = join(root, "local");
     const roaming = join(root, "roaming");
-    const source = join(root, "applicants.json");
+    const source = join(workspace, "applicant.local.json");
+    await mkdir(workspace, { recursive: true });
     await writeFile(source, JSON.stringify({
       applicants: [applicant("A"), applicant("B"), applicant("C")],
     }));
-    await prepareEncryptedApplicantVault({
-      workspaceRoot: workspace,
-      source,
-      destination: join(local, "cita-huellas", "data", "applicants.enc.json"),
-      keyPath: join(roaming, "cita-huellas", "keys", "applicants.key"),
-      keyFactory: () => randomBytes(32),
-    });
-
-    await run(
-      process.execPath,
-      [
-        resolve(workspace, "node_modules", "tsx", "dist", "cli.mjs"),
-        resolve(workspace, "scripts", "prepare-live-case.ts"),
-      ],
-      {
-        cwd: workspace,
-        env: { ...process.env, LOCALAPPDATA: local, APPDATA: roaming },
-      },
-    );
+    await runPrepare(repository, workspace, local, roaming);
 
     const config = JSON.parse(await readFile(
       join(local, "cita-huellas-assistant", "live", "run-config.json"),
@@ -56,13 +38,14 @@ describe("prepare-live-case batch config", () => {
     ));
     expect(config.schemaVersion).toBe(2);
     expect(config.cases).toHaveLength(3);
-    expect(config.cases.map(
-      ({ applicantFingerprint }: { applicantFingerprint: string }) => applicantFingerprint,
-    )).toEqual([
+    const expectedFingerprints = [
       applicantCaseFingerprint(applicant("A")),
       applicantCaseFingerprint(applicant("B")),
       applicantCaseFingerprint(applicant("C")),
-    ]);
+    ];
+    expect(config.cases.map(
+      ({ applicantFingerprint }: { applicantFingerprint: string }) => applicantFingerprint,
+    )).toEqual(expectedFingerprints);
     expect(new Set(config.cases.map(
       ({ interactionEventUri }: { interactionEventUri: string }) => interactionEventUri,
     )).size).toBe(3);
@@ -76,24 +59,21 @@ describe("prepare-live-case batch config", () => {
     }>(pathToFileURL(join(local, "cita-huellas-assistant", "live", "cases.enc.json")).href);
     expect(envelope.cases).toHaveLength(3);
     expect(new Set(envelope.cases.map(({ caseId }) => caseId)).size).toBe(3);
+    expect(envelope.cases.map(({ caseId }) => caseId)).toEqual(
+      config.cases.map(({ caseId }: { caseId: string }) => caseId),
+    );
   }, 20_000);
 
   it("keeps a durable disabled case available for receipt and cancellation work", async () => {
-    const workspace = process.cwd();
+    const repositoryRoot = process.cwd();
     const root = await mkdtemp(join(tmpdir(), "cita-batch-preserve-"));
+    const workspace = join(root, "workspace");
     const local = join(root, "local");
     const roaming = join(root, "roaming");
-    const source = join(root, "applicants.json");
+    const source = join(workspace, "applicant.local.json");
+    await mkdir(workspace, { recursive: true });
     await writeFile(source, JSON.stringify({ applicants: [applicant("A")] }));
-    const vaultOptions = {
-      workspaceRoot: workspace,
-      source,
-      destination: join(local, "cita-huellas", "data", "applicants.enc.json"),
-      keyPath: join(roaming, "cita-huellas", "keys", "applicants.key"),
-      keyFactory: () => randomBytes(32),
-    };
-    await prepareEncryptedApplicantVault(vaultOptions);
-    await runPrepare(workspace, local, roaming);
+    await runPrepare(repositoryRoot, workspace, local, roaming);
 
     const configPath = join(
       local,
@@ -123,8 +103,7 @@ describe("prepare-live-case batch config", () => {
     await writeFile(source, JSON.stringify({
       applicants: [{ ...applicant("A"), enabled: false }],
     }));
-    await prepareEncryptedApplicantVault(vaultOptions);
-    await runPrepare(workspace, local, roaming);
+    await runPrepare(repositoryRoot, workspace, local, roaming);
 
     const secondConfig = JSON.parse(await readFile(configPath, "utf8"));
     expect(secondConfig.cases).toHaveLength(1);
@@ -132,21 +111,75 @@ describe("prepare-live-case batch config", () => {
     expect(secondConfig.caseId).toBe(firstConfig.caseId);
   }, 20_000);
 
-  it("renews only an expired durable authorization when prepare is explicitly run", async () => {
-    const workspace = process.cwd();
-    const root = await mkdtemp(join(tmpdir(), "cita-batch-renew-"));
+  it("uses a fingerprint-bound case id when an existing applicant's details change", async () => {
+    const repositoryRoot = process.cwd();
+    const root = await mkdtemp(join(tmpdir(), "cita-batch-fingerprint-"));
+    const workspace = join(root, "workspace");
     const local = join(root, "local");
     const roaming = join(root, "roaming");
-    const source = join(root, "applicants.json");
+    const source = join(workspace, "applicant.local.json");
+    await mkdir(workspace, { recursive: true });
+    const original = applicant("A");
+    await writeFile(source, JSON.stringify({ applicants: [original] }));
+    await runPrepare(repositoryRoot, workspace, local, roaming);
+
+    const configPath = join(
+      local,
+      "cita-huellas-assistant",
+      "live",
+      "run-config.json",
+    );
+    const firstConfig = JSON.parse(await readFile(configPath, "utf8"));
+    const master = Buffer.from(
+      (await readFile(firstConfig.bookingCaseKeyPath, "utf8")).trim(),
+      "base64",
+    );
+    const firstEnvelope = await new EncryptedJsonStore(master).read<{
+      cases: BookingCase[];
+    }>(firstConfig.bookingCaseUri);
+    const keys = deriveProductionSubkeys(master);
+    const repository = new SqliteBookingCaseRepository(
+      join(local, "cita-huellas-assistant", "state.sqlite"),
+      keys.state,
+    );
+    await repository.importOrLoadContract(firstEnvelope.cases[0]!);
+    repository.close();
+
+    const changed = {
+      ...original,
+      fullName: "CHANGED PERSON A",
+      email: "changed-a@example.test",
+    };
+    await writeFile(source, JSON.stringify({ applicants: [changed] }));
+    await runPrepare(repositoryRoot, workspace, local, roaming);
+
+    const secondConfig = JSON.parse(await readFile(configPath, "utf8"));
+    const changedFingerprint = applicantCaseFingerprint(changed);
+    expect(secondConfig.cases).toHaveLength(1);
+    expect(secondConfig.cases[0].applicantFingerprint).toBe(changedFingerprint);
+    expect(secondConfig.cases[0].caseId).not.toBe(firstConfig.cases[0].caseId);
+    expect(secondConfig.cases[0].caseId).toContain(
+      changedFingerprint.replace(/^sha256:/, "").slice(0, 16),
+    );
+    const secondEnvelope = await new EncryptedJsonStore(master).read<{
+      cases: BookingCase[];
+    }>(secondConfig.bookingCaseUri);
+    expect(secondEnvelope.cases[0]!.caseId).toBe(secondConfig.cases[0].caseId);
+    master.fill(0);
+    keys.state.fill(0);
+    keys.receipt.fill(0);
+  }, 20_000);
+
+  it("renews only an expired durable authorization when prepare is explicitly run", async () => {
+    const repositoryRoot = process.cwd();
+    const root = await mkdtemp(join(tmpdir(), "cita-batch-renew-"));
+    const workspace = join(root, "workspace");
+    const local = join(root, "local");
+    const roaming = join(root, "roaming");
+    const source = join(workspace, "applicant.local.json");
+    await mkdir(workspace, { recursive: true });
     await writeFile(source, JSON.stringify({ applicants: [applicant("A")] }));
-    await prepareEncryptedApplicantVault({
-      workspaceRoot: workspace,
-      source,
-      destination: join(local, "cita-huellas", "data", "applicants.enc.json"),
-      keyPath: join(roaming, "cita-huellas", "keys", "applicants.key"),
-      keyFactory: () => randomBytes(32),
-    });
-    await runPrepare(workspace, local, roaming);
+    await runPrepare(repositoryRoot, workspace, local, roaming);
 
     const configPath = join(
       local,
@@ -172,7 +205,7 @@ describe("prepare-live-case batch config", () => {
     await repository.importOrLoadContract(expired);
     repository.close();
 
-    await runPrepare(workspace, local, roaming);
+    await runPrepare(repositoryRoot, workspace, local, roaming);
 
     const restarted = new SqliteBookingCaseRepository(statePath, keys.state);
     const renewed = (await restarted.get(expired.caseId))!;
@@ -194,6 +227,7 @@ describe("prepare-live-case batch config", () => {
 });
 
 async function runPrepare(
+  repositoryRoot: string,
   workspace: string,
   local: string,
   roaming: string,
@@ -201,14 +235,22 @@ async function runPrepare(
   await run(
     process.execPath,
     [
-      resolve(workspace, "node_modules", "tsx", "dist", "cli.mjs"),
-      resolve(workspace, "scripts", "prepare-live-case.ts"),
+      resolve(repositoryRoot, "node_modules", "tsx", "dist", "cli.mjs"),
+      resolve(repositoryRoot, "scripts", "prepare-live-case.ts"),
     ],
     {
       cwd: workspace,
       env: { ...process.env, LOCALAPPDATA: local, APPDATA: roaming },
     },
   );
+  await expect(readFile(
+    join(local, "cita-huellas", "data", "applicants.enc.json"),
+    "utf8",
+  )).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(readFile(
+    join(roaming, "cita-huellas", "keys", "applicants.key"),
+    "utf8",
+  )).rejects.toMatchObject({ code: "ENOENT" });
 }
 
 function applicant(id: string) {

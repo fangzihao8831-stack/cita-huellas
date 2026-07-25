@@ -1,30 +1,36 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 
-import { prepareEncryptedApplicantVault } from "./applicant-vault.js";
+import { applicantCaseFingerprint } from "./applicant-case-fingerprint.js";
+import { validateLocalApplicant } from "./local-applicant-source.js";
 
 interface ApplicantDocument {
   readonly applicants: Array<Record<string, unknown>>;
   readonly [key: string]: unknown;
 }
 
-interface ApplicantStatusTransaction {
+interface LegacyApplicantStatusTransaction {
   readonly schemaVersion: 1;
   readonly operation: "DISABLE";
   readonly applicantId: string;
 }
 
+interface ApplicantStatusTransaction {
+  readonly schemaVersion: 2;
+  readonly operation: "DISABLE";
+  readonly applicantId: string;
+  readonly applicantFingerprint: string;
+  readonly sourceFingerprint: string;
+}
+
 export type ApplicantStatusTransactionPhase =
   | "JOURNAL_WRITTEN"
-  | "VAULT_WRITTEN"
   | "SOURCE_WRITTEN";
 
 export interface ApplicantStatusStoreOptions {
-  readonly workspaceRoot: string;
   readonly source: string;
-  readonly encryptedDestination: string;
-  readonly keyPath: string;
+  readonly journalPath: string;
   /**
    * Transaction observation seam used by fault-recovery tests and process
    * instrumentation. Throwing simulates interruption at the reported phase.
@@ -35,38 +41,49 @@ export interface ApplicantStatusStoreOptions {
 }
 
 /**
- * Serializes status changes and records their intent before either copy changes.
- * A surviving journal makes an interrupted encrypted/plaintext pair recoverable.
+ * Serializes status changes and records their intent before changing the source.
+ * A surviving journal makes an interrupted successful-booking disable recoverable.
  */
 export class ApplicantStatusStore {
   #tail: Promise<void> = Promise.resolve();
   readonly #journalPath: string;
 
   public constructor(private readonly options: ApplicantStatusStoreOptions) {
-    this.#journalPath = `${options.encryptedDestination}.status-transaction.json`;
+    this.#journalPath = options.journalPath;
   }
 
-  public disable(applicantId: string): Promise<void> {
+  public disable(
+    applicantId: string,
+    applicantFingerprint: string,
+  ): Promise<void> {
     return this.#enqueue(async () => {
       if (typeof applicantId !== "string" || applicantId.trim() === "") {
         throw new Error("INVALID_APPLICANT_ID");
       }
+      if (
+        typeof applicantFingerprint !== "string" ||
+        !/^sha256:[a-f0-9]{64}$/.test(applicantFingerprint)
+      ) {
+        throw new Error("INVALID_APPLICANT_FINGERPRINT");
+      }
       await this.#reconcile();
       await this.#writeJournal({
-        schemaVersion: 1,
+        schemaVersion: 2,
         operation: "DISABLE",
         applicantId,
+        applicantFingerprint,
+        sourceFingerprint: this.#sourceFingerprint(),
       });
       await this.#notify("JOURNAL_WRITTEN");
-      await this.#applyDisable(applicantId);
+      await this.#applyDisable(applicantId, applicantFingerprint);
       await rm(this.#journalPath, { force: true });
     });
   }
 
   /**
    * Call once during startup before reading enabled applicants. With a journal,
-   * the pending disable wins; without one, plaintext is the source of truth and
-   * the encrypted vault is rebuilt to repair legacy plaintext-first failures.
+   * the pending disable wins; without one, the current JSON is already the
+   * complete source of truth.
    */
   public reconcile(): Promise<void> {
     return this.#enqueue(() => this.#reconcile());
@@ -80,19 +97,30 @@ export class ApplicantStatusStore {
 
   async #reconcile(): Promise<void> {
     const transaction = await this.#readJournal();
-    if (transaction === null) {
-      await this.#writeVaultFrom(this.options.source);
-      return;
+    if (transaction === null) return;
+    if (
+      transaction.schemaVersion === 2 &&
+      transaction.sourceFingerprint === this.#sourceFingerprint()
+    ) {
+      await this.#applyDisable(
+        transaction.applicantId,
+        transaction.applicantFingerprint,
+      );
     }
-    await this.#applyDisable(transaction.applicantId);
     await rm(this.#journalPath, { force: true });
   }
 
-  async #applyDisable(applicantId: string): Promise<void> {
+  async #applyDisable(
+    applicantId: string,
+    expectedFingerprint: string,
+  ): Promise<void> {
     const raw = JSON.parse(await readFile(this.options.source, "utf8")) as unknown;
     if (!isApplicantDocument(raw)) throw new Error("INVALID_APPLICANT_DOCUMENT");
     const matches = raw.applicants.filter(({ id }) => id === applicantId);
+    if (matches.length === 0) return;
     if (matches.length !== 1) throw new Error("APPLICANT_NOT_UNIQUE");
+    const applicant = validateLocalApplicant(matches[0]);
+    if (applicantCaseFingerprint(applicant) !== expectedFingerprint) return;
     const updated: ApplicantDocument = {
       ...raw,
       applicants: raw.applicants.map((applicant) =>
@@ -105,22 +133,11 @@ export class ApplicantStatusStore {
       mode: 0o600,
     });
     try {
-      await this.#writeVaultFrom(temporary);
-      await this.#notify("VAULT_WRITTEN");
       await rename(temporary, this.options.source);
       await this.#notify("SOURCE_WRITTEN");
     } finally {
       await rm(temporary, { force: true }).catch(() => undefined);
     }
-  }
-
-  async #writeVaultFrom(source: string): Promise<void> {
-    await prepareEncryptedApplicantVault({
-      workspaceRoot: this.options.workspaceRoot,
-      source,
-      destination: this.options.encryptedDestination,
-      keyPath: this.options.keyPath,
-    });
   }
 
   async #writeJournal(transaction: ApplicantStatusTransaction): Promise<void> {
@@ -137,7 +154,9 @@ export class ApplicantStatusStore {
     }
   }
 
-  async #readJournal(): Promise<ApplicantStatusTransaction | null> {
+  async #readJournal(): Promise<
+    ApplicantStatusTransaction | LegacyApplicantStatusTransaction | null
+  > {
     let text: string;
     try {
       text = await readFile(this.#journalPath, "utf8");
@@ -148,6 +167,13 @@ export class ApplicantStatusStore {
     const value = JSON.parse(text) as unknown;
     if (!isTransaction(value)) throw new Error("INVALID_APPLICANT_STATUS_TRANSACTION");
     return value;
+  }
+
+  #sourceFingerprint(): string {
+    const normalized = resolve(this.options.source)
+      .normalize("NFKC")
+      .toLocaleLowerCase("en-US");
+    return `sha256:${createHash("sha256").update(normalized, "utf8").digest("hex")}`;
   }
 
   async #notify(phase: ApplicantStatusTransactionPhase): Promise<void> {
@@ -165,13 +191,22 @@ function isApplicantDocument(value: unknown): value is ApplicantDocument {
     );
 }
 
-function isTransaction(value: unknown): value is ApplicantStatusTransaction {
+function isTransaction(
+  value: unknown,
+): value is ApplicantStatusTransaction | LegacyApplicantStatusTransaction {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const transaction = value as Partial<ApplicantStatusTransaction>;
-  return transaction.schemaVersion === 1 &&
-    transaction.operation === "DISABLE" &&
-    typeof transaction.applicantId === "string" &&
-    transaction.applicantId.trim() !== "";
+  const transaction = value as Record<string, unknown>;
+  if (
+    transaction.operation !== "DISABLE" ||
+    typeof transaction.applicantId !== "string" ||
+    transaction.applicantId.trim() === ""
+  ) return false;
+  if (transaction.schemaVersion === 1) return true;
+  return transaction.schemaVersion === 2 &&
+    typeof transaction.applicantFingerprint === "string" &&
+    /^sha256:[a-f0-9]{64}$/.test(transaction.applicantFingerprint) &&
+    typeof transaction.sourceFingerprint === "string" &&
+    /^sha256:[a-f0-9]{64}$/.test(transaction.sourceFingerprint);
 }
 
 function hasCode(error: unknown, code: string): boolean {

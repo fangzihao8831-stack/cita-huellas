@@ -57,8 +57,6 @@ npm run 调试指令 -- 调试参数
 | 开启 verification 图片临时保存 | `npm run verification:on` |
 | 关闭 verification 图片临时保存 | `npm run verification:off` |
 | 持续自动检查已启用申请人的省份 | `npm run watch:live-auto` |
-| 准备申请人资料 | `npm run prepare:private-data` |
-| 准备一次正式任务 | `npm run prepare:live-case` |
 | 运行标准页面流程 | `npm start` |
 | 查看正式任务状态 | `npm run status:live` |
 | 准备取消当前已确认预约，停在最终取消前 | `npm run cancel:prepare` |
@@ -125,7 +123,7 @@ npx playwright install chromium
 | `email` | 接收预约信息的邮箱。 |
 | `phone` | 联系电话。 |
 | `nationality` | 国籍。 |
-| `province` | 目标省份。当前正式任务准备程序要求是 `Asturias`。 |
+| `province` | 目标省份，程序会按每位候选人自己的配置进入对应省份。 |
 | `procedure` | 要办理的事项，建议使用下表里的简短代码。 |
 
 可以同时把多个申请人的 `enabled` 设为 `true`。程序会按照
@@ -163,23 +161,19 @@ npx playwright install chromium
 
 如果网站以后出现表格里没有的新手续，也可以把网站下拉框里的完整文字填入 `procedure`。
 
-### 3. 加密并准备资料
+### 3. 直接启动
 
-先把 `applicant.local.json` 转成项目运行时使用的加密资料：
-
-```powershell
-npm run prepare:private-data
-```
-
-再准备一次正式任务所需的加密任务、密钥和本地状态：
+候选人资料不再复制到另一份加密名单。`applicant.local.json` 是当前候选人的唯一来源。
+新增、修改、删除候选人后直接运行：
 
 ```powershell
-npm run prepare:live-case
+npm start
 ```
 
-正常情况下，修改申请人资料以后需要重新执行这两条指令。如果已经用同一个 `id` 建立过持久化正式任务，再修改该申请人的身份字段，程序会拒绝把新资料覆盖到旧任务上；这种情况应使用新的申请人 `id`。
-准备结果会保存申请人资料指纹；`npm start` 会在打开浏览器前重新核对，防止同一个 `id`
-修改资料后误跑旧任务。显式重新执行 `prepare:live-case` 时，也会为仍启用且仅授权已过期的旧任务续期。
+程序会在打开浏览器前自动校验并同步当前 JSON。新增的人自动建立本次任务，删除的人不再进入队列，
+资料被修改的人使用新资料建立任务，不会误用同一 `id` 以前的身份资料。
+如果旧资料已经完成最终提交，程序会先完成旧预约核对和 PDF 修复；它不会把旧结果套到新资料上，
+也不会在旧提交尚未核对时继续提交新任务。
 
 ### 4. 先做不提交的检查
 
@@ -308,9 +302,7 @@ npm run test:live-random-5
 
 | 指令 | 用途 | 会不会最终提交 |
 |---|---|---|
-| `npm run prepare:private-data` | 将本地申请人 JSON 转成加密资料。 | 不会 |
-| `npm run prepare:live-case` | 为所有启用的申请人分别准备正式任务、密钥和状态。 | 不会 |
-| `npm start` | 使用已经准备好的配置运行唯一标准页面流程。 | **可能会** |
+| `npm start` | 读取当前申请人 JSON，自动同步任务并运行唯一标准页面流程。 | **可能会** |
 | `npm run status:live` | 查看正式任务状态、下次运行时间、提交次数和排队数量。 | 不会 |
 | `npm run complete:interaction` | 为最新的等待中 verification 检查点写入“已经完成”事件。 | 本指令本身不会 |
 | `npm run cancel:prepare` | 从公开入口进入 `Anular Cita`，填写已确认预约号和 NIE，并停在最终取消前。 | **不会取消** |
@@ -669,15 +661,17 @@ username:password@host:port
 http://username:password@host:port
 ```
 
-不要把 `applicant.local.json`、`network.local.json`、`proxies.local.txt`、密钥或运行状态提交到 Git。
+不要把 `applicant.local.json`、`network.local.json`、`proxies.local.txt` 或运行状态提交到 Git。
 
 ## 标准入口 `npm start`
 
-`npm start` 会读取 `prepare:live-case` 准备好的多申请人配置和 `network.local.json`，
-建立工作池、候选人队列和线路池。队列顺序、下一次可运行时间、失效代理及线路冷却状态都会加密保存，
-重启后继续。
-确认后停用申请人时，会先写可恢复事务记录，再依次更新加密资料和
-`applicant.local.json`；进程在中间退出时，下次启动会自动完成剩余更新。
+`npm start` 会直接读取当前 `applicant.local.json` 和 `network.local.json`，自动建立本次工作池、
+候选人队列和线路池。每次启动都会按当前 JSON 建立新队列，不恢复上次的浏览器页面、验证码、
+输入内容、worker 占用、候选人排队顺序或普通重试等待。
+已经提交的预约、预约代码、PDF 恢复记录和成功后的 `enabled: false` 会保留，防止重复预约或丢失结果。
+网站限流冷却和已经确认失效的代理也会保留到到期或配置变化，因为重启程序不会让网站解除限制。
+确认后停用申请人时，会先写可恢复事务记录，再原子更新 `applicant.local.json`；进程在中间退出时，
+下次启动会自动完成这一次必要更新。
 正式批次遇到页面拒绝、限流或网络超时后会关闭当前浏览器、归还或冷却线路并继续轮换，
 不会停在失败页面等待人工关闭。
 用户不需要手工拼接下列环境参数：
@@ -726,7 +720,7 @@ http://username:password@host:port
 | `reports/live-recheck/watch.log` | 持续监控日志。 |
 | `reports/provinces/` | 公开省份扫描报告。 |
 
-正式任务数据库、加密资料、密钥和敏感证据保存在操作系统应用数据目录中，不放在项目仓库里。
+正式任务数据库和运行证据保存在操作系统应用数据目录中，不放在项目仓库里。
 
 省份报告里的常见结果：
 

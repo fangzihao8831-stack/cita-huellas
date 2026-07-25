@@ -10,7 +10,6 @@ import {
   FatalBatchAttemptError,
   LiveBatchCoordinator,
   acquireBatchRunLock,
-  findBoundBatchApplicantCheckpoint,
   hasCompletedAppointmentReceipt,
   type BatchAttemptResult,
 } from "../src/batch/index.js";
@@ -48,6 +47,7 @@ import {
   ApplicantStatusStore,
   EncryptedJsonStore,
   applicantCaseFingerprint,
+  readLocalApplicants,
   type LocalApplicant,
 } from "../src/security/index.js";
 import {
@@ -55,12 +55,14 @@ import {
   SqliteBookingRunRepository,
 } from "../src/storage/index.js";
 import { main } from "../src/index.js";
+import { prepareLiveCases } from "./prepare-live-case.js";
 
 interface LiveCaseConfig {
   readonly applicantId: string;
   readonly applicantFingerprint: string;
   readonly caseId: string;
   readonly interactionEventUri: string;
+  readonly recoveryOnly?: boolean;
 }
 
 interface LiveRunConfigV2 {
@@ -96,6 +98,7 @@ interface ProductionLine {
 
 interface BatchApplicantRecord {
   readonly id: string;
+  readonly applicantFingerprint: string;
   readonly checkpointBinding: string;
   readonly caseId: string;
   readonly interactionEventUri: string;
@@ -107,7 +110,6 @@ interface BatchApplicantRecord {
 const workspace = process.cwd();
 loadWorkspaceEnvironment(join(workspace, ".env"));
 const localAppData = requireEnvironment("LOCALAPPDATA");
-const roamingAppData = requireEnvironment("APPDATA");
 const sourcePath = resolve(workspace, "applicant.local.json");
 const configPath = join(
   localAppData,
@@ -116,19 +118,12 @@ const configPath = join(
   "run-config.json",
 );
 const applicantStatusStore = new ApplicantStatusStore({
-  workspaceRoot: workspace,
   source: sourcePath,
-  encryptedDestination: join(
+  journalPath: join(
     localAppData,
-    "cita-huellas",
-    "data",
-    "applicants.enc.json",
-  ),
-  keyPath: join(
-    roamingAppData,
-    "cita-huellas",
-    "keys",
-    "applicants.key",
+    "cita-huellas-assistant",
+    "live",
+    "applicant-status-transaction.json",
   ),
 });
 
@@ -154,6 +149,7 @@ try {
 
 async function runBatch(): Promise<void> {
   await applicantStatusStore.reconcile();
+  await prepareLiveCases({ silent: true });
   let applicantSource = await readApplicantSource();
   const rawConfig = JSON.parse(
     await readFile(configPath, "utf8"),
@@ -332,34 +328,12 @@ async function runBatch(): Promise<void> {
       const applicants: BatchApplicantRecord[] = [];
       for (const item of enabledCases) {
         const checkpointBinding = batchApplicantCheckpointBinding(item);
-        const state = await readCaseState(
-          item.caseId,
-          rawConfig.bookingCaseKeyPath,
-        );
-        const restored = findBoundBatchApplicantCheckpoint(
-          restoredBatchState,
-          item.applicantId,
-          checkpointBinding,
-        );
-        const durableNext =
-          state?.nextRunAt === null || state?.nextRunAt === undefined
-            ? 0
-            : Date.parse(state.nextRunAt);
         applicants.push({
           id: item.applicantId,
+          applicantFingerprint: item.applicantFingerprint,
           checkpointBinding,
           caseId: item.caseId,
           interactionEventUri: item.interactionEventUri,
-          nextEligibleAt: Math.max(
-            Number.isFinite(durableNext) ? durableNext : 0,
-            restored?.nextEligibleAt ?? 0,
-          ),
-          ...(restored === undefined
-            ? {}
-            : {
-                queueSequence: restored.sequence,
-                confirmationPending: restored.confirmationPending ?? false,
-              }),
         });
       }
 
@@ -378,8 +352,12 @@ async function runBatch(): Promise<void> {
             drainBookedNotifications,
             scheduleStore: activeScheduleStore,
           }),
-        disableApplicant: ({ id }) => applicantStatusStore.disable(id),
-        checkpoint: (checkpoint) => batchStateStore.save(checkpoint),
+        disableApplicant: ({ id, applicantFingerprint }) =>
+          applicantStatusStore.disable(id, applicantFingerprint),
+        checkpoint: (checkpoint) => batchStateStore.save({
+          applicants: [],
+          routes: checkpoint.routes,
+        }),
         event: (event) => console.log(JSON.stringify({
           schemaVersion: 1,
           phase: "BATCH_RUN",
@@ -425,18 +403,53 @@ async function repairConfirmedReceipts(input: {
   readonly drainBookedNotifications: () => Promise<void>;
 }): Promise<void> {
   for (const item of input.cases) {
-    const before = await readCaseState(
+    const currentApplicant = item.recoveryOnly === true
+      ? undefined
+      : input.applicants.find((applicant) =>
+          applicant.id === item.applicantId &&
+          applicantCaseFingerprint(applicant) === item.applicantFingerprint
+        );
+    let before = await readCaseState(
       item.caseId,
       input.rawConfig.bookingCaseKeyPath,
     );
+    if (
+      before !== null &&
+      before.status !== BookingCaseStatus.CONFIRMED &&
+      before.submission.count === 1
+    ) {
+      await main({
+        environment: environmentForCase(
+          input.rawConfig,
+          item,
+          input.bookingKey,
+        ),
+        waitForActionRequiredOperatorStop: false,
+        writeLine: () => undefined,
+      });
+      before = await readCaseState(
+        item.caseId,
+        input.rawConfig.bookingCaseKeyPath,
+      );
+      if (
+        before === null ||
+        before.status !== BookingCaseStatus.CONFIRMED ||
+        before.confirmation === null
+      ) {
+        throw new FatalBatchAttemptError("POST_SUBMIT_RECONCILIATION_REQUIRED");
+      }
+    }
     if (
       before === null ||
       before.status !== BookingCaseStatus.CONFIRMED ||
       before.confirmation === null
     ) continue;
     if (await hasCompletedAppointmentReceipt(before, input.pdfExporter)) {
-      if (input.applicants.find(({ id }) => id === item.applicantId)?.enabled) {
-        await applicantStatusStore.disable(item.applicantId);
+      if (currentApplicant?.enabled) {
+        await applicantStatusStore.disable(
+          item.applicantId,
+          item.applicantFingerprint,
+        );
       }
       continue;
     }
@@ -456,8 +469,11 @@ async function repairConfirmedReceipts(input: {
     if (!(await hasCompletedAppointmentReceipt(after, input.pdfExporter))) {
       throw new FatalBatchAttemptError("RECEIPT_REPAIR_REQUIRED");
     }
-    if (input.applicants.find(({ id }) => id === item.applicantId)?.enabled) {
-      await applicantStatusStore.disable(item.applicantId);
+    if (currentApplicant?.enabled) {
+      await applicantStatusStore.disable(
+        item.applicantId,
+        item.applicantFingerprint,
+      );
     }
     await input.drainBookedNotifications();
   }
@@ -623,7 +639,9 @@ function enabledCaseConfigs(
   applicants: readonly LocalApplicant[],
 ): readonly LiveCaseConfig[] {
   return applicants.filter(({ enabled }) => enabled).map(({ id }) => {
-    const matches = cases.filter(({ applicantId }) => applicantId === id);
+    const matches = cases.filter(({ applicantId, recoveryOnly }) =>
+      applicantId === id && recoveryOnly !== true
+    );
     if (matches.length !== 1) {
       throw new Error("RUN_PREPARE_LIVE_CASE_AFTER_APPLICANT_CHANGE");
     }
@@ -704,10 +722,25 @@ function assertApplicantBindings(
 ): void {
   if (
     new Set(applicants.map(({ id }) => id)).size !== applicants.length ||
-    new Set(cases.map(({ applicantId }) => applicantId)).size !== cases.length
+    new Set(
+      cases
+        .filter(({ recoveryOnly }) => recoveryOnly !== true)
+        .map(({ applicantId }) => applicantId),
+    ).size !== cases.filter(({ recoveryOnly }) => recoveryOnly !== true).length
   ) throw new Error("DUPLICATE_BATCH_APPLICANT");
   const byId = new Map(applicants.map((applicant) => [applicant.id, applicant]));
   for (const item of cases) {
+    if (item.recoveryOnly === true) {
+      if (
+        typeof item.caseId !== "string" ||
+        item.caseId.trim() === "" ||
+        typeof item.interactionEventUri !== "string" ||
+        item.interactionEventUri.trim() === ""
+      ) {
+        throw new Error("RUN_PREPARE_LIVE_CASE_AFTER_APPLICANT_CHANGE");
+      }
+      continue;
+    }
     const applicant = byId.get(item.applicantId);
     if (
       applicant === undefined ||
@@ -721,18 +754,16 @@ function assertApplicantBindings(
     }
   }
   for (const applicant of applicants.filter(({ enabled }) => enabled)) {
-    if (!cases.some(({ applicantId }) => applicantId === applicant.id)) {
+    if (!cases.some(({ applicantId, recoveryOnly }) =>
+      applicantId === applicant.id && recoveryOnly !== true
+    )) {
       throw new Error("RUN_PREPARE_LIVE_CASE_AFTER_APPLICANT_CHANGE");
     }
   }
 }
 
 async function readApplicantSource(): Promise<ApplicantSource> {
-  const value = JSON.parse(await readFile(sourcePath, "utf8")) as ApplicantSource;
-  if (!Array.isArray(value.applicants)) {
-    throw new Error("INVALID_APPLICANT_LOCAL_JSON");
-  }
-  return value;
+  return await readLocalApplicants(sourcePath);
 }
 
 function publishBrowserFailure(

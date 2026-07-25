@@ -51,9 +51,22 @@ describe("run-live-batch receipt repair", () => {
     { initiallyEnabled: false, schemaVersion: 2, label: "disabled applicant" },
     { initiallyEnabled: true, schemaVersion: 2, label: "confirmed enabled applicant" },
     { initiallyEnabled: false, schemaVersion: 1, label: "legacy disabled applicant" },
-  ])("restores $label PDF and leaves the applicant disabled", async ({
+    {
+      initiallyEnabled: true,
+      schemaVersion: 2,
+      label: "deleted applicant",
+      afterSetup: "DELETE" as const,
+    },
+    {
+      initiallyEnabled: true,
+      schemaVersion: 2,
+      label: "same-id replacement",
+      afterSetup: "REPLACE" as const,
+    },
+  ])("restores $label PDF without disabling the wrong applicant", async ({
     initiallyEnabled,
     schemaVersion,
+    afterSetup,
   }) => {
     const repository = process.cwd();
     const root = await mkdtemp(join(tmpdir(), "cita-batch-receipt-"));
@@ -252,7 +265,34 @@ describe("run-live-batch receipt repair", () => {
     keys.receipt.fill(0);
     masterKey.fill(0);
 
-    const result = await run(
+    const replacement: LocalApplicant = {
+      ...applicant,
+      enabled: true,
+      fullName: "REPLACEMENT PERSON",
+      documentNumber: "X0000000B",
+      email: "replacement@example.test",
+    };
+    if (afterSetup === "DELETE") {
+      await writeFile(
+        join(workspace, "applicant.local.json"),
+        JSON.stringify({ applicants: [] }),
+      );
+    } else if (afterSetup === "REPLACE") {
+      await writeFile(
+        join(workspace, "applicant.local.json"),
+        JSON.stringify({ applicants: [replacement] }),
+      );
+      await writeFile(join(workspace, "network.local.json"), JSON.stringify({
+        networkMode: "proxy-only",
+        proxyFile: "proxies.local.txt",
+        threads: 1,
+        routeCooldownSeconds: 300,
+        cycleDelaySeconds: 300,
+      }));
+      await writeFile(join(workspace, "proxies.local.txt"), "");
+    }
+
+    const execution = run(
       process.execPath,
       [
         resolve(repository, "node_modules", "tsx", "dist", "cli.mjs"),
@@ -268,11 +308,20 @@ describe("run-live-batch receipt repair", () => {
         },
       },
     );
-
-    expect(JSON.parse(result.stdout.trim())).toMatchObject({
-      phase: "BATCH_COMPLETE",
-      remainingCount: 0,
-    });
+    if (afterSetup === "REPLACE") {
+      await expect(execution).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining(
+          "\"phase\":\"BATCH_FAILED\",\"reason\":\"LIVE_NETWORK_ROUTE_REQUIRED\"",
+        ),
+      });
+    } else {
+      const result = await execution;
+      expect(JSON.parse(result.stdout.trim())).toMatchObject({
+        phase: "BATCH_COMPLETE",
+        remainingCount: 0,
+      });
+    }
     const repaired = await readFile(publicPdfPath);
     expect(repaired.subarray(0, 5).toString("ascii")).toBe("%PDF-");
     await expect(new VerifiedPdfExporter(outputDirectory).inspect({
@@ -286,6 +335,12 @@ describe("run-live-batch receipt repair", () => {
     const updatedApplicants = JSON.parse(
       await readFile(join(workspace, "applicant.local.json"), "utf8"),
     ) as { applicants: LocalApplicant[] };
-    expect(updatedApplicants.applicants[0]?.enabled).toBe(false);
+    if (afterSetup === "DELETE") {
+      expect(updatedApplicants.applicants).toEqual([]);
+    } else if (afterSetup === "REPLACE") {
+      expect(updatedApplicants.applicants).toEqual([replacement]);
+    } else {
+      expect(updatedApplicants.applicants[0]?.enabled).toBe(false);
+    }
   }, 30_000);
 });

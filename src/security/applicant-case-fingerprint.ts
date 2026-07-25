@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { resolveProcedureChoice } from "../config/procedure-options.js";
-import type { LocalApplicant } from "./applicant-vault.js";
+import type { LocalApplicant } from "./local-applicant-source.js";
 
 /**
  * Binds a prepared BookingCase to the exact applicant inputs that created its

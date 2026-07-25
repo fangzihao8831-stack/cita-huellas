@@ -28,8 +28,6 @@
     "test:offline": "npm run typecheck && npm test && npm run test:e2e",
     "scout:provinces": "tsx scripts/scout-provinces.ts",
     "scan:sensitive": "tsx scripts/scan-sensitive.ts",
-    "prepare:private-data": "tsx scripts/encrypt-local-applicants.ts",
-    "prepare:live-case": "tsx scripts/prepare-live-case.ts",
     "status:live": "tsx scripts/inspect-live-status.ts",
     "complete:interaction": "tsx scripts/complete-interaction.ts",
     "cancel:prepare": "tsx scripts/prepare-cancellation.ts",

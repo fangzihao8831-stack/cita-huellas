@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
@@ -8,6 +8,7 @@ import {
   BookingCaseStatus,
   createAuthorizationRecord,
   createBookingCase,
+  type BookingCase,
 } from "../src/domain/index.js";
 import {
   deriveProductionSubkeys,
@@ -19,14 +20,10 @@ import {
   applicantCaseFingerprint,
   applicantReference,
   intentFingerprint,
+  readLocalApplicants,
   type LocalApplicant,
 } from "../src/security/index.js";
 import { SqliteBookingCaseRepository } from "../src/storage/index.js";
-
-interface ApplicantVault {
-  readonly schemaVersion: 1;
-  readonly applicants: readonly LocalApplicant[];
-}
 
 interface LiveRunConfig {
   readonly schemaVersion: 2;
@@ -36,6 +33,7 @@ interface LiveRunConfig {
     readonly applicantFingerprint: string;
     readonly caseId: string;
     readonly interactionEventUri: string;
+    readonly recoveryOnly?: boolean;
   }[];
   readonly bookingCaseUri: string;
   readonly bookingCaseKeyPath: string;
@@ -43,20 +41,15 @@ interface LiveRunConfig {
   readonly interactionHmacKeyPath: string;
 }
 
+interface PreviousLiveRunConfigV1 {
+  readonly schemaVersion: 1;
+  readonly caseId: string;
+  readonly bookingCaseUri: string;
+}
+
 const localAppData = requireEnvironment("LOCALAPPDATA");
 const roamingAppData = requireEnvironment("APPDATA");
-const applicantVaultPath = join(
-  localAppData,
-  "cita-huellas",
-  "data",
-  "applicants.enc.json",
-);
-const applicantKeyPath = join(
-  roamingAppData,
-  "cita-huellas",
-  "keys",
-  "applicants.key",
-);
+const applicantSourcePath = resolve(process.cwd(), "applicant.local.json");
 const liveDataDirectory = join(localAppData, "cita-huellas-assistant", "live");
 const liveKeyDirectory = join(roamingAppData, "cita-huellas-assistant", "keys");
 const bookingCasePath = join(liveDataDirectory, "cases.enc.json");
@@ -71,125 +64,163 @@ const productionStatePath = join(
   "state.sqlite",
 );
 
-const applicantKey = decodeKey(await readFile(applicantKeyPath, "utf8"));
-const vault = await new EncryptedJsonStore(applicantKey).read<ApplicantVault>(
-  pathToFileURL(applicantVaultPath).href,
-);
-applicantKey.fill(0);
-
-if (vault.schemaVersion !== 1 || !Array.isArray(vault.applicants)) {
-  throw new Error("applicant vault schema is invalid");
-}
-const enabled = vault.applicants.filter(({ enabled }) => enabled);
-if (new Set(vault.applicants.map(({ id }) => id)).size !== vault.applicants.length) {
-  throw new Error("applicant ids must be unique");
-}
-
-const now = new Date();
-const bookingCaseKey = await loadOrCreateKey(bookingCaseKeyPath);
-const preparedCases = [] as Array<{
-  applicantId: string;
-  applicantFingerprint: string;
-  caseId: string;
-  interactionEventUri: string;
-  bookingCase: Awaited<ReturnType<typeof createOrLoadCase>>["bookingCase"];
-  reusedDurableCase: boolean;
-}>;
-for (const applicant of vault.applicants) {
-  let procedure: string;
-  try {
-    procedure = resolveProcedureChoice(applicant.procedure);
-  } catch (error) {
-    if (!applicant.enabled) continue;
-    throw error;
-  }
-  const caseId = `asturias-${applicant.id}-${procedureKey(procedure)}`;
-  let result: Awaited<ReturnType<typeof createOrLoadCase>> | null;
-  if (applicant.enabled) {
-    validateLiveApplicant(applicant);
-    result = await createOrLoadCase(
-      caseId,
-      bookingCaseKey,
-      applicant,
-      procedure,
-      now,
-    );
-  } else {
-    result = await loadExistingDisabledCase(
-      caseId,
-      bookingCaseKey,
-      applicant,
-      procedure,
-      now,
-    );
-  }
-  if (result === null) continue;
-  const interactionEventPath = join(
-    interactionEventDirectory,
-    `${createHash("sha256").update(caseId).digest("hex").slice(0, 24)}.json`,
+export async function prepareLiveCases(
+  options: { readonly silent?: boolean } = {},
+): Promise<void> {
+  const vault = await readLocalApplicants(applicantSourcePath);
+  const enabled = vault.applicants.filter(({ enabled }) => enabled);
+  const now = new Date();
+  const bookingCaseKey = await loadOrCreateKey(bookingCaseKeyPath);
+  const previousBindings = await loadPreviousCaseBindings(
+    bookingCaseKey,
+    vault.applicants,
   );
-  preparedCases.push({
-    applicantId: applicant.id,
-    applicantFingerprint: applicantCaseFingerprint(applicant),
-    caseId,
-    interactionEventUri: pathToFileURL(interactionEventPath).href,
-    ...result,
+  const preparedCases = [] as Array<{
+    applicantId: string;
+    applicantFingerprint: string;
+    caseId: string;
+    interactionEventUri: string;
+    bookingCase: Awaited<ReturnType<typeof createOrLoadCase>>["bookingCase"];
+    reusedDurableCase: boolean;
+    recoveryOnly?: boolean;
+  }>;
+  for (const applicant of vault.applicants) {
+    let procedure: string;
+    try {
+      procedure = resolveProcedureChoice(applicant.procedure);
+    } catch (error) {
+      if (!applicant.enabled) continue;
+      throw error;
+    }
+    let caseId = previousBindings.get(applicant.id) ??
+      `asturias-${applicant.id}-${procedureKey(procedure)}`;
+    let result: Awaited<ReturnType<typeof createOrLoadCase>> | null;
+    try {
+      if (applicant.enabled) {
+        validateLiveApplicant(applicant);
+        result = await createOrLoadCase(
+          caseId,
+          bookingCaseKey,
+          applicant,
+          procedure,
+          now,
+        );
+      } else {
+        result = await loadExistingDisabledCase(
+          caseId,
+          bookingCaseKey,
+          applicant,
+          procedure,
+          now,
+        );
+      }
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        error.message !== "DURABLE_CASE_INPUT_MISMATCH"
+      ) {
+        throw error;
+      }
+      caseId = [
+        "booking",
+        safeCasePart(applicant.id),
+        procedureKey(procedure),
+        applicantCaseFingerprint(applicant).replace(/^sha256:/, "").slice(0, 16),
+      ].join("-");
+      result = applicant.enabled
+        ? await createOrLoadCase(caseId, bookingCaseKey, applicant, procedure, now)
+        : await loadExistingDisabledCase(
+            caseId,
+            bookingCaseKey,
+            applicant,
+            procedure,
+            now,
+          );
+    }
+    if (result === null) continue;
+    const interactionEventPath = join(
+      interactionEventDirectory,
+      `${createHash("sha256").update(caseId).digest("hex").slice(0, 24)}.json`,
+    );
+    preparedCases.push({
+      applicantId: applicant.id,
+      applicantFingerprint: applicantCaseFingerprint(applicant),
+      caseId,
+      interactionEventUri: pathToFileURL(interactionEventPath).href,
+      ...result,
+    });
+  }
+  const activeCaseIds = new Set(preparedCases.map(({ caseId }) => caseId));
+  for (const recovery of await loadRecoverableCases(bookingCaseKey)) {
+    if (activeCaseIds.has(recovery.caseId)) continue;
+    preparedCases.push(recovery);
+  }
+
+  await mkdir(liveDataDirectory, { recursive: true, mode: 0o700 });
+  await mkdir(interactionEventDirectory, { recursive: true, mode: 0o700 });
+  await mkdir(liveKeyDirectory, { recursive: true, mode: 0o700 });
+  await new EncryptedJsonStore(bookingCaseKey).write(
+    pathToFileURL(bookingCasePath).href,
+    { cases: preparedCases.map(({ bookingCase }) => bookingCase) },
+  );
+  bookingCaseKey.fill(0);
+  const interactionHmacKey = await loadOrCreateKey(interactionHmacKeyPath);
+  interactionHmacKey.fill(0);
+  await rm(interactionEventPath, { force: true });
+  await Promise.all(preparedCases.map(({ interactionEventUri }) =>
+    rm(new URL(interactionEventUri), { force: true })
+  ));
+
+  const config: LiveRunConfig = {
+    schemaVersion: 2,
+    caseId:
+      preparedCases.find(({ applicantId }) =>
+        enabled.some(({ id }) => id === applicantId)
+      )?.caseId ??
+      preparedCases[0]?.caseId ??
+      null,
+    cases: preparedCases.map(({
+      applicantId,
+      applicantFingerprint,
+      caseId,
+      interactionEventUri,
+      recoveryOnly,
+    }) => ({
+      applicantId,
+      applicantFingerprint,
+      caseId,
+      interactionEventUri,
+      ...(recoveryOnly === true ? { recoveryOnly: true } : {}),
+    })),
+    bookingCaseUri: pathToFileURL(bookingCasePath).href,
+    bookingCaseKeyPath,
+    interactionEventUri:
+      preparedCases[0]?.interactionEventUri ??
+      pathToFileURL(interactionEventPath).href,
+    interactionHmacKeyPath,
+  };
+  await atomicWrite(liveRunConfigPath, JSON.stringify(config));
+  if (!options.silent) {
+    console.log(JSON.stringify({
+      schemaVersion: 1,
+      prepared: true,
+      caseIds: preparedCases.map(({ caseId }) => caseId),
+      applicantCount: preparedCases.length,
+      enabledApplicantCount: enabled.length,
+      reusedDurableCases:
+        preparedCases.filter(({ reusedDurableCase }) => reusedDurableCase).length,
+      finalSubmitAuthorized: enabled.length > 0,
+      preferences: "FIRST_AVAILABLE_CONFIGURED_PROCEDURE",
+    }));
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  void prepareLiveCases().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
   });
 }
-
-await mkdir(liveDataDirectory, { recursive: true, mode: 0o700 });
-await mkdir(interactionEventDirectory, { recursive: true, mode: 0o700 });
-await mkdir(liveKeyDirectory, { recursive: true, mode: 0o700 });
-await new EncryptedJsonStore(bookingCaseKey).write(
-  pathToFileURL(bookingCasePath).href,
-  { cases: preparedCases.map(({ bookingCase }) => bookingCase) },
-);
-bookingCaseKey.fill(0);
-const interactionHmacKey = await loadOrCreateKey(interactionHmacKeyPath);
-interactionHmacKey.fill(0);
-await rm(interactionEventPath, { force: true });
-await Promise.all(preparedCases.map(({ interactionEventUri }) =>
-  rm(new URL(interactionEventUri), { force: true })
-));
-
-const config: LiveRunConfig = {
-  schemaVersion: 2,
-  caseId:
-    preparedCases.find(({ applicantId }) =>
-      enabled.some(({ id }) => id === applicantId)
-    )?.caseId ??
-    preparedCases[0]?.caseId ??
-    null,
-  cases: preparedCases.map(({
-    applicantId,
-    applicantFingerprint,
-    caseId,
-    interactionEventUri,
-  }) => ({
-    applicantId,
-    applicantFingerprint,
-    caseId,
-    interactionEventUri,
-  })),
-  bookingCaseUri: pathToFileURL(bookingCasePath).href,
-  bookingCaseKeyPath,
-  interactionEventUri:
-    preparedCases[0]?.interactionEventUri ?? pathToFileURL(interactionEventPath).href,
-  interactionHmacKeyPath,
-};
-await atomicWrite(liveRunConfigPath, JSON.stringify(config));
-console.log(
-  JSON.stringify({
-    schemaVersion: 1,
-    prepared: true,
-    caseIds: preparedCases.map(({ caseId }) => caseId),
-    applicantCount: preparedCases.length,
-    enabledApplicantCount: enabled.length,
-    reusedDurableCases: preparedCases.filter(({ reusedDurableCase }) => reusedDurableCase).length,
-    finalSubmitAuthorized: enabled.length > 0,
-    preferences: "FIRST_AVAILABLE_CONFIGURED_PROCEDURE",
-  }),
-);
 
 async function createOrLoadCase(
   caseId: string,
@@ -273,6 +304,169 @@ function procedureKey(procedure: string): string {
   return createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 12);
 }
 
+function safeCasePart(value: string): string {
+  const normalized = value
+    .normalize("NFKC")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return normalized || createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
+}
+
+async function loadPreviousCaseBindings(
+  bookingCaseKey: Buffer,
+  applicants: readonly LocalApplicant[],
+): Promise<Map<string, string>> {
+  let raw: LiveRunConfig | PreviousLiveRunConfigV1;
+  try {
+    raw = JSON.parse(await readFile(liveRunConfigPath, "utf8")) as
+      | LiveRunConfig
+      | PreviousLiveRunConfigV1;
+  } catch {
+    return new Map();
+  }
+  let previousCases: readonly BookingCase[];
+  try {
+    const envelope = await new EncryptedJsonStore(bookingCaseKey).read<{
+      readonly cases?: readonly BookingCase[];
+    }>(raw.bookingCaseUri);
+    if (!Array.isArray(envelope.cases)) return new Map();
+    previousCases = envelope.cases;
+  } catch {
+    return new Map();
+  }
+  if (raw.schemaVersion === 2 && Array.isArray(raw.cases)) {
+    const byId = new Map(applicants.map((applicant) => [applicant.id, applicant]));
+    return new Map(raw.cases.flatMap((item) => {
+      const applicant = byId.get(item.applicantId);
+      const prepared = previousCases.filter(({ caseId }) => caseId === item.caseId);
+      return applicant !== undefined &&
+          item.applicantFingerprint === applicantCaseFingerprint(applicant) &&
+          typeof item.caseId === "string" &&
+          item.caseId.trim() !== "" &&
+          prepared.length === 1 &&
+          bookingCaseMatchesApplicant(prepared[0]!, applicant)
+        ? [[item.applicantId, item.caseId] as const]
+        : [];
+    }));
+  }
+  if (raw.schemaVersion !== 1 || typeof raw.bookingCaseUri !== "string") {
+    return new Map();
+  }
+  const prepared = previousCases.filter(({ caseId }) => caseId === raw.caseId);
+  if (prepared.length !== 1) return new Map();
+  const bookingCase = prepared[0]!;
+  const matches = applicants.filter((applicant) =>
+    bookingCaseMatchesApplicant(bookingCase, applicant)
+  );
+  return matches.length === 1
+    ? new Map([[matches[0]!.id, bookingCase.caseId]])
+    : new Map();
+}
+
+function bookingCaseMatchesApplicant(
+  bookingCase: BookingCase,
+  applicant: LocalApplicant,
+): boolean {
+  let procedure: string;
+  try {
+    procedure = resolveProcedureChoice(applicant.procedure);
+  } catch {
+    return false;
+  }
+  return bookingCase.appointmentIntent === AppointmentIntent.CREATE_NEW &&
+    bookingCase.documentType === applicant.documentType &&
+    bookingCase.documentNumber === applicant.documentNumber &&
+    bookingCase.fullName === applicant.fullName &&
+    bookingCase.email === applicant.email &&
+    bookingCase.phone === applicant.phone &&
+    bookingCase.nationality === applicant.nationality &&
+    bookingCase.provincePreference === applicant.province &&
+    procedureKey(bookingCase.procedure) === procedureKey(procedure);
+}
+
+async function loadRecoverableCases(
+  bookingCaseKey: Buffer,
+): Promise<Array<{
+  applicantId: string;
+  applicantFingerprint: string;
+  caseId: string;
+  interactionEventUri: string;
+  bookingCase: BookingCase;
+  reusedDurableCase: true;
+  recoveryOnly: true;
+}>> {
+  let raw: LiveRunConfig | PreviousLiveRunConfigV1;
+  try {
+    raw = JSON.parse(await readFile(liveRunConfigPath, "utf8")) as
+      | LiveRunConfig
+      | PreviousLiveRunConfigV1;
+  } catch {
+    return [];
+  }
+  let descriptors: Array<{
+    applicantId: string;
+    applicantFingerprint: string;
+    caseId: string;
+    interactionEventUri: string;
+  }>;
+  if (raw.schemaVersion === 2) {
+    if (!Array.isArray(raw.cases)) return [];
+    descriptors = raw.cases.map((item) => ({
+        applicantId: item.applicantId,
+        applicantFingerprint: item.applicantFingerprint,
+        caseId: item.caseId,
+        interactionEventUri: item.interactionEventUri,
+      }));
+  } else {
+    descriptors = [{
+      applicantId:
+        `recovery-${createHash("sha256").update(raw.caseId).digest("hex").slice(0, 16)}`,
+      applicantFingerprint:
+        `sha256:${createHash("sha256").update(`recovery:${raw.caseId}`).digest("hex")}`,
+      caseId: raw.caseId,
+      interactionEventUri:
+        "interactionEventUri" in raw &&
+          typeof raw.interactionEventUri === "string"
+          ? raw.interactionEventUri
+          : pathToFileURL(join(
+              interactionEventDirectory,
+              `${createHash("sha256").update(raw.caseId).digest("hex").slice(0, 24)}.json`,
+            )).href,
+    }];
+  }
+  if (!(await exists(productionStatePath))) return [];
+  const keys = deriveProductionSubkeys(bookingCaseKey);
+  const repository = new SqliteBookingCaseRepository(
+    productionStatePath,
+    keys.state,
+  );
+  try {
+    const recovered = [];
+    for (const descriptor of descriptors) {
+      const bookingCase = await repository.get(descriptor.caseId);
+      if (
+        bookingCase === null ||
+        (
+          bookingCase.submission.count !== 1 &&
+          bookingCase.status !== BookingCaseStatus.CONFIRMED
+        )
+      ) continue;
+      recovered.push({
+        ...descriptor,
+        bookingCase,
+        reusedDurableCase: true as const,
+        recoveryOnly: true as const,
+      });
+    }
+    return recovered;
+  } finally {
+    repository.close();
+    keys.state.fill(0);
+    keys.receipt.fill(0);
+  }
+}
+
 async function exists(path: string): Promise<boolean> {
   try {
     await access(path);
@@ -297,8 +491,8 @@ async function atomicWrite(path: string, value: string): Promise<void> {
 }
 
 function validateLiveApplicant(applicant: LocalApplicant): void {
-  if (applicant.province.trim().toLowerCase() !== "asturias") {
-    throw new Error("the enabled applicant must target Asturias");
+  if (applicant.province.trim().length === 0) {
+    throw new Error("the enabled applicant province is missing");
   }
   if (/x{3,}|placeholder|sample|test/i.test(applicant.documentNumber)) {
     throw new Error("the enabled applicant document number is a placeholder");
@@ -364,7 +558,7 @@ async function loadDurableCase(
       procedureKey(stored.procedure) === procedureKey(procedure) &&
       stored.appointmentIntent === AppointmentIntent.CREATE_NEW;
     if (!sameApplicant) {
-      throw new Error("the durable booking case belongs to different input");
+      throw new Error("DURABLE_CASE_INPUT_MISMATCH");
     }
     if (requireValidAuthorization) {
       const verification = new AuthorizationVerifier().verify(stored, now);
