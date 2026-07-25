@@ -124,6 +124,14 @@ const FINAL_CANCELLATION: SemanticControlSpec = {
   ],
 };
 
+const CONFIRM_CANCELLATION: SemanticControlSpec = {
+  role: "button",
+  roleNames: ["Sí", "Si", "SI"],
+  names: ["btnSi", "btnConfirmar", "confirmar", "si"],
+  ids: ["btnSi", "btnConfirmar", "confirmar", "si"],
+  texts: ["Sí", "Si", "SI"],
+};
+
 export type CancellationPreparationErrorCode =
   | "INVALID_INPUT"
   | `OPTIONS_${LiveNavigationErrorCode}`
@@ -132,6 +140,8 @@ export type CancellationPreparationErrorCode =
   | "APPOINTMENT_FIELD_NOT_FOUND"
   | "LOOKUP_CONTROL_NOT_FOUND"
   | "CANCELLATION_RESULT_NOT_FOUND"
+  | "FINAL_CANCELLATION_NOT_FOUND"
+  | "CANCELLATION_NOT_CONFIRMED"
   | "FILL_FAILED"
   | "VALUE_CLEARED";
 
@@ -156,6 +166,16 @@ export interface CancellationPreparationProof {
   readonly appointmentLocatorVerified: true;
   readonly documentNumberVerified: true;
   readonly finalCancellationClicked: false;
+  readonly observedAt: string;
+}
+
+export interface CancellationExecutionProof {
+  readonly kind: "CANCELLATION_CONFIRMED";
+  readonly optionsReached: true;
+  readonly cancelOptionClicked: true;
+  readonly appointmentLocatorVerified: true;
+  readonly documentNumberVerified: true;
+  readonly finalCancellationClicked: true;
   readonly observedAt: string;
 }
 
@@ -315,6 +335,76 @@ export class CancellationPreparer {
       observedAt: observedAt.toISOString(),
     };
   }
+
+  public async confirm(
+    input: CancellationPreparationInput,
+  ): Promise<CancellationExecutionProof> {
+    const prepared = await this.prepare(input);
+    const page = await input.session.page();
+    const pagePath = new URL(page.url()).pathname;
+    if (!/\/acVerAnularCita\/?$/i.test(pagePath) && pagePath !== "/cancel/review") {
+      throw new CancellationPreparationError("FINAL_CANCELLATION_NOT_FOUND");
+    }
+    const finalControl = await findRequiredControl(
+      page, [FINAL_CANCELLATION], this.#controlTimeoutMs, "FINAL_CANCELLATION_NOT_FOUND",
+    );
+    try {
+      await this.#actions.performAt(
+        page, finalControl,
+        () => finalControl.click({ timeout: this.#controlTimeoutMs, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+        "click",
+      );
+      await page.waitForTimeout(this.#verificationDelayMs);
+      const dialogConfirm = await findOptionalControl(
+        page,
+        [CONFIRM_CANCELLATION],
+        Math.min(this.#controlTimeoutMs, 2_000),
+      );
+      if (dialogConfirm) {
+        await this.#actions.performAt(
+          page, dialogConfirm,
+          () => dialogConfirm.click({ timeout: this.#controlTimeoutMs, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+          "click",
+        );
+        await page.waitForTimeout(this.#verificationDelayMs);
+      }
+    } catch {
+      throw new CancellationPreparationError("CANCELLATION_NOT_CONFIRMED");
+    }
+    const confirmedPath = new URL(page.url()).pathname;
+    const pageText = await page.locator("body").innerText().catch(() => "");
+    if (
+      /\/acVerAnularCita\/?$/i.test(confirmedPath) || confirmedPath === "/cancel/review" ||
+      !/(?:cita\s+(?:anulad|cancelad)|anulaci[oó]n.*(?:realizada|correcta|confirmada)|se\s+ha\s+anulad)/i.test(pageText)
+    ) {
+      throw new CancellationPreparationError("CANCELLATION_NOT_CONFIRMED");
+    }
+    return {
+      kind: "CANCELLATION_CONFIRMED",
+      optionsReached: prepared.optionsReached,
+      cancelOptionClicked: prepared.cancelOptionClicked,
+      appointmentLocatorVerified: prepared.appointmentLocatorVerified,
+      documentNumberVerified: prepared.documentNumberVerified,
+      finalCancellationClicked: true,
+      observedAt: this.#clock().toISOString(),
+    };
+  }
+}
+
+async function findOptionalControl(
+  page: Page,
+  specs: readonly SemanticControlSpec[],
+  timeoutMs: number,
+): Promise<Locator | null> {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    for (const spec of specs) {
+      const found = await findSemanticControl(page, spec).catch(() => null);
+      if (found) return found;
+    }
+    if (Date.now() >= deadline) return null;
+    await page.waitForTimeout(Math.min(50, Math.max(1, deadline - Date.now())));
+  } while (true);
 }
 
 async function findRequiredControl(
@@ -327,6 +417,7 @@ async function findRequiredControl(
     | "APPOINTMENT_FIELD_NOT_FOUND"
     | "LOOKUP_CONTROL_NOT_FOUND"
     | "CANCELLATION_RESULT_NOT_FOUND"
+    | "FINAL_CANCELLATION_NOT_FOUND"
   >,
 ): Promise<Locator> {
   const deadline = Date.now() + timeoutMs;

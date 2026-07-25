@@ -111,6 +111,29 @@ test("取消表单缺少预约号输入框时停止，不执行最终取消", as
   }
 });
 
+test("点击最终取消后，网页显示预约已取消", async ({ browser }) => {
+  const fixture = await cancellationFixture();
+  const bookingCase = testBookingCase();
+  const runId = "cancel-confirm-success";
+  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  try {
+    const result = await preparer(fixture.origin).confirm({
+      session,
+      bookingCase,
+      runId,
+      appointmentLocator: "FIX-LOC-1",
+    });
+    const page = await session.page();
+    expect(result.finalCancellationClicked).toBe(true);
+    expect(new URL(page.url()).pathname).toBe("/cancel/confirm");
+    await expect(page.locator("body")).toContainText("Cita anulada");
+    expect(fixture.counts.finalCancellation).toBe(1);
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
 function preparer(
   origin: string,
   overrides: {

@@ -62,6 +62,7 @@ npm run 调试指令 -- 调试参数
 | 运行标准页面流程 | `npm start` |
 | 查看正式任务状态 | `npm run status:live` |
 | 准备取消当前已确认预约，停在最终取消前 | `npm run cancel:prepare` |
+| 执行当前已确认预约的最终取消 | `npm run cancel:execute` |
 | 检查代码是否正常 | `npm run test:offline` |
 
 ## 第一次使用
@@ -223,6 +224,16 @@ npm run cancel:prepare
 `finalCancellationClicked: false`。失败时会区分没有进入操作页、没有找到
 `Anular Cita`、没有找到预约号或 NIE 输入框、填写失败、填写后被网页清空。
 
+### 7. 最终取消已确认预约
+
+```powershell
+npm run cancel:execute
+```
+
+此指令会重复上面的检查，然后点击最终 `Aceptar`。只有页面离开最终确认页并显示
+预约已取消的结果时，才输出 `CANCELLATION_CONFIRMED` 和
+`finalCancellationClicked: true`。
+
 ## 指令为什么有 `test`
 
 例如：
@@ -247,6 +258,7 @@ npm run test:live-random-5
 | `npm run status:live` | 查看正式任务状态、下次运行时间、提交次数和排队数量。 | 不会 |
 | `npm run complete:interaction` | 为最新的等待中 verification 检查点写入“已经完成”事件。 | 本指令本身不会 |
 | `npm run cancel:prepare` | 从公开入口进入 `Anular Cita`，填写已确认预约号和 NIE，并停在最终取消前。 | **不会取消** |
+| `npm run cancel:execute` | 完整进入 `Anular Cita`，点击最终确认，并检查网页显示预约已取消。 | **会取消** |
 
 ### 真实网页安全检查
 
