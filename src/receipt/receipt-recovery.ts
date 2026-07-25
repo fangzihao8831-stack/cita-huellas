@@ -57,7 +57,7 @@ export interface ReceiptRecoveryDependencies {
   /** Preferred when the downloader must bind a fresh browser session to the case. */
   readonly downloaderFor?: (input: ReceiptDownloadInput) => Promise<Buffer>;
   readonly encryptedStore: ReceiptEncryptedStore | EncryptedJsonStore;
-  readonly destinationFor: (caseId: string) => string;
+  readonly destinationFor: (caseId: string) => string | Promise<string>;
   readonly workspaceRoot: string;
   readonly updateConfirmationStatus: (
     update: ReceiptConfirmationStatusUpdate,
@@ -103,7 +103,7 @@ export class ReceiptRecoveryTask {
     validateInput(input);
     let destination: string;
     try {
-      destination = this.dependencies.destinationFor(input.caseId);
+      destination = await this.dependencies.destinationFor(input.caseId);
     } catch {
       throw new ReceiptConfigurationError();
     }

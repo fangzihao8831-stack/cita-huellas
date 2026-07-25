@@ -234,6 +234,16 @@ npm run cancel:execute
 预约已取消的结果时，才输出 `CANCELLATION_CONFIRMED` 和
 `finalCancellationClicked: true`。
 
+## 预约回执文件名
+
+成功保存的预约回执会按下面格式命名：
+
+```text
+cita-姓名-预约代码.pdf.enc.json
+```
+
+例如：`cita-zihao-fang-x76df.pdf.enc.json`。文件内容仍保持加密；`.pdf` 表示其中保存的是预约 PDF。
+
 ## 指令为什么有 `test`
 
 例如：

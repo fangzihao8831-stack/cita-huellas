@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -92,11 +91,26 @@ function activeReceiptKey(caseId: string, locator: string): string {
   return `${caseId}\u0000${locator}`;
 }
 
-function opaqueReceiptDestination(directory: string, caseId: string): string {
-  const name = createHash("sha256")
-    .update(caseId, "utf8")
-    .digest("hex");
-  return pathToFileURL(join(directory, `${name}.receipt.enc.json`)).href;
+function receiptDestination(
+  directory: string,
+  fullName: string,
+  locator: string,
+): string {
+  return pathToFileURL(join(
+    directory,
+    `cita-${fileNamePart(fullName)}-${fileNamePart(locator)}.pdf.enc.json`,
+  )).href;
+}
+
+function fileNamePart(value: string): string {
+  const normalized = value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLocaleLowerCase("en")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (normalized === "") throw new ProductionSiteActionRequiredError();
+  return normalized.slice(0, 96);
 }
 
 function requireConfirmedCase(
@@ -181,10 +195,17 @@ export function createDefaultLiveSiteDependencies(
       }
     },
     encryptedStore: receiptStore,
-    destinationFor: (caseId) => opaqueReceiptDestination(
-      options.receiptDirectory,
-      caseId,
-    ),
+    destinationFor: async (caseId) => {
+      const bookingCase = requireConfirmedCase(
+        await options.cases.get(caseId),
+        caseId,
+      );
+      return receiptDestination(
+        options.receiptDirectory,
+        bookingCase.fullName,
+        bookingCase.confirmation!.confirmationId,
+      );
+    },
     workspaceRoot: options.workspaceRoot,
     updateConfirmationStatus: async (update) => {
       await options.receipts.persistBookingCaseReceipt({
