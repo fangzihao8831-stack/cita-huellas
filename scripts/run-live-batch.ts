@@ -41,6 +41,7 @@ import {
   SqliteDiscordOutbox,
   loadDiscordNotificationConfig,
 } from "../src/notifications/index.js";
+import type { PageChangeObserver } from "../src/observability/index.js";
 import { VerifiedPdfExporter } from "../src/receipt/index.js";
 import { SqliteScheduleStore } from "../src/scheduler/index.js";
 import {
@@ -517,6 +518,7 @@ async function runOne(
     : setInterval(() => {
         liveChannel.publish({ kind: "TICK" });
       }, 1_000);
+  const pageChangeObserver = createBatchPageChangeObserver(liveChannel);
   const lines: string[] = [];
   const item: LiveCaseConfig = {
     applicantId: applicant.id,
@@ -532,6 +534,7 @@ async function runOne(
     ),
   );
   let activeRuntime: ProductionRuntime | null = null;
+  let restartImmediately = false;
   const closeOnAbort = () => {
     void activeRuntime?.close();
   };
@@ -542,14 +545,24 @@ async function runOne(
       waitForActionRequiredOperatorStop: false,
       writeLine: (line) => lines.push(line),
       runtimeFactory: async (options) => {
-        activeRuntime = await createDefaultProductionRuntime({
+        const runtime = await createDefaultProductionRuntime({
           ...options,
-          ...(liveChannel === null
-            ? {}
-            : { pageChangeObserver: liveChannel }),
+          pageChangeObserver,
         });
-        if (signal.aborted) await activeRuntime.close();
-        return activeRuntime;
+        activeRuntime = runtime;
+        if (signal.aborted) await runtime.close();
+        return {
+          run: runtime.run.bind(runtime),
+          ...(runtime.waitUntilOperatorStops === undefined
+            ? {}
+            : {
+                waitUntilOperatorStops:
+                  runtime.waitUntilOperatorStops.bind(runtime),
+              }),
+          // The batch coordinator closes the real runtime after the inspection
+          // hold, so the inner bootstrap must not close the browser first.
+          close: async () => undefined,
+        };
       },
     });
     await dependencies.scheduleStore.discardUnclaimedForCase(applicant.caseId);
@@ -589,7 +602,10 @@ async function runOne(
     if (errorKind === ErrorKind.PROXY_TRANSPORT_ERROR) {
       return { outcome: "PROXY_NO_RESPONSE" };
     }
-    if (errorKind === ErrorKind.BLOCKED) return { outcome: "PAGE_REJECTED" };
+    if (errorKind === ErrorKind.BLOCKED) {
+      restartImmediately = true;
+      return { outcome: "PAGE_REJECTED" };
+    }
     if (errorKind === ErrorKind.RATE_LIMITED) {
       return { outcome: "RATE_LIMITED" };
     }
@@ -607,11 +623,52 @@ async function runOne(
   } finally {
     signal.removeEventListener("abort", closeOnAbort);
     const runtimeToClose = activeRuntime as ProductionRuntime | null;
+    const inspectionHoldMs = Number(
+      process.env.CITA_LIVE_INSPECTION_HOLD_MS ?? "0",
+    );
+    if (
+      runtimeToClose !== null &&
+      Number.isFinite(inspectionHoldMs) &&
+      inspectionHoldMs >= 1_000 &&
+      inspectionHoldMs <= 600_000 &&
+      !restartImmediately &&
+      !signal.aborted
+    ) {
+      console.log(JSON.stringify({
+        schemaVersion: 1,
+        phase: "BATCH_RUN",
+        event: "INSPECTION_HOLD",
+        holdMs: inspectionHoldMs,
+      }));
+      await new Promise<void>((resolve) => setTimeout(resolve, inspectionHoldMs));
+    }
     await runtimeToClose?.close().catch(() => undefined);
     if (statusTimer !== null) clearInterval(statusTimer);
     liveChannel?.publish({ kind: "RUN_ENDED" });
     await liveChannel?.flush();
   }
+}
+
+function createBatchPageChangeObserver(
+  liveChannel: DiscordLiveStatusChannel | null,
+): PageChangeObserver {
+  return {
+    observe: async (input) => {
+      const capabilities = Object.entries(input.capabilities.evidence)
+        .filter(([, evidence]) => evidence.length > 0)
+        .map(([name]) => name);
+      console.log(JSON.stringify({
+        schemaVersion: 1,
+        phase: "NAVIGATION_STATE",
+        observationPhase: input.phase,
+        transition: input.transition,
+        state: input.state,
+        path: input.capabilities.path,
+        capabilities,
+      }));
+      await liveChannel?.observe(input);
+    },
+  };
 }
 
 function environmentForCase(

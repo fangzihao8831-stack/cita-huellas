@@ -119,6 +119,7 @@ async function appointmentFlowServer(options: {
   stallAtProvince?: boolean;
   brokenReset?: boolean;
   realAsturiasLayout?: boolean;
+  uppercaseIdentityName?: boolean;
 }): Promise<{
   origin: string;
   counts: FlowCounts;
@@ -224,7 +225,11 @@ async function appointmentFlowServer(options: {
             <label for="txtIdCitado">N.I.E.</label>
             <input id="txtIdCitado" name="txtIdCitado">
             <label for="txtDesCitado">Nombre y apellidos</label>
-            <input id="txtDesCitado" name="txtDesCitado">
+            <input id="txtDesCitado" name="txtDesCitado"${
+              options.uppercaseIdentityName
+                ? " oninput=\"this.value=this.value.toUpperCase()\""
+                : ""
+            }>
             <label for="txtPaisNac">País de nacionalidad</label>
             <select id="txtPaisNac" name="txtPaisNac">
               <option value="FIXTURE NATIONALITY">FIXTURE NATIONALITY</option>
@@ -464,6 +469,33 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
     }
   });
 
+  it("continues when the identity name field canonicalizes typed case", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+      uppercaseIdentityName: true,
+    });
+    const record = {
+      ...bookingCase(AppointmentIntent.CREATE_NEW),
+      fullName: "Fixture Person",
+    };
+    const session = await freshSession(record, "run-uppercase-identity-name");
+    try {
+      const result = await navigator(`${server.origin}/icpplus/index.html`)
+        .navigateToOptions({
+          session,
+          bookingCase: record,
+          runId: "run-uppercase-identity-name",
+        });
+
+      expect(result.state).toBe(PageState.OPTIONS);
+      expect(new URL((await session.page()).url()).pathname).toBe("/options");
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
   it("always selects Cualquier oficina when the office is unconstrained", async () => {
     let selectedOffice: string | null = null;
     const server = await localServer((request, response) => {
@@ -548,7 +580,7 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
     }
   }, 10_000);
 
-  it("stops after an any-office no-slots result without trying a concrete office", async () => {
+  it("submits the available office once before accepting a mixed office/no-slots page", async () => {
     let entryRequests = 0;
     const server = await localServer((request, response) => {
       const url = new URL(request.url ?? "/", "http://fixture.invalid");
@@ -574,14 +606,16 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
           </select>
           <p>Selecciona tramite</p>
           <select id="procedure"><option value="">Seleccione</option></select>
-          <p id="notice"></p>
+          <p id="notice">En este momento no hay citas disponibles en esta sede.</p>
           <button onclick="continueFlow()">Aceptar</button>
           <script>
+            window.continueCount = 0;
             function setProcedure() {
               document.querySelector('#procedure').innerHTML =
                 '<option value="">Seleccione</option><option value="HUELLAS">POLICIA - TOMA DE HUELLAS</option>';
             }
             function continueFlow() {
+              window.continueCount += 1;
               if (document.querySelector('#office').value === 'ANY') {
                 document.querySelector('#notice').textContent =
                   'En este momento no hay citas disponibles en esta sede.';
@@ -628,6 +662,11 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
       await expect(result).rejects.toMatchObject({ code: "NO_SLOTS" });
       expect(entryRequests).toBe(1);
       expect(observedStates).toContain(PageState.OFFICE);
+      expect(
+        await (await session.page()).evaluate(() =>
+          (window as typeof window & { continueCount: number }).continueCount
+        ),
+      ).toBe(1);
     } finally {
       await session.close();
       await server.close();

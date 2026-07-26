@@ -73,6 +73,7 @@ const NAVIGATION_ATTEMPTS = configuredNavigationAttempts(
 const ENTRY_SETTLE_MS = 2_000;
 const RETRY_DELAY_MS = configuredRetryDelay(process.env.CITA_RETRY_DELAY_MS);
 const BETWEEN_PROVINCES_MS = 0;
+const BROWSER_CLOSE_DELAY_MS = 500;
 const RETRYABLE_NAVIGATION_CODES = new Set([
   "NAVIGATION_FAILED",
   "DEADLINE_EXCEEDED",
@@ -299,6 +300,9 @@ try {
         `${runStamp}-${index + 1}`,
       );
     } finally {
+      await new Promise((resolveDelay) =>
+        setTimeout(resolveDelay, BROWSER_CLOSE_DELAY_MS)
+      );
       await session.close().catch(() => undefined);
     }
     if (dispatchCalls !== 0) throw new Error("DRY_RUN_SUBMIT_GUARD_FAILED");

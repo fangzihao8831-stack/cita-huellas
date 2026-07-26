@@ -193,6 +193,58 @@ test("adapter classifies a 403 reached after OPTIONS before postcondition handli
   }
 });
 
+test("identity handler accepts the live form's uppercase name canonicalization", async ({
+  browser,
+}) => {
+  const record = {
+    ...bookingCase("case-uppercase-identity"),
+    fullName: "Test Person",
+  };
+  const runId = "run-uppercase-identity";
+  const session = await createFreshRunContext(browser, {
+    caseId: record.caseId,
+    runId,
+  });
+  const page = await session.page();
+  try {
+    await page.setContent(`<!doctype html><html><body><main>
+      <label for="txtIdCitado">NIE</label><input id="txtIdCitado" name="txtIdCitado">
+      <label for="txtDesCitado">Nombre y apellidos</label>
+      <input id="txtDesCitado" name="txtDesCitado" oninput="this.value=this.value.toUpperCase()">
+      <input id="btnEnviar" type="button" value="Aceptar" onclick="document.body.dataset.submitted='true'">
+    </main></body></html>`);
+    const capabilities = await new CapabilityExtractor().extract(page);
+    const context = {
+      state: PageState.IDENTITY,
+      capabilities,
+      procedure: record.procedure,
+    };
+    const handler = createTomaDeHuellasHandlers({
+      page,
+      bookingCase: record,
+      runId,
+      selectedSlot: { remember: () => undefined },
+      finalSubmitDispatcher: {
+        binding: { caseId: record.caseId, runId },
+        dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
+          throw new Error("submit must not be reached");
+        },
+      },
+    }).find(({ id }) => id === "toma-de-huellas:identity");
+    if (!handler) throw new Error("identity handler missing");
+
+    await expect(handler.verifyPrecondition(context)).resolves.toBe(true);
+    await expect(handler.execute(context)).resolves.toEqual({
+      changed: true,
+      marker: "identity-entered",
+    });
+    await expect(page.locator("#txtDesCitado")).toHaveValue("TEST PERSON");
+    await expect(page.locator("body")).toHaveAttribute("data-submitted", "true");
+  } finally {
+    await session.close();
+  }
+});
+
 test("adapter diagnoses a proxy that stops responding after OPTIONS", async ({
   browser,
 }) => {

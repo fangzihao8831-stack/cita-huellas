@@ -27,6 +27,7 @@ import {
   findUniqueSelectContainingTarget,
   waitForUniqueSelectContainingTarget,
 } from "./adaptive-control-resolution.js";
+import { identityNameInput } from "./identity-input.js";
 import type {
   HandlerPostconditionContext,
   TomaDeHuellasHandlerDependencies,
@@ -554,7 +555,11 @@ export function createTomaDeHuellasHandlers(
         );
         await actions.fill(page, documentNumber, bookingCase.documentNumber);
         const fullName = await requireSemanticControl(page, FULL_NAME, "full name");
-        await actions.fill(page, fullName, bookingCase.fullName);
+        await actions.fill(
+          page,
+          fullName,
+          identityNameInput(bookingCase.fullName),
+        );
         const nationality = await findSemanticControl(page, NATIONALITY);
         if (nationality) {
           await perform(

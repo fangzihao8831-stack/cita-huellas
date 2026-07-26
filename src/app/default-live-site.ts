@@ -180,6 +180,9 @@ export function createDefaultLiveSiteDependencies(
       : { proxyResponsivenessCheck: options.proxyResponsivenessCheck }),
     actionSequence,
     clock: options.clock,
+    ...(options.pageChangeObserver === undefined
+      ? {}
+      : { pageChangeObserver: options.pageChangeObserver }),
   });
   const activeReceiptPages = new Map<string, ActiveReceiptPage>();
   const errorCollectors =

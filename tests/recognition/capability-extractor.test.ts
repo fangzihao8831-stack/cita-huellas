@@ -15,6 +15,7 @@ function surface(overrides: Partial<PageSurface>): PageSurface {
     buttons: [],
     interactiveTexts: [],
     selectOptions: [],
+    visibleStatusTexts: [],
     controls: [],
     bodyText: "",
     ...overrides,
@@ -48,11 +49,38 @@ describe("inferCapabilities", () => {
     const result = inferCapabilities(
       surface({
         bodyText: `Persona Privada ${document} correo@example.test no hay citas disponibles`,
+        visibleStatusTexts: ["no hay citas disponibles"],
       }),
     );
     expect(result.semanticText).toEqual(["no hay citas disponibles"]);
     expect(JSON.stringify(result)).not.toContain("Persona Privada");
     expect(JSON.stringify(result)).not.toContain("correo@example.test");
+  });
+
+  it("does not treat a no-slots select option as a visible no-slots page", () => {
+    const result = inferCapabilities(
+      surface({
+        bodyText: "Barcelona No hay citas disponibles Siguiente",
+        selectOptions: ["Barcelona", "No hay citas disponibles"],
+        controls: [{ tag: "select", label: "Provincia" }],
+      }),
+    );
+
+    expect(hasCapability(result, "noSlotsBody")).toBe(false);
+    expect(result.semanticText).not.toContain("no hay citas disponibles");
+  });
+
+  it("recognizes a visibly rendered no-slots message", () => {
+    const result = inferCapabilities(
+      surface({
+        bodyText: "En este momento no hay citas disponibles en esta sede.",
+        visibleStatusTexts: [
+          "En este momento no hay citas disponibles en esta sede.",
+        ],
+      }),
+    );
+
+    expect(hasCapability(result, "noSlotsBody")).toBe(true);
   });
 
   it("detects interaction gates without storing challenge payloads", () => {

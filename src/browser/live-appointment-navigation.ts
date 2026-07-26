@@ -26,6 +26,7 @@ import { ExistingAppointmentExtractor } from "../extraction/index.js";
 import {
   bookingProcedureTargets,
   findSemanticControl,
+  identityNameInput,
   findUniqueSelectByContext,
   requireSemanticControl,
   selectAnyOfficeOrRandomUsableOption,
@@ -181,6 +182,7 @@ interface NavigationBudget {
   readonly now: () => number;
   readonly actions: BrowserActionSequence;
   transitions: number;
+  officeSelectionSubmitted: boolean;
 }
 
 interface PageObservation {
@@ -715,6 +717,7 @@ export class LiveAppointmentNavigator {
       now,
       actions: this.#actions,
       transitions: 0,
+      officeSelectionSubmitted: false,
     };
   }
 
@@ -925,6 +928,7 @@ export class LiveAppointmentNavigator {
           "click",
           accept,
         );
+        if (office) budget.officeSelectionSubmitted = true;
         return;
       }
       case PageState.PROCEDURE: {
@@ -959,20 +963,19 @@ export class LiveAppointmentNavigator {
           observation.capabilities,
           "noSlotsBody",
         );
-        if (recoveringFromEmptyOffice) {
+        if (recoveringFromEmptyOffice && budget.officeSelectionSubmitted) {
           throw new LiveNavigationError("NO_SLOTS");
-        } else {
-          await perform(
-            () => bookingCase.acceptableOffices.length === 0
-              ? selectAnyOfficeOrRandomUsableOption(
-                  office,
-                  this.#randomOfficeIndex,
-                )
-              : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
-            "select",
-            office,
-          );
         }
+        await perform(
+          () => bookingCase.acceptableOffices.length === 0
+            ? selectAnyOfficeOrRandomUsableOption(
+                office,
+                this.#randomOfficeIndex,
+              )
+            : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
+          "select",
+          office,
+        );
         const procedure = await waitForUniqueSelectContainingTarget(
           page,
           bookingProcedureTargets(bookingCase),
@@ -995,6 +998,7 @@ export class LiveAppointmentNavigator {
           "click",
           accept,
         );
+        budget.officeSelectionSubmitted = true;
         return;
       }
       case PageState.INFORMATION: {
@@ -1057,9 +1061,12 @@ export class LiveAppointmentNavigator {
           "full name",
           timeout,
         );
-        await budget.actions.fill(page, fullName, bookingCase.fullName, {
-          timeout,
-        });
+        await budget.actions.fill(
+          page,
+          fullName,
+          identityNameInput(bookingCase.fullName),
+          { timeout },
+        );
         const nationality = await findSemanticControl(page, NATIONALITY);
         if (nationality) {
           await perform(

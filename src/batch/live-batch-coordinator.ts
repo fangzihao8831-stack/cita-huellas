@@ -363,7 +363,7 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
 }
 
 function routeDisposition(outcome: BatchAttemptOutcome): LiveNetworkRouteDisposition {
-  if (outcome === "CONFIRMED") return "SUCCESS";
+  if (outcome === "CONFIRMED" || outcome === "PAGE_REJECTED") return "SUCCESS";
   return outcome;
 }
 

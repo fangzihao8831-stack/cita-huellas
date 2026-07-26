@@ -24,6 +24,7 @@ export interface PageSurface {
   readonly buttons: readonly string[];
   readonly interactiveTexts: readonly string[];
   readonly selectOptions: readonly string[];
+  readonly visibleStatusTexts: readonly string[];
   readonly controls: readonly SurfaceControl[];
   readonly bodyText: string;
 }
@@ -116,6 +117,10 @@ function interactiveCorpus(surface: PageSurface): string {
   return normalizeText([...surface.buttons, ...surface.interactiveTexts].join("\n"));
 }
 
+function visibleStatusCorpus(surface: PageSurface): string {
+  return normalizeText(surface.visibleStatusTexts.join("\n"));
+}
+
 function controlCorpus(control: SurfaceControl): string {
   return normalizeText(
     [
@@ -140,8 +145,13 @@ export function inferCapabilities(surface: PageSurface): PageCapabilities {
   const corpus = normalizedCorpus(surface);
   const structure = structuralCorpus(surface);
   const interactive = interactiveCorpus(surface);
+  const visibleStatus = visibleStatusCorpus(surface);
   const semanticText = SEMANTIC_MARKERS.filter((marker) =>
-    marker.patterns.some((pattern) => corpus.includes(pattern)),
+    marker.patterns.some((pattern) =>
+      marker.canonical === "no hay citas disponibles"
+        ? visibleStatus.includes(pattern)
+        : corpus.includes(pattern)
+    ),
   ).map(({ canonical }) => canonical);
 
   let result = emptyCapabilities({
@@ -255,7 +265,7 @@ export function inferCapabilities(surface: PageSurface): PageCapabilities {
   ) {
     result = add(result, "receiptEntry", "text:receipt");
   }
-  if (corpus.includes("no hay citas disponibles")) {
+  if (visibleStatus.includes("no hay citas disponibles")) {
     result = add(result, "noSlotsBody", "text:no-slots");
   }
   if (
@@ -345,6 +355,32 @@ export class CapabilityExtractor {
         selectOptions: Array.from(document.querySelectorAll("select option")).map(
           (element) => (element.textContent ?? "").replace(/\s+/g, " ").trim(),
         ),
+        visibleStatusTexts: Array.from(document.querySelectorAll("body *"))
+          .filter((element) => {
+            if (
+              element.matches(
+                "select, option, script, style, template, noscript, input, textarea",
+              ) ||
+              element.closest("select")
+            ) {
+              return false;
+            }
+            const html = element as HTMLElement;
+            const style = getComputedStyle(html);
+            return html.getClientRects().length > 0 &&
+              style.display !== "none" &&
+              style.visibility !== "hidden" &&
+              style.opacity !== "0";
+          })
+          .map((element) =>
+            Array.from(element.childNodes)
+              .filter((node) => node.nodeType === Node.TEXT_NODE)
+              .map((node) => node.textContent ?? "")
+              .join(" ")
+              .replace(/\s+/g, " ")
+              .trim()
+          )
+          .filter((text) => text.length > 0),
         controls,
         bodyText: document.body?.innerText ?? "",
       };
