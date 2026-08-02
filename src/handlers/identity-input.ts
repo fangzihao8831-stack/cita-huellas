@@ -9,3 +9,11 @@ export function identityNameInput(value: string): string {
     .replace(/\s+/gu, " ")
     .toLocaleUpperCase("es-ES");
 }
+
+/** Canonical value committed by the live NIE/DNI/passport input. */
+export function identityDocumentInput(value: string): string {
+  return value
+    .normalize("NFKC")
+    .trim()
+    .toLocaleUpperCase("es-ES");
+}

@@ -203,8 +203,6 @@ async function writeReleasePackage() {
         "node dist/scripts/configure-verification-storage.js --off",
       "verification:status":
         "node dist/scripts/configure-verification-storage.js --status",
-      "complete:interaction":
-        "node dist/scripts/complete-interaction.js",
       "cancel:execute":
         "node dist/scripts/execute-cancellation.js",
     },

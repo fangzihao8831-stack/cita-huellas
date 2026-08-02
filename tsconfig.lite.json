@@ -10,7 +10,6 @@
   "include": [
     "src/**/*.ts",
     "scripts/cita.ts",
-    "scripts/complete-interaction.ts",
     "scripts/configure-network-mode.ts",
     "scripts/configure-verification-storage.ts",
     "scripts/execute-cancellation.ts",

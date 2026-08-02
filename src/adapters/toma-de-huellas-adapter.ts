@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { Page } from "playwright";
 
 import type { BookingCase } from "../domain/index.js";
@@ -23,6 +22,7 @@ import {
   PageRecognizer,
   hasCapability,
   markCapability,
+  normalizeText,
   type HandlerContext,
   type PageCapabilities,
 } from "../recognition/index.js";
@@ -295,8 +295,6 @@ export class TomaDeHuellasAdapter {
   readonly #extractor: CapabilityExtractor;
   readonly #recognizer: PageRecognizer;
   readonly #durability: AdapterDurabilityRuntime | null;
-  readonly #interactionProvider: InteractionProvider | null;
-  readonly #interactionCheckpointIdFactory: () => string;
   readonly #verification: TomaDeHuellasAdapterOptions["verification"];
   readonly #confirmationProvider: TomaDeHuellasAdapterOptions["confirmationProvider"];
   readonly #reviewSummaryProvider: TomaDeHuellasAdapterOptions["reviewSummaryProvider"];
@@ -322,9 +320,6 @@ export class TomaDeHuellasAdapter {
     this.#extractor = options.extractor ?? new CapabilityExtractor();
     this.#recognizer = options.recognizer ?? new PageRecognizer();
     this.#durability = options.durability ?? null;
-    this.#interactionProvider = options.interactionProvider ?? null;
-    this.#interactionCheckpointIdFactory =
-      options.interactionCheckpointIdFactory ?? randomUUID;
     this.#verification = options.verification;
     this.#confirmationProvider = options.confirmationProvider;
     this.#reviewSummaryProvider =
@@ -489,6 +484,18 @@ export class TomaDeHuellasAdapter {
             lastMarker,
             reason: "AVAILABILITY_FOUND_DRY_RUN_STOP",
           };
+        }
+        if (
+          beforeState === PageState.INFORMATION &&
+          this.#bookingCase.appointmentIntent === AppointmentIntent.CREATE_NEW &&
+          await existingAppointmentNotice(page)
+        ) {
+          return this.#actionRequired({
+            finalState: beforeState,
+            transitions: transition,
+            lastMarker,
+            reason: "EXISTING_APPOINTMENT_DETECTED",
+          });
         }
         if (
           this.#stopAtAvailableSlot &&
@@ -1025,92 +1032,7 @@ export class TomaDeHuellasAdapter {
       this.#verificationAttempted = false;
       return null;
     }
-    if (
-      this.#interactionProvider?.kind !== "PRODUCTION" ||
-      !this.#durability?.beginInteraction ||
-      !this.#durability.interactionCheckpointState ||
-      !this.#durability.settleInteraction
-    ) {
-      return failure("LIVE_INTERACTION_PROVIDER_MISSING");
-    }
-    const checkpointId = this.#interactionCheckpointIdFactory().trim();
-    if (checkpointId.length === 0) {
-      return failure("INTERACTION_CHECKPOINT_INVALID");
-    }
-    const fingerprint = sanitizedPageFingerprint(capabilities);
-    const runtimeNow = this.#now();
-    const remainingWallMs = Math.max(1, wallDeadlineAt - Date.now());
-    const deadlineAt = new Date(runtimeNow + remainingWallMs).toISOString();
-    const checkpoint = await this.#bounded(
-      () => this.#durability!.beginInteraction!({
-        checkpointId,
-        pageState: PageState.INTERACTION_GATE,
-        fingerprint,
-        deadlineAt,
-      }),
-      wallDeadlineAt,
-    );
-    if (
-      checkpoint.runId !== this.#session.binding.runId ||
-      checkpoint.pageState !== PageState.INTERACTION_GATE ||
-      checkpoint.state !== "WAITING" ||
-      checkpoint.fingerprint !== fingerprint ||
-      checkpoint.checkpointId.trim().length === 0 ||
-      checkpoint.workerId.trim().length === 0 ||
-      !Number.isSafeInteger(checkpoint.leaseVersion) ||
-      checkpoint.leaseVersion <= 0
-    ) {
-      return failure("INTERACTION_CHECKPOINT_INVALID");
-    }
-
-    let result: InteractionResult;
-    try {
-      result = await this.#bounded(
-        () => this.#interactionProvider!.wait(checkpoint, { live: true }),
-        wallDeadlineAt,
-      );
-    } catch {
-      await this.#bounded(
-        () => this.#durability!.settleInteraction!(checkpoint, "CANCELLED"),
-        Date.now() + 5_000,
-      );
-      return failure("INTERACTION_PROVIDER_FAILED");
-    }
-    if (result === "CANCELLED" || result === "TIMEOUT") {
-      await this.#bounded(
-        () => this.#durability!.settleInteraction!(checkpoint, result),
-        Date.now() + 5_000,
-      );
-      return {
-        outcome: RunOutcome.ACTION_REQUIRED,
-        finalState: PageState.INTERACTION_GATE,
-        transitions,
-        lastMarker,
-        reason: result === "TIMEOUT" ? "INTERACTION_TIMEOUT" : "INTERACTION_CANCELLED",
-      };
-    }
-    const persistedState = await this.#bounded(
-      () => this.#durability!.interactionCheckpointState!(checkpoint),
-      wallDeadlineAt,
-    );
-    if (persistedState !== "COMPLETED") {
-      if (persistedState === "WAITING") {
-        await this.#bounded(
-          () => this.#durability!.settleInteraction!(checkpoint, "CANCELLED"),
-          Date.now() + 5_000,
-        );
-      }
-      return failure("INTERACTION_COMPLETION_UNVERIFIED");
-    }
-    await this.#bounded(() => this.#heartbeat(), wallDeadlineAt);
-    const after = await this.#bounded(
-      () => observePostActionPage(page, this.#extractor, this.#recognizer),
-      wallDeadlineAt,
-    );
-    if (!isAllowedAfterInteraction(after.state)) {
-      return failure("INTERACTION_GATE_NOT_CLEARED");
-    }
-    return null;
+    return failure("INTERACTION_GATE_NOT_CLEARED");
   }
 
   async #selectEarliestSlotBeforeVerification(
@@ -1219,6 +1141,14 @@ export class TomaDeHuellasAdapter {
       if (timer !== undefined) clearTimeout(timer);
     }
   }
+}
+
+async function existingAppointmentNotice(page: Page): Promise<boolean> {
+  const text = normalizeText(
+    await page.locator("body").textContent({ timeout: 1_000 }).catch(() => "") ?? "",
+  );
+  return /\btienes citas? en vigor para este tramite\b/.test(text) &&
+    /\banular previamente (?:dicha |la )?cita\b/.test(text);
 }
 
 function noSubmitDispatcher(

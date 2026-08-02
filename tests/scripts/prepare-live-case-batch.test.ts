@@ -64,6 +64,56 @@ describe("prepare-live-case batch config", () => {
     );
   }, 20_000);
 
+  it("prepares one ordered case per configured province target", async () => {
+    const repositoryRoot = process.cwd();
+    const root = await mkdtemp(join(tmpdir(), "cita-batch-targets-"));
+    const workspace = join(root, "workspace");
+    const local = join(root, "local");
+    const roaming = join(root, "roaming");
+    await mkdir(workspace, { recursive: true });
+    const { province: _province, ...base } = applicant("A");
+    await writeFile(join(workspace, "applicant.local.json"), JSON.stringify({
+      applicants: [{
+        ...base,
+        targets: [
+          { province: "Soria", offices: ["OFICINA 1", "OFICINA 2"] },
+          { province: "Burgos", offices: ["ANY"] },
+        ],
+      }],
+    }));
+
+    await runPrepare(repositoryRoot, workspace, local, roaming);
+
+    const config = JSON.parse(await readFile(
+      join(local, "cita-huellas-assistant", "live", "run-config.json"),
+      "utf8",
+    ));
+    expect(config.cases).toHaveLength(2);
+    expect(config.cases.map(({ targetIndex }: { targetIndex: number }) => targetIndex))
+      .toEqual([0, 1]);
+    expect(new Set(config.cases.map(({ caseId }: { caseId: string }) => caseId)).size)
+      .toBe(2);
+    expect(config.cases.every(({ caseId }: { caseId: string }) =>
+      !caseId.startsWith("asturias-")
+    )).toBe(true);
+
+    const bookingKey = Buffer.from(
+      (await readFile(config.bookingCaseKeyPath, "utf8")).trim(),
+      "base64",
+    );
+    const envelope = await new EncryptedJsonStore(bookingKey).read<{
+      cases: BookingCase[];
+    }>(config.bookingCaseUri);
+    bookingKey.fill(0);
+    expect(envelope.cases.map((bookingCase) => ({
+      province: bookingCase.provincePreference,
+      offices: bookingCase.acceptableOffices,
+    }))).toEqual([
+      { province: "Soria", offices: ["OFICINA 1", "OFICINA 2"] },
+      { province: "Burgos", offices: [] },
+    ]);
+  }, 20_000);
+
   it("keeps a durable disabled case available for receipt and cancellation work", async () => {
     const repositoryRoot = process.cwd();
     const root = await mkdtemp(join(tmpdir(), "cita-batch-preserve-"));

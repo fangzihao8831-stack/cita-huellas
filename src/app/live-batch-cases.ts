@@ -6,6 +6,7 @@ import {
 import {
   EncryptedJsonStore,
   applicantCaseFingerprint,
+  applicantTargets,
   type LocalApplicant,
 } from "../security/index.js";
 
@@ -14,6 +15,8 @@ export interface LiveCaseConfig {
   readonly applicantFingerprint: string;
   readonly caseId: string;
   readonly interactionEventUri: string;
+  /** Missing in old run configs and therefore treated as the first target. */
+  readonly targetIndex?: number;
   readonly recoveryOnly?: boolean;
 }
 
@@ -48,14 +51,14 @@ export function enabledLiveCaseConfigs(
     : new Set(selectedApplicantIds);
   return applicants.filter(({ enabled, id }) =>
     enabled && (selected === null || selected.has(id))
-  ).map(({ id }) => {
+  ).flatMap(({ id }) => {
     const matches = cases.filter(({ applicantId, recoveryOnly }) =>
       applicantId === id && recoveryOnly !== true
-    );
-    if (matches.length !== 1) {
+    ).sort((left, right) => (left.targetIndex ?? 0) - (right.targetIndex ?? 0));
+    if (matches.length === 0) {
       throw new Error("RUN_PREPARE_LIVE_CASE_AFTER_APPLICANT_CHANGE");
     }
-    return matches[0]!;
+    return matches;
   });
 }
 
@@ -111,9 +114,11 @@ export function assertLiveApplicantBindings(
   const activeCases = cases.filter(({ recoveryOnly }) => recoveryOnly !== true);
   if (
     new Set(applicants.map(({ id }) => id)).size !== applicants.length ||
-    new Set(activeCases.map(({ applicantId }) => applicantId)).size !==
+    new Set(activeCases.map(({ applicantId, targetIndex }) =>
+      `${applicantId}\0${targetIndex ?? 0}`
+    )).size !==
       activeCases.length
-  ) throw new Error("DUPLICATE_BATCH_APPLICANT");
+  ) throw new Error("DUPLICATE_BATCH_APPLICANT_TARGET");
   const byId = new Map(applicants.map((applicant) => [applicant.id, applicant]));
   for (const item of cases) {
     if (item.recoveryOnly === true) {
@@ -139,9 +144,15 @@ export function assertLiveApplicantBindings(
       enabled && (required === null || required.has(id))
     )
   ) {
-    if (!cases.some(({ applicantId, recoveryOnly }) =>
-      applicantId === applicant.id && recoveryOnly !== true
-    )) {
+    const expectedTargetIndexes = applicantTargets(applicant).map((_, index) => index);
+    const actualTargetIndexes = activeCases
+      .filter(({ applicantId }) => applicantId === applicant.id)
+      .map(({ targetIndex }) => targetIndex ?? 0)
+      .sort((left, right) => left - right);
+    if (
+      actualTargetIndexes.length !== expectedTargetIndexes.length ||
+      actualTargetIndexes.some((value, index) => value !== expectedTargetIndexes[index])
+    ) {
       throw new Error("RUN_PREPARE_LIVE_CASE_AFTER_APPLICANT_CHANGE");
     }
   }
@@ -151,6 +162,8 @@ function legacyPreparedCaseMatchesApplicant(
   bookingCase: BookingCase,
   applicant: LocalApplicant,
 ): boolean {
+  const target = applicantTargets(applicant)[0];
+  if (target === undefined) return false;
   return bookingCase.appointmentIntent === AppointmentIntent.CREATE_NEW &&
     bookingCase.documentType === applicant.documentType &&
     bookingCase.documentNumber === applicant.documentNumber &&
@@ -158,7 +171,11 @@ function legacyPreparedCaseMatchesApplicant(
     bookingCase.email === applicant.email &&
     bookingCase.phone === applicant.phone &&
     bookingCase.nationality === applicant.nationality &&
-    bookingCase.provincePreference === applicant.province &&
+    bookingCase.provincePreference === target.province &&
+    bookingCase.acceptableOffices.length === target.acceptableOffices.length &&
+    bookingCase.acceptableOffices.every((value, index) =>
+      value === target.acceptableOffices[index]
+    ) &&
     bookingCase.procedure === resolvedApplicantProcedure(applicant);
 }
 

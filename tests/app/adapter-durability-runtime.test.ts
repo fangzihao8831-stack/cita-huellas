@@ -86,6 +86,12 @@ describe("createProductionAdapterDurability", () => {
       lastMarker: "marker",
       reason: "INTERACTION_PROVIDER_FAILED",
     });
+    await runtime.transitionAdapterActionRequired!({
+      finalState: PageState.INFORMATION,
+      transitions: 2,
+      lastMarker: "marker",
+      reason: "EXISTING_APPOINTMENT_DETECTED",
+    });
 
     expect(lease.heartbeat).toHaveBeenCalledWith({
       ...fence,
@@ -111,6 +117,12 @@ describe("createProductionAdapterDurability", () => {
       expect.objectContaining({
         fence,
         errorKind: ErrorKind.INTERACTION_REQUIRED,
+      }),
+    );
+    expect(transitions.transitionAdapterActionRequired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fence,
+        errorKind: ErrorKind.EXISTING_APPOINTMENT,
       }),
     );
   });

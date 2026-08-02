@@ -106,6 +106,20 @@ function validCheckpoint(value: unknown): value is LiveBatchCheckpoint {
       (
         applicant.confirmationPending === undefined ||
         typeof applicant.confirmationPending === "boolean"
+      ) &&
+      (
+        applicant.targetIndex === undefined ||
+        (Number.isSafeInteger(applicant.targetIndex) && applicant.targetIndex >= 0)
+      ) &&
+      (
+        applicant.targetEligibleAt === undefined ||
+        (
+          Array.isArray(applicant.targetEligibleAt) &&
+          applicant.targetEligibleAt.length > 0 &&
+          applicant.targetEligibleAt.every((value: unknown) =>
+            typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+          )
+        )
       )
     ) &&
     candidate.routes.every((route) =>

@@ -71,6 +71,29 @@ describe("run-live-batch applicant binding", () => {
     expect(config.bookingCaseUri).not.toBe("file:///stale-cases");
   }, 20_000);
 
+  it("queues one multi-target applicant once instead of treating targets as applicants", async () => {
+    const repository = process.cwd();
+    const root = await mkdtemp(join(tmpdir(), "cita-batch-binding-targets-"));
+    const workspace = join(root, "workspace");
+    const local = join(root, "local");
+    const roaming = join(root, "roaming");
+    const targeted: LocalApplicant = {
+      ...CURRENT_APPLICANT,
+      targets: [
+        { province: "Soria", offices: ["OFICINA 1"] },
+        { province: "Burgos", offices: ["ANY"] },
+      ],
+    };
+    await prepareNoRouteWorkspace(workspace, targeted);
+
+    await expectNoRouteFailure(runBatch(repository, workspace, local, roaming));
+
+    const config = JSON.parse(await readFile(liveConfigPath(local), "utf8"));
+    expect(config.cases).toHaveLength(2);
+    expect(config.cases.map(({ targetIndex }: { targetIndex: number }) => targetIndex))
+      .toEqual([0, 1]);
+  }, 20_000);
+
   it("drops a deleted applicant and adds the replacement on the next start", async () => {
     const repository = process.cwd();
     const root = await mkdtemp(join(tmpdir(), "cita-batch-binding-replace-"));

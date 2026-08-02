@@ -90,10 +90,12 @@ export function createProductionAdapterDurability(
       ? input.reason === "DEADLINE_EXCEEDED"
         ? ErrorKind.NETWORK_ERROR
         : ErrorKind.PAGE_CHANGED
-      : input.reason.startsWith("INTERACTION") ||
-          input.reason === "LIVE_INTERACTION_PROVIDER_MISSING"
-        ? ErrorKind.INTERACTION_REQUIRED
-        : ErrorKind.PAGE_CHANGED;
+      : input.reason === "EXISTING_APPOINTMENT_DETECTED"
+        ? ErrorKind.EXISTING_APPOINTMENT
+        : input.reason.startsWith("INTERACTION") ||
+            input.reason === "LIVE_INTERACTION_PROVIDER_MISSING"
+          ? ErrorKind.INTERACTION_REQUIRED
+          : ErrorKind.PAGE_CHANGED;
     const stored: StoredTransitionInput = {
       fence,
       at: current.date.toISOString(),

@@ -18,10 +18,12 @@ import {
   AuthorizationVerifier,
   EncryptedJsonStore,
   applicantCaseFingerprint,
+  applicantTargets,
   applicantReference,
   intentFingerprint,
   readLocalApplicants,
   type LocalApplicant,
+  type ApplicantTarget,
 } from "../src/security/index.js";
 import { SqliteBookingCaseRepository } from "../src/storage/index.js";
 
@@ -33,6 +35,7 @@ interface LiveRunConfig {
     readonly applicantFingerprint: string;
     readonly caseId: string;
     readonly interactionEventUri: string;
+    readonly targetIndex?: number;
     readonly recoveryOnly?: boolean;
   }[];
   readonly bookingCaseUri: string;
@@ -88,6 +91,7 @@ export async function prepareLiveCases(
     applicantFingerprint: string;
     caseId: string;
     interactionEventUri: string;
+    targetIndex?: number;
     bookingCase: Awaited<ReturnType<typeof createOrLoadCase>>["bookingCase"];
     reusedDurableCase: boolean;
     recoveryOnly?: boolean;
@@ -102,64 +106,71 @@ export async function prepareLiveCases(
       if (!isActive) continue;
       throw error;
     }
-    let caseId = previousBindings.get(applicant.id) ??
-      `asturias-${applicant.id}-${procedureKey(procedure)}`;
-    let result: Awaited<ReturnType<typeof createOrLoadCase>> | null;
-    try {
-      if (isActive) {
-        validateLiveApplicant(applicant);
-        result = await createOrLoadCase(
-          caseId,
-          bookingCaseKey,
-          applicant,
-          procedure,
-          now,
-        );
-      } else {
-        result = await loadExistingDisabledCase(
-          caseId,
-          bookingCaseKey,
-          applicant,
-          procedure,
-          now,
-        );
+    const targets = applicantTargets(applicant);
+    if (isActive) validateLiveApplicant(applicant);
+    for (const [targetIndex, target] of targets.entries()) {
+      let caseId = previousBindings.get(targetBindingKey(applicant.id, targetIndex)) ??
+        newTargetCaseId(applicant, procedure, target, targetIndex);
+      let result: Awaited<ReturnType<typeof createOrLoadCase>> | null;
+      try {
+        result = isActive
+          ? await createOrLoadCase(
+              caseId,
+              bookingCaseKey,
+              applicant,
+              target,
+              procedure,
+              now,
+            )
+          : await loadExistingDisabledCase(
+              caseId,
+              bookingCaseKey,
+              applicant,
+              target,
+              procedure,
+              now,
+            );
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          error.message !== "DURABLE_CASE_INPUT_MISMATCH"
+        ) {
+          throw error;
+        }
+        caseId = newTargetCaseId(applicant, procedure, target, targetIndex);
+        result = isActive
+          ? await createOrLoadCase(
+              caseId,
+              bookingCaseKey,
+              applicant,
+              target,
+              procedure,
+              now,
+            )
+          : await loadExistingDisabledCase(
+              caseId,
+              bookingCaseKey,
+              applicant,
+              target,
+              procedure,
+              now,
+            );
       }
-    } catch (error) {
-      if (
-        !(error instanceof Error) ||
-        error.message !== "DURABLE_CASE_INPUT_MISMATCH"
-      ) {
-        throw error;
-      }
-      caseId = [
-        "booking",
-        safeCasePart(applicant.id),
-        procedureKey(procedure),
-        applicantCaseFingerprint(applicant).replace(/^sha256:/, "").slice(0, 16),
-      ].join("-");
-      result = isActive
-        ? await createOrLoadCase(caseId, bookingCaseKey, applicant, procedure, now)
-        : await loadExistingDisabledCase(
-            caseId,
-            bookingCaseKey,
-            applicant,
-            procedure,
-            now,
-          );
+      if (result === null) continue;
+      const interactionEventPath = join(
+        interactionEventDirectory,
+        `${createHash("sha256").update(caseId).digest("hex").slice(0, 24)}.json`,
+      );
+      preparedCases.push({
+        applicantId: applicant.id,
+        applicantFingerprint: applicantCaseFingerprint(applicant),
+        caseId,
+        interactionEventUri: pathToFileURL(interactionEventPath).href,
+        targetIndex,
+        ...(applicant.enabled && !isActive ? { recoveryOnly: true } : {}),
+        ...result,
+      });
     }
-    if (result === null) continue;
-    const interactionEventPath = join(
-      interactionEventDirectory,
-      `${createHash("sha256").update(caseId).digest("hex").slice(0, 24)}.json`,
-    );
-    preparedCases.push({
-      applicantId: applicant.id,
-      applicantFingerprint: applicantCaseFingerprint(applicant),
-      caseId,
-      interactionEventUri: pathToFileURL(interactionEventPath).href,
-      ...(applicant.enabled && !isActive ? { recoveryOnly: true } : {}),
-      ...result,
-    });
   }
   const activeCaseIds = new Set(preparedCases.map(({ caseId }) => caseId));
   for (const recovery of await loadRecoverableCases(bookingCaseKey)) {
@@ -195,12 +206,14 @@ export async function prepareLiveCases(
       applicantFingerprint,
       caseId,
       interactionEventUri,
+      targetIndex,
       recoveryOnly,
     }) => ({
       applicantId,
       applicantFingerprint,
       caseId,
       interactionEventUri,
+      ...(targetIndex === undefined ? {} : { targetIndex }),
       ...(recoveryOnly === true ? { recoveryOnly: true } : {}),
     })),
     bookingCaseUri: pathToFileURL(bookingCasePath).href,
@@ -237,6 +250,7 @@ async function createOrLoadCase(
   caseId: string,
   bookingCaseKey: Buffer,
   applicant: LocalApplicant,
+  target: ApplicantTarget,
   procedure: string,
   now: Date,
 ) {
@@ -244,6 +258,7 @@ async function createOrLoadCase(
     caseId,
     bookingCaseKey,
     applicant,
+    target,
     procedure,
     now,
   );
@@ -255,9 +270,9 @@ async function createOrLoadCase(
     nationality: applicant.nationality,
     phone: applicant.phone,
     email: applicant.email,
-    provincePreference: applicant.province,
+    provincePreference: target.province,
     procedure,
-    acceptableOffices: [],
+    acceptableOffices: target.acceptableOffices,
     acceptableDates: [],
     acceptableTimeRanges: [],
     appointmentIntent: AppointmentIntent.CREATE_NEW,
@@ -278,6 +293,7 @@ async function loadExistingDisabledCase(
   caseId: string,
   bookingCaseKey: Buffer,
   applicant: LocalApplicant,
+  target: ApplicantTarget,
   procedure: string,
   now: Date,
 ) {
@@ -285,6 +301,7 @@ async function loadExistingDisabledCase(
     caseId,
     bookingCaseKey,
     applicant,
+    target,
     procedure,
     now,
     false,
@@ -324,6 +341,33 @@ function safeCasePart(value: string): string {
   return normalized || createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
 }
 
+function targetBindingKey(applicantId: string, targetIndex: number): string {
+  return `${applicantId}\0${targetIndex}`;
+}
+
+function newTargetCaseId(
+  applicant: LocalApplicant,
+  procedure: string,
+  target: ApplicantTarget,
+  targetIndex: number,
+): string {
+  const targetHash = createHash("sha256").update(JSON.stringify({
+    province: target.province,
+    acceptableOffices: target.acceptableOffices,
+  }), "utf8").digest("hex").slice(0, 16);
+  const applicantHash = applicantCaseFingerprint(applicant)
+    .replace(/^sha256:/, "")
+    .slice(0, 16);
+  return [
+    "booking",
+    safeCasePart(applicant.id),
+    procedureKey(procedure),
+    String(targetIndex + 1),
+    targetHash,
+    applicantHash,
+  ].join("-");
+}
+
 async function loadPreviousCaseBindings(
   bookingCaseKey: Buffer,
   applicants: readonly LocalApplicant[],
@@ -350,14 +394,18 @@ async function loadPreviousCaseBindings(
     const byId = new Map(applicants.map((applicant) => [applicant.id, applicant]));
     return new Map(raw.cases.flatMap((item) => {
       const applicant = byId.get(item.applicantId);
+      const targetIndex = item.targetIndex ?? 0;
+      const target = applicant === undefined
+        ? undefined
+        : applicantTargets(applicant)[targetIndex];
       const prepared = previousCases.filter(({ caseId }) => caseId === item.caseId);
       return applicant !== undefined &&
-          item.applicantFingerprint === applicantCaseFingerprint(applicant) &&
+          target !== undefined &&
           typeof item.caseId === "string" &&
           item.caseId.trim() !== "" &&
           prepared.length === 1 &&
-          bookingCaseMatchesApplicant(prepared[0]!, applicant)
-        ? [[item.applicantId, item.caseId] as const]
+          bookingCaseMatchesApplicant(prepared[0]!, applicant, target)
+        ? [[targetBindingKey(item.applicantId, targetIndex), item.caseId] as const]
         : [];
     }));
   }
@@ -367,17 +415,27 @@ async function loadPreviousCaseBindings(
   const prepared = previousCases.filter(({ caseId }) => caseId === raw.caseId);
   if (prepared.length !== 1) return new Map();
   const bookingCase = prepared[0]!;
-  const matches = applicants.filter((applicant) =>
-    bookingCaseMatchesApplicant(bookingCase, applicant)
+  const matches = applicants.flatMap((applicant) =>
+    applicantTargets(applicant).map((target, targetIndex) => ({
+      applicant,
+      target,
+      targetIndex,
+    }))
+  ).filter(({ applicant, target }) =>
+    bookingCaseMatchesApplicant(bookingCase, applicant, target)
   );
   return matches.length === 1
-    ? new Map([[matches[0]!.id, bookingCase.caseId]])
+    ? new Map([[
+        targetBindingKey(matches[0]!.applicant.id, matches[0]!.targetIndex),
+        bookingCase.caseId,
+      ]])
     : new Map();
 }
 
 function bookingCaseMatchesApplicant(
   bookingCase: BookingCase,
   applicant: LocalApplicant,
+  target: ApplicantTarget,
 ): boolean {
   let procedure: string;
   try {
@@ -392,8 +450,13 @@ function bookingCaseMatchesApplicant(
     bookingCase.email === applicant.email &&
     bookingCase.phone === applicant.phone &&
     bookingCase.nationality === applicant.nationality &&
-    bookingCase.provincePreference === applicant.province &&
+    bookingCase.provincePreference === target.province &&
+    sameStrings(bookingCase.acceptableOffices, target.acceptableOffices) &&
     procedureKey(bookingCase.procedure) === procedureKey(procedure);
+}
+
+function sameStrings(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 async function loadRecoverableCases(
@@ -420,6 +483,7 @@ async function loadRecoverableCases(
     applicantFingerprint: string;
     caseId: string;
     interactionEventUri: string;
+    targetIndex?: number;
   }>;
   if (raw.schemaVersion === 2) {
     if (!Array.isArray(raw.cases)) return [];
@@ -428,6 +492,7 @@ async function loadRecoverableCases(
         applicantFingerprint: item.applicantFingerprint,
         caseId: item.caseId,
         interactionEventUri: item.interactionEventUri,
+        ...(item.targetIndex === undefined ? {} : { targetIndex: item.targetIndex }),
       }));
   } else {
     descriptors = [{
@@ -545,6 +610,7 @@ async function loadDurableCase(
   caseId: string,
   masterKey: Buffer,
   applicant: LocalApplicant,
+  target: ApplicantTarget,
   procedure: string,
   now: Date,
   requireValidAuthorization = true,
@@ -565,7 +631,8 @@ async function loadDurableCase(
       stored.nationality === applicant.nationality &&
       stored.phone === applicant.phone &&
       stored.email === applicant.email &&
-      stored.provincePreference === applicant.province &&
+      stored.provincePreference === target.province &&
+      sameStrings(stored.acceptableOffices, target.acceptableOffices) &&
       procedureKey(stored.procedure) === procedureKey(procedure) &&
       stored.appointmentIntent === AppointmentIntent.CREATE_NEW;
     if (!sameApplicant) {

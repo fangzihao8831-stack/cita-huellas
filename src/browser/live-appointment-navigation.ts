@@ -3,10 +3,12 @@ import { performance } from "node:perf_hooks";
 
 import type {
   APIResponse,
+  Download,
   Locator,
   Page,
   Request,
   Response,
+  Route,
 } from "playwright";
 
 import type { AppointmentCandidate } from "../booking/index.js";
@@ -20,6 +22,7 @@ import type { ErrorEvidence } from "../errors/index.js";
 import { ExistingAppointmentExtractor } from "../extraction/index.js";
 import {
   findSemanticControl,
+  identityDocumentInput,
   identityNameInput,
   findUniqueSelectByContext,
   requireSemanticControl,
@@ -206,12 +209,12 @@ const ACCEPT: SemanticControlSpec = {
   texts: ["Aceptar", "Continuar", "Siguiente"],
 };
 
-const ENTER: SemanticControlSpec = {
+const INFORMATION_CONTINUE: SemanticControlSpec = {
   role: "button",
-  roleNames: ["Entrar", "Continuar"],
-  names: ["entrar", "continuar"],
-  ids: ["entrar", "continuar"],
-  texts: ["Entrar", "Continuar"],
+  roleNames: ["Entrar", "Continuar", "Aceptar"],
+  names: ["entrar", "continuar", "btnSubmit"],
+  ids: ["entrar", "continuar", "btnSubmit"],
+  texts: ["Entrar", "Continuar", "Aceptar"],
 };
 
 const ACCESS_WITHOUT_CERTIFICATE: SemanticControlSpec = {
@@ -643,30 +646,36 @@ export class LiveAppointmentNavigator {
     const page = await input.session.page();
     const observation = await this.#observe(page);
     const target = await this.#uniqueReceiptTarget(page);
-    const hasPrintEntry = await this.#hasVisibleReceiptPrintEntry(page);
+    const control = await this.#uniqueReceiptControl(page);
     if (
       observation.state !== PageState.RECEIPT &&
       !(
         observation.state === PageState.CONFIRMED &&
-        (target !== null || hasPrintEntry)
+        (target !== null || control !== null)
       )
     ) {
       throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
     }
     const maxBytes = positiveInteger(input.maxBytes ?? this.#maxReceiptBytes, "maxBytes");
-    if (target === null) {
-      if (!hasPrintEntry) {
-        throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
-      }
-      return this.#printReceiptPage(page, maxBytes, input.locator);
-    }
     const pageOrigin = new URL(page.url()).origin;
-    if (target.origin !== pageOrigin) {
-      throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
+    if (target !== null) {
+      if (target.origin !== pageOrigin) {
+        throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
+      }
+      return this.#fetchReceiptTarget(
+        page,
+        target,
+        pageOrigin,
+        maxBytes,
+        input.locator,
+      );
     }
-    return this.#fetchReceiptTarget(
+    if (control === null) {
+      throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
+    }
+    return this.#fetchReceiptPopup(
       page,
-      target,
+      control,
       pageOrigin,
       maxBytes,
       input.locator,
@@ -960,7 +969,7 @@ export class LiveAppointmentNavigator {
         const control = await waitForPreferredSemanticControl(
           page,
           ACCESS_WITHOUT_CERTIFICATE,
-          ENTER,
+          INFORMATION_CONTINUE,
           "information continue",
           timeout,
         );
@@ -1005,7 +1014,7 @@ export class LiveAppointmentNavigator {
         await budget.actions.fill(
           page,
           documentNumber,
-          bookingCase.documentNumber,
+          identityDocumentInput(bookingCase.documentNumber),
           { timeout },
         );
         const fullName = await waitForSemanticControl(
@@ -1377,37 +1386,452 @@ export class LiveAppointmentNavigator {
     return target;
   }
 
-  async #hasVisibleReceiptPrintEntry(page: Page): Promise<boolean> {
-    const controls = page.locator("#btnImprimir, #descargarCodigo");
+  async #uniqueReceiptControl(page: Page): Promise<Locator | null> {
+    const controls = page.locator(
+      "a, button, input[type=button], input[type=submit]",
+    );
+    const candidates: Locator[] = [];
     for (let index = 0; index < await controls.count(); index += 1) {
-      if (await controls.nth(index).isVisible()) return true;
+      const control = controls.nth(index);
+      if (!(await control.isVisible())) continue;
+      const value = await control.evaluate((element) => ({
+        id: element.id,
+        label: element instanceof HTMLInputElement
+          ? element.value
+          : element.textContent ?? "",
+        isSubmit:
+          (element instanceof HTMLInputElement && element.type === "submit") ||
+          (element instanceof HTMLButtonElement && element.type === "submit"),
+        formMethod: element.closest("form")?.method ?? "",
+      }));
+      const label = normalizeText(value.label);
+      const unsafePostSubmit = value.isSubmit &&
+        normalizeText(value.formMethod) === "post";
+      if (
+        !unsafePostSubmit &&
+        (
+          ["btnImprimir", "descargarCodigo"].includes(value.id) ||
+          RECEIPT_CONTROL_TEXT.some((marker) => label === marker || label.includes(marker))
+        )
+      ) {
+        candidates.push(control);
+      }
     }
-    return false;
+    if (candidates.length > 1) {
+      throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
+    }
+    return candidates[0] ?? null;
   }
 
-  async #printReceiptPage(
-    page: Page,
+  async #fetchReceiptPopup(
+    confirmationPage: Page,
+    control: Locator,
+    origin: string,
     maxBytes: number,
     locator: string,
   ): Promise<Buffer> {
+    let popup: Page | undefined;
+    let disposeResponseCapture: (() => Promise<void>) | undefined;
     try {
-      const body = await page.pdf({
-        printBackground: true,
-        preferCSSPageSize: true,
-      });
-      if (body.length > maxBytes) {
-        throw new LiveNavigationError("RECEIPT_OVERSIZE");
+      const opened = await this.#openReceiptPopup(
+        confirmationPage,
+        control,
+        origin,
+      );
+      popup = opened.popup;
+      disposeResponseCapture = opened.dispose;
+      if (await popup.opener() !== confirmationPage) {
+        throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
       }
+      const response = await this.#waitForPopupMainResponse(
+        popup,
+        opened.responses,
+        opened.captureFailure,
+      );
+      this.#assertReceiptOrigin(response.url(), origin);
+      if (!response.ok()) throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+      const mediaType = safeReceiptMediaType(response.headers()["content-type"]);
+      if (mediaType === "application/pdf") {
+        return await this.#downloadObservedPdf(
+          confirmationPage,
+          response,
+          origin,
+          maxBytes,
+          locator,
+        );
+      }
+      if (mediaType !== "text/html") {
+        throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
+      }
+      await popup.waitForLoadState("domcontentloaded", {
+        timeout: this.#transitionDwellMs,
+      });
+      this.#assertReceiptOrigin(popup.url(), origin);
+      const downloadControl = await this.#uniqueReceiptControl(popup);
+      if (downloadControl === null) {
+        throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
+      }
+      return await this.#clickForReceiptAsset(
+        popup,
+        downloadControl,
+        origin,
+        maxBytes,
+        locator,
+      );
+    } catch (error) {
+      if (error instanceof LiveNavigationError) throw error;
+      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    } finally {
+      await disposeResponseCapture?.();
+      if (popup !== undefined && !popup.isClosed()) {
+        await popup.close({ runBeforeUnload: false }).catch(() => undefined);
+      }
+    }
+  }
+
+  async #openReceiptPopup(
+    confirmationPage: Page,
+    control: Locator,
+    origin: string,
+  ): Promise<{
+    readonly popup: Page;
+    readonly responses: Response[];
+    readonly captureFailure: Promise<LiveNavigationError>;
+    readonly dispose: () => Promise<void>;
+  }> {
+    const context = confirmationPage.context();
+    const responses: Response[] = [];
+    let resolveCaptureFailure!: (error: LiveNavigationError) => void;
+    const captureFailure = new Promise<LiveNavigationError>((resolve) => {
+      resolveCaptureFailure = resolve;
+    });
+    let captureFailed = false;
+    const failCapture = (error: unknown): void => {
+      if (captureFailed) return;
+      captureFailed = true;
+      resolveCaptureFailure(
+        error instanceof LiveNavigationError
+          ? error
+          : new LiveNavigationError("RECEIPT_FETCH_FAILED"),
+      );
+    };
+    const onRoute = async (route: Route): Promise<void> => {
+      const request = route.request();
+      if (
+        !request.isNavigationRequest() ||
+        !/^https?:/i.test(request.url())
+      ) {
+        await route.fallback();
+        return;
+      }
+      try {
+        this.#assertReceiptOrigin(request.url(), origin);
+        await route.fallback();
+      } catch (error) {
+        failCapture(error);
+        await route.abort().catch(() => undefined);
+      }
+    };
+    await context.route("**/*", onRoute);
+    const onResponse = (response: Response): void => {
+      responses.push(response);
+    };
+    let resolvePopup!: (page: Page) => void;
+    const popupPromise = new Promise<Page>((resolve) => {
+      resolvePopup = resolve;
+    });
+    let settled = false;
+    const acceptPopup = (candidate: Page): void => {
+      if (settled || candidate === confirmationPage) return;
+      settled = true;
+      resolvePopup(candidate);
+    };
+    const acceptContextPage = (candidate: Page): void => {
+      if (settled || candidate === confirmationPage) return;
+      void candidate.opener().then((opener) => {
+        if (opener === confirmationPage) acceptPopup(candidate);
+      }).catch(() => undefined);
+    };
+    confirmationPage.on("popup", acceptPopup);
+    context.on("page", acceptContextPage);
+    context.on("response", onResponse);
+    const disposePageListeners = (): void => {
+      confirmationPage.off("popup", acceptPopup);
+      context.off("page", acceptContextPage);
+    };
+    const dispose = async (): Promise<void> => {
+      disposePageListeners();
+      context.off("response", onResponse);
+      await context.unroute("**/*", onRoute).catch(() => undefined);
+    };
+    try {
+      await this.#actions.performAt(
+        confirmationPage,
+        control,
+        () => control.click({
+          timeout: this.#transitionDwellMs,
+          delay: LIVE_BROWSER_CLICK_DELAY_MS,
+        }),
+        "click",
+      );
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const timeout = new Promise<Page>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new LiveNavigationError("RECEIPT_FETCH_FAILED")),
+            this.#transitionDwellMs,
+          );
+        });
+        const popup = await Promise.race([popupPromise, timeout]);
+        disposePageListeners();
+        return {
+          popup,
+          responses,
+          captureFailure,
+          dispose,
+        };
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    } catch (error) {
+      await dispose();
+      if (error instanceof LiveNavigationError) throw error;
+      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    }
+  }
+
+  async #waitForPopupMainResponse(
+    popup: Page,
+    captured: readonly Response[],
+    captureFailure: Promise<LiveNavigationError>,
+  ): Promise<Response> {
+    const matches = (response: Response): boolean => {
+      const status = response.status();
+      return this.#isMainNavigationResponse(response, popup) &&
+        !(status >= 300 && status <= 399);
+    };
+    const existing = [...captured].reverse().find(matches);
+    if (existing !== undefined) return existing;
+    try {
+      const response = popup.context().waitForEvent("response", {
+        predicate: matches,
+        timeout: this.#transitionDwellMs,
+      });
+      return await Promise.race([
+        response,
+        captureFailure.then((error) => Promise.reject(error)),
+      ]);
+    } catch (error) {
+      if (error instanceof LiveNavigationError) throw error;
+      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    }
+  }
+
+  #isMainNavigationResponse(response: Response, page: Page): boolean {
+    try {
+      const request = response.request();
+      return request.isNavigationRequest() && request.frame() === page.mainFrame();
+    } catch {
+      return false;
+    }
+  }
+
+  #assertReceiptOrigin(value: string, origin: string): URL {
+    let target: URL;
+    try {
+      target = new URL(value);
+    } catch {
+      throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
+    }
+    if (
+      !/^https?:$/.test(target.protocol) ||
+      target.username !== "" ||
+      target.password !== "" ||
+      target.origin !== origin
+    ) {
+      throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
+    }
+    return target;
+  }
+
+  async #downloadObservedPdf(
+    page: Page,
+    response: Response,
+    origin: string,
+    maxBytes: number,
+    locator: string,
+  ): Promise<Buffer> {
+    this.#assertReceiptOrigin(response.url(), origin);
+    if (
+      !response.ok() ||
+      safeReceiptMediaType(response.headers()["content-type"]) !== "application/pdf" ||
+      response.request().method() !== "GET" ||
+      response.request().postData() !== null
+    ) {
+      throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
+    }
+    const declaredLength = safeContentLength(response.headers());
+    if (declaredLength !== undefined && declaredLength > maxBytes) {
+      throw new LiveNavigationError("RECEIPT_OVERSIZE");
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const download = page.waitForEvent("download", {
+        timeout: this.#transitionDwellMs,
+      });
+      await page.evaluate((href) => {
+        const anchor = document.createElement("a");
+        anchor.href = href;
+        anchor.download = "receipt.pdf";
+        anchor.hidden = true;
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+      }, response.url());
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new LiveNavigationError("RECEIPT_FETCH_FAILED")),
+          this.#transitionDwellMs,
+        );
+      });
+      return await this.#readReceiptDownload(
+        await Promise.race([download, timeout]),
+        origin,
+        maxBytes,
+        locator,
+      );
+    } catch (error) {
+      if (error instanceof LiveNavigationError) throw error;
+      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  async #clickForReceiptAsset(
+    popup: Page,
+    control: Locator,
+    origin: string,
+    maxBytes: number,
+    locator: string,
+  ): Promise<Buffer> {
+    const outcome = await this.#receiptAssetAfterClick(popup, control);
+    if ("download" in outcome) {
+      return await this.#readReceiptDownload(
+        outcome.download,
+        origin,
+        maxBytes,
+        locator,
+      );
+    }
+    return await this.#downloadObservedPdf(
+      popup,
+      outcome.response,
+      origin,
+      maxBytes,
+      locator,
+    );
+  }
+
+  async #receiptAssetAfterClick(
+    popup: Page,
+    control: Locator,
+  ): Promise<
+    | { readonly download: Download }
+    | { readonly response: Response }
+  > {
+    const context = popup.context();
+    let timer: NodeJS.Timeout | undefined;
+    let settled = false;
+    let resolveOutcome!: (
+      value: { readonly download: Download } | { readonly response: Response },
+    ) => void;
+    const outcome = new Promise<
+      { readonly download: Download } | { readonly response: Response }
+    >((resolve) => {
+      resolveOutcome = resolve;
+    });
+    const settle = (
+      value: { readonly download: Download } | { readonly response: Response },
+    ): void => {
+      if (settled) return;
+      settled = true;
+      resolveOutcome(value);
+    };
+    const onDownload = (download: Download): void => settle({ download });
+    const onResponse = (response: Response): void => {
+      if (!this.#isMainNavigationResponse(response, popup)) return;
+      if (response.status() >= 300 && response.status() <= 399) return;
+      const disposition = response.headers()["content-disposition"] ?? "";
+      if (/\battachment\b/i.test(disposition)) return;
+      settle({ response });
+    };
+    popup.on("download", onDownload);
+    context.on("response", onResponse);
+    try {
+      await this.#actions.performAt(
+        popup,
+        control,
+        () => control.click({
+          timeout: this.#transitionDwellMs,
+          delay: LIVE_BROWSER_CLICK_DELAY_MS,
+        }),
+        "click",
+      );
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new LiveNavigationError("RECEIPT_FETCH_FAILED")),
+          this.#transitionDwellMs,
+        );
+      });
+      return await Promise.race([outcome, timeout]);
+    } catch (error) {
+      if (error instanceof LiveNavigationError) throw error;
+      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      popup.off("download", onDownload);
+      context.off("response", onResponse);
+    }
+  }
+
+  async #readReceiptDownload(
+    download: Download,
+    origin: string,
+    maxBytes: number,
+    locator: string,
+  ): Promise<Buffer> {
+    this.#assertReceiptOrigin(download.url(), origin);
+    try {
+      const stream = await download.createReadStream();
+      if (stream === null) throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+      const chunks: Buffer[] = [];
+      let length = 0;
+      for await (const chunk of stream) {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        length += bytes.length;
+        if (length > maxBytes) {
+          stream.destroy();
+          throw new LiveNavigationError("RECEIPT_OVERSIZE");
+        }
+        chunks.push(bytes);
+      }
+      if (await download.failure() !== null) {
+        throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+      }
+      const body = Buffer.concat(chunks, length);
       if (
         !validPdf(body) ||
         !(await receiptHasExpectedLocator(body, "application/pdf", locator))
       ) {
         throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
       }
-      return Buffer.from(body);
+      return body;
     } catch (error) {
       if (error instanceof LiveNavigationError) throw error;
       throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    } finally {
+      await download.delete().catch(() => undefined);
     }
   }
 

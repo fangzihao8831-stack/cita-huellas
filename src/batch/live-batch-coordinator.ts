@@ -11,6 +11,10 @@ export interface BatchApplicant {
   readonly nextEligibleAt?: number;
   readonly queueSequence?: number;
   readonly confirmationPending?: boolean;
+  /** Ordered province target currently being attempted. */
+  targetIndex?: number;
+  /** Per-target retry times; empty only for legacy single-target applicants. */
+  readonly targetEligibleAt?: readonly number[];
 }
 
 export type BatchAttemptOutcome =
@@ -21,6 +25,7 @@ export type BatchAttemptOutcome =
   | "RATE_LIMITED"
   | "TARGET_TIMEOUT"
   | "ACTION_REQUIRED"
+  | "EXISTING_APPOINTMENT"
   | "STOPPED_AT_CHECKPOINT"
   | "OTHER_FAILURE";
 
@@ -70,6 +75,8 @@ export interface LiveBatchCheckpoint {
     readonly nextEligibleAt: number;
     readonly sequence: number;
     readonly confirmationPending?: boolean;
+    readonly targetIndex?: number;
+    readonly targetEligibleAt?: readonly number[];
   }[];
   readonly routes: ReturnType<LiveNetworkRoutePool["snapshot"]>;
 }
@@ -95,6 +102,7 @@ interface ApplicantState<TApplicant> {
   nextEligibleAt: number;
   sequence: number;
   confirmationPending: boolean;
+  paused: boolean;
 }
 
 export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
@@ -140,6 +148,7 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         : { nextEligibleAt: applicant.nextEligibleAt }),
       sequence: applicant.queueSequence ?? index,
       confirmationPending: applicant.confirmationPending ?? false,
+      paused: false,
     }));
     this.#sequence = Math.max(states.length, ...states.map(({ sequence }) => sequence + 1));
     const confirmed = new Set(
@@ -193,7 +202,7 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
     signal: AbortSignal,
   ): Promise<void> {
     while (!signal?.aborted) {
-      if (!states.some(({ enabled }) => enabled)) return;
+      if (!states.some(({ enabled, paused }) => enabled && !paused)) return;
       const state = this.#takeApplicant(states);
       if (!state) {
         await this.#sleep(this.#nextWait(states));
@@ -248,7 +257,19 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
       });
 
       if (signal.aborted) {
-        state.leased = false;
+        if (result.outcome === "CONFIRMED") {
+          confirmed.add(state.applicant.id);
+          state.confirmationPending = true;
+          state.leased = false;
+        } else if (result.outcome === "EXISTING_APPOINTMENT") {
+          state.leased = false;
+          state.paused = true;
+        } else if (result.outcome === "STOPPED_AT_CHECKPOINT") {
+          state.leased = false;
+        } else {
+          this.#scheduleNextAttempt(state, result);
+        }
+        await this.#saveCheckpoint(states);
         return;
       }
 
@@ -260,22 +281,38 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         continue;
       }
 
-      state.leased = false;
-      state.sequence = this.#sequence++;
-      state.nextEligibleAt = result.nextEligibleAt ?? (
-        immediateRetry(result.outcome)
-          ? this.#now()
-          : this.#now() + this.#cycleDelayMs
-      );
+      if (result.outcome === "EXISTING_APPOINTMENT") {
+        state.leased = false;
+        state.paused = true;
+        await this.#saveCheckpoint(states);
+        continue;
+      }
+
+      this.#scheduleNextAttempt(state, result);
       await this.#saveCheckpoint(states);
     }
+  }
+
+  #scheduleNextAttempt(
+    state: ApplicantState<TApplicant>,
+    result: BatchAttemptResult,
+  ): void {
+    state.leased = false;
+    state.sequence = this.#sequence++;
+    state.nextEligibleAt = result.nextEligibleAt ?? (
+      immediateRetry(result.outcome)
+        ? this.#now()
+        : this.#now() + this.#cycleDelayMs
+    );
   }
 
   #takeApplicant(
     states: ApplicantState<TApplicant>[],
   ): ApplicantState<TApplicant> | null {
     const now = this.#now();
-    const enabled = states.filter(({ enabled, leased }) => enabled && !leased);
+    const enabled = states.filter(({ enabled, leased, paused }) =>
+      enabled && !leased && !paused
+    );
     const candidates =
       !this.#routePool.hasPotentialRoute() &&
         enabled.some(({ confirmationPending }) => confirmationPending)
@@ -296,7 +333,9 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
 
   #nextWait(states: ApplicantState<TApplicant>[]): number {
     const now = this.#now();
-    const enabled = states.filter(({ enabled, leased }) => enabled && !leased);
+    const enabled = states.filter(({ enabled, leased, paused }) =>
+      enabled && !leased && !paused
+    );
     const candidates =
       !this.#routePool.hasPotentialRoute() &&
         enabled.some(({ confirmationPending }) => confirmationPending)
@@ -340,6 +379,12 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         nextEligibleAt,
         sequence,
         confirmationPending,
+        ...(applicant.targetIndex === undefined
+          ? {}
+          : { targetIndex: applicant.targetIndex }),
+        ...(applicant.targetEligibleAt === undefined
+          ? {}
+          : { targetEligibleAt: [...applicant.targetEligibleAt] }),
       })),
       routes: this.#routePool.snapshot(),
     });
@@ -379,6 +424,7 @@ function routeDisposition(outcome: BatchAttemptOutcome): LiveNetworkRouteDisposi
     outcome === "CONFIRMED" ||
     outcome === "PAGE_REJECTED" ||
     outcome === "ACTION_REQUIRED" ||
+    outcome === "EXISTING_APPOINTMENT" ||
     outcome === "STOPPED_AT_CHECKPOINT"
   ) return "SUCCESS";
   return outcome;

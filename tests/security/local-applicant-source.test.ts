@@ -4,7 +4,10 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { readLocalApplicants } from "../../src/security/local-applicant-source.js";
+import {
+  applicantTargets,
+  readLocalApplicants,
+} from "../../src/security/local-applicant-source.js";
 
 describe("readLocalApplicants", () => {
   it("reads and validates applicants directly from local JSON", async () => {
@@ -44,6 +47,57 @@ describe("readLocalApplicants", () => {
 
     await expect(readLocalApplicants(source)).rejects.toThrow(
       /applicant ids must be unique/i,
+    );
+  });
+
+  it("keeps the legacy province as one target that accepts any office", () => {
+    expect(applicantTargets(applicant("A"))).toEqual([{
+      province: "ASTURIAS",
+      acceptableOffices: [],
+    }]);
+  });
+
+  it("reads ordered province targets without inventing office names", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cita-applicant-targets-"));
+    const source = join(root, "applicant.local.json");
+    const { province: _province, ...withoutLegacyProvince } = applicant("A");
+    const configured = {
+      ...withoutLegacyProvince,
+      targets: [
+        { province: "Soria", offices: ["OFICINA 1", "OFICINA 2"] },
+        { province: "Burgos", offices: ["ANY"] },
+        { province: "Segovia", offices: [] },
+      ],
+    };
+    await writeFile(source, JSON.stringify({ applicants: [configured] }));
+
+    const vault = await readLocalApplicants(source);
+
+    expect(applicantTargets(vault.applicants[0]!)).toEqual([
+      { province: "Soria", acceptableOffices: ["OFICINA 1", "OFICINA 2"] },
+      { province: "Burgos", acceptableOffices: [] },
+      { province: "Segovia", acceptableOffices: [] },
+    ]);
+  });
+
+  it("rejects empty targets and ANY mixed with named offices", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cita-invalid-targets-"));
+    const source = join(root, "applicant.local.json");
+    await writeFile(source, JSON.stringify({
+      applicants: [{ ...applicant("A"), targets: [] }],
+    }));
+    await expect(readLocalApplicants(source)).rejects.toThrow(
+      /invalid applicant field: targets/i,
+    );
+
+    await writeFile(source, JSON.stringify({
+      applicants: [{
+        ...applicant("A"),
+        targets: [{ province: "Soria", offices: ["ANY", "OFICINA 1"] }],
+      }],
+    }));
+    await expect(readLocalApplicants(source)).rejects.toThrow(
+      /invalid applicant target offices/i,
     );
   });
 });

@@ -24,10 +24,6 @@ import {
   createBookingRun,
 } from "../../src/domain/index.js";
 import { SqliteLeaseRepository } from "../../src/lease/index.js";
-import type {
-  InteractionCheckpointState,
-  PersistedInteractionCheckpoint,
-} from "../../src/interaction/index.js";
 import {
   createTomaDeHuellasHandlers,
   findSemanticControl,
@@ -927,6 +923,99 @@ test("procedure handler resolves an unlabeled chained procedure group without a 
   await session.close();
 });
 
+test("office flow accepts a province information page before contact details", async ({
+  browser,
+}) => {
+  const record = bookingCase("case-office-information-contact");
+  record.acceptableOffices = [];
+  const runId = "run-office-information-contact";
+  const session = await createFreshRunContext(browser, {
+    caseId: record.caseId,
+    runId,
+  });
+  await session.browserContext.route("http://fixture.local/office-information/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const pages: Record<string, string> = {
+      "/office-information/office": `<main><h1>Selecciona Oficina</h1>
+        <label for="idSede">Oficina</label>
+        <select id="idSede" name="idSede"><option value="ANY">Cualquier oficina</option></select>
+        <input id="btnSiguiente" type="button" value="Siguiente"
+          onclick="location.href='/office-information/information'">
+      </main>`,
+      "/office-information/information": `<main><h1>Informacion</h1><form name="info">
+        <input id="btnSubmit" type="button" value="Aceptar"
+          onclick="location.href='/office-information/contact'">
+      </form></main>`,
+      "/office-information/contact": `<main><h1>Informacion complementaria</h1>
+        <label for="txtTelefonoCitado">Telefono</label><input id="txtTelefonoCitado">
+        <label for="emailUNO">Correo electronico</label><input id="emailUNO">
+        <input id="btnSiguiente" type="button" value="Siguiente">
+      </main>`,
+    };
+    await route.fulfill({
+      status: pages[path] === undefined ? 404 : 200,
+      contentType: "text/html; charset=utf-8",
+      body: pages[path] ?? "not found",
+    });
+  });
+  const page = await session.page();
+  await page.goto("http://fixture.local/office-information/office");
+  const adapter = new TomaDeHuellasAdapter({
+    session,
+    bookingCase: record,
+    finalSubmitDispatcher: {
+      binding: { caseId: record.caseId, runId },
+      dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
+        throw new Error("submit must not be reached");
+      },
+    },
+  });
+
+  await expect(adapter.run({ maxTransitions: 2 })).resolves.toMatchObject({
+    outcome: RunOutcome.FLOW_STALLED,
+    finalState: PageState.CONTACT,
+    lastMarker: "information-accepted",
+  });
+  expect(new URL(page.url()).pathname).toBe("/office-information/contact");
+  await session.close();
+});
+
+test("an existing-appointment notice pauses without clicking its accept button", async ({
+  browser,
+}) => {
+  const record = bookingCase("case-existing-appointment-notice");
+  const runId = "run-existing-appointment-notice";
+  const session = await createFreshRunContext(browser, {
+    caseId: record.caseId,
+    runId,
+  });
+  const page = await session.page();
+  await page.setContent(`<main><h1>Información</h1>
+    <p>Lo sentimos, pero tienes citas en vigor para este trámite.
+      Tendrás que anular previamente dicha cita para poder solicitar una nueva.</p>
+    <input id="btnSubmit" type="button" value="Aceptar"
+      onclick="document.body.dataset.clicked='yes'">
+  </main>`);
+  const adapter = new TomaDeHuellasAdapter({
+    session,
+    bookingCase: record,
+    finalSubmitDispatcher: {
+      binding: { caseId: record.caseId, runId },
+      dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
+        throw new Error("submit must not be reached");
+      },
+    },
+  });
+
+  await expect(adapter.run({ maxTransitions: 2 })).resolves.toMatchObject({
+    outcome: RunOutcome.ACTION_REQUIRED,
+    finalState: PageState.INFORMATION,
+    reason: "EXISTING_APPOINTMENT_DETECTED",
+  });
+  expect(await page.locator("body").getAttribute("data-clicked")).toBeNull();
+  await session.close();
+});
+
 test("deadline, dwell and no-progress guards all invoke the durable stall transition", async ({
   browser,
 }) => {
@@ -1171,93 +1260,31 @@ test("adapter DOM provider factories observe only the current page in the run co
   await session.close();
 });
 
-test("interaction completion is verified and continues on the same Page and BrowserContext", async ({
+test("automatic verification continues on the same Page and BrowserContext", async ({
   browser,
 }) => {
-  const record = bookingCase("case-interaction-page");
+  const record = bookingCase("case-automatic-verification-page");
+  const runId = "run-automatic-verification-page";
   const session = await createFreshRunContext(browser, {
     caseId: record.caseId,
-    runId: "run-interaction-page",
+    runId,
   });
   const page = await session.page();
-  await page.setContent("<main><h1>VerificaciÃ³n humana</h1><p>Complete el CAPTCHA</p></main>");
-  let checkpointState: InteractionCheckpointState = "WAITING";
-  let beginInteractionCalls = 0;
+  await page.setContent("<main><h1>Verificaci?n humana</h1><p>Complete el CAPTCHA</p></main>");
   let verificationCalls = 0;
-  const checkpoint: PersistedInteractionCheckpoint = {
-    checkpointId: "checkpoint-page",
-    runId: "run-interaction-page",
-    workerId: "worker-page",
-    leaseVersion: 1,
-    deadlineAt: "2026-07-20T10:05:00.000Z",
-    pageState: PageState.INTERACTION_GATE,
-    state: "WAITING",
-    fingerprint: `sha256:${"a".repeat(64)}`,
-  };
   const adapter = new TomaDeHuellasAdapter({
     session,
     bookingCase: record,
     finalSubmitDispatcher: {
-      binding: { caseId: record.caseId, runId: "run-interaction-page" },
+      binding: { caseId: record.caseId, runId },
       dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
         throw new Error("submit must not be reached");
-      },
-    },
-    interactionProvider: {
-      kind: "PRODUCTION",
-      wait: async (observed, options) => {
-        expect(options).toEqual({ live: true });
-        expect(observed).toMatchObject({
-          checkpointId: checkpoint.checkpointId,
-          runId: "run-interaction-page",
-          workerId: "worker-page",
-        });
-        expect(await session.page()).toBe(page);
-        expect(session.browserContext.pages()).toEqual([page]);
-        await page.setContent("<main><h1>No hay citas disponibles</h1></main>");
-        checkpointState = "COMPLETED";
-        return "COMPLETED";
       },
     },
     verification: async (observedPage) => {
       expect(observedPage).toBe(page);
       verificationCalls += 1;
-    },
-    durability: {
-      now: () => Date.parse("2026-07-20T10:00:00.000Z"),
-      heartbeat: async () => undefined,
-      checkpoint: async () => undefined,
-      captureErrorEvidence: async () => null,
-      transitionError: async () => ({
-        outcome: RunOutcome.VALIDATION_ERROR,
-        finalState: PageState.SITE_ERROR,
-        transitions: 0,
-        lastMarker: null,
-      }),
-      beginInteraction: async (input) => {
-        beginInteractionCalls += 1;
-        return {
-          ...checkpoint,
-          fingerprint: input.fingerprint,
-          deadlineAt: input.deadlineAt,
-        };
-      },
-      interactionCheckpointState: async () => checkpointState,
-      settleInteraction: async () => undefined,
-      transitionAdapterActionRequired: async (input) => ({
-        outcome: RunOutcome.ACTION_REQUIRED,
-        finalState: input.finalState,
-        transitions: input.transitions,
-        lastMarker: input.lastMarker,
-        reason: input.reason,
-      }),
-      transitionFlowStalled: async (input) => ({
-        outcome: RunOutcome.FLOW_STALLED,
-        finalState: input.finalState,
-        transitions: input.transitions,
-        lastMarker: input.lastMarker,
-        reason: input.reason,
-      }),
+      await page.setContent("<main><h1>No hay citas disponibles</h1></main>");
     },
   });
 
@@ -1265,14 +1292,12 @@ test("interaction completion is verified and continues on the same Page and Brow
     outcome: RunOutcome.RETRY_SCHEDULED,
     finalState: PageState.NO_SLOTS,
   });
-  expect(checkpointState).toBe("COMPLETED");
-  expect(beginInteractionCalls).toBe(1);
   expect(verificationCalls).toBe(1);
   expect(session.browserContext.pages()).toEqual([page]);
   await session.close();
 });
 
-test("a slot page selects the earliest appointment before verification capture", async ({
+test("a slot page selects the earliest appointment before automatic verification", async ({
   browser,
 }) => {
   const record = bookingCase("case-slot-verification");
@@ -1287,49 +1312,18 @@ test("a slot page selects the earliest appointment before verification capture",
       <h1>Elija una de las siguientes citas</h1>
       <fieldset>
         <legend>Citas disponibles</legend>
-        <article>
-          <p>Dia: 17/09/2026</p><p>Hora: 09:45</p>
-          <input id="cita-2" name="rdbCita" type="radio" value="SLOT-2">
-        </article>
-        <article>
-          <p>Dia: 16/09/2026</p><p>Hora: 10:45</p>
-          <input id="cita-1" name="rdbCita" type="radio" value="SLOT-1">
-        </article>
-        <article>
-          <p>Dia: 18/09/2026</p><p>Hora: 09:30</p>
-          <input id="cita-3" name="rdbCita" type="radio" value="SLOT-3">
-        </article>
+        <article><p>Dia: 17/09/2026</p><p>Hora: 09:45</p>
+          <input id="cita-2" name="rdbCita" type="radio" value="SLOT-2"></article>
+        <article><p>Dia: 16/09/2026</p><p>Hora: 10:45</p>
+          <input id="cita-1" name="rdbCita" type="radio" value="SLOT-1"></article>
+        <article><p>Dia: 18/09/2026</p><p>Hora: 09:30</p>
+          <input id="cita-3" name="rdbCita" type="radio" value="SLOT-3"></article>
       </fieldset>
       <p>Complete el CAPTCHA</p>
       <input id="captcha" name="txtCaptcha">
       <input id="btnSiguiente" type="button" value="Siguiente">
     </main>
   `);
-  const settled: string[] = [];
-  const durability: AdapterDurabilityRuntime = {
-    now: () => Date.parse("2026-07-20T10:00:00.000Z"),
-    heartbeat: async () => undefined,
-    checkpoint: async () => undefined,
-    captureErrorEvidence: async () => null,
-    transitionError: async () => {
-      throw new Error("unexpected error transition");
-    },
-    beginInteraction: async (input) => ({
-      ...input,
-      runId,
-      workerId: "worker-slot-verification",
-      leaseVersion: 1,
-      state: "WAITING",
-    }),
-    interactionCheckpointState: async () => "WAITING",
-    settleInteraction: async (_checkpoint, result) => {
-      settled.push(result);
-    },
-    transitionAdapterActionRequired: async (input) => ({
-      outcome: RunOutcome.ACTION_REQUIRED,
-      ...input,
-    }),
-  };
   const adapter = new TomaDeHuellasAdapter({
     session,
     bookingCase: record,
@@ -1339,28 +1333,19 @@ test("a slot page selects the earliest appointment before verification capture",
         throw new Error("submit must not be reached");
       },
     },
-    durability,
-    interactionProvider: {
-      kind: "PRODUCTION",
-      wait: async () => {
-        expect(await page.locator("#cita-1").isChecked()).toBe(true);
-        expect(await page.locator("#cita-2").isChecked()).toBe(false);
-        expect(await page.locator("#cita-3").isChecked()).toBe(false);
-        return "TIMEOUT";
-      },
-    },
     verification: async () => {
       expect(await page.locator("#cita-1").isChecked()).toBe(true);
+      expect(await page.locator("#cita-2").isChecked()).toBe(false);
+      expect(await page.locator("#cita-3").isChecked()).toBe(false);
+      await page.setContent("<main><h1>No hay citas disponibles</h1></main>");
     },
   });
 
   await expect(adapter.run({ maxTransitions: 2 })).resolves.toMatchObject({
-    outcome: RunOutcome.ACTION_REQUIRED,
-    finalState: PageState.INTERACTION_GATE,
-    reason: "INTERACTION_TIMEOUT",
+    outcome: RunOutcome.RETRY_SCHEDULED,
+    finalState: PageState.NO_SLOTS,
   });
   expect(session.selectedSlot).toBe("selected-in-this-run");
-  expect(settled).toEqual(["TIMEOUT"]);
   await session.close();
 });
 
@@ -1405,7 +1390,7 @@ test("dry availability checks stop at an interaction gate without selecting a sl
   await session.close();
 });
 
-test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and RECEIPT on the same page", async ({
+test("CONTACT automatic verification continues through SLOT, REVIEW, CONFIRMED and RECEIPT on the same page", async ({
   browser,
 }) => {
   const record = bookingCase("case-post-interaction-handlers");
@@ -1535,7 +1520,6 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
   const page = await session.page();
   await page.goto("http://fixture.local/post-captcha/contact");
 
-  let checkpointState: InteractionCheckpointState = "WAITING";
   let prepareReviewCalls = 0;
   let finalSubmitCalls = 0;
   let committedLocator: string | null = null;
@@ -1563,30 +1547,16 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
       transitions: 0,
       lastMarker: null,
     }),
-    beginInteraction: async (input) => ({
-      ...input,
-      runId,
-      workerId: "worker-post-interaction-handlers",
-      leaseVersion: 1,
-      state: "WAITING",
-    }),
-    interactionCheckpointState: async () => checkpointState,
-    settleInteraction: async () => undefined,
   };
   const adapter = new TomaDeHuellasAdapter({
     session,
     bookingCase: record,
     finalSubmitDispatcher: dispatcher,
     durability,
-    interactionProvider: {
-      kind: "PRODUCTION",
-      wait: async () => {
-        expect(await session.page()).toBe(page);
-        expect(session.browserContext.pages()).toEqual([page]);
-        await page.goto("http://fixture.local/post-captcha/slot");
-        checkpointState = "COMPLETED";
-        return "COMPLETED";
-      },
+    verification: async () => {
+      expect(await session.page()).toBe(page);
+      expect(session.browserContext.pages()).toEqual([page]);
+      await page.goto("http://fixture.local/post-captcha/slot");
     },
     confirmationProvider: createDomConfirmationProvider({
       metadata: () => ({
@@ -1636,97 +1606,18 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
   await session.close();
 });
 
-test("a forged COMPLETED result cannot leave an unconsumed interaction checkpoint", async ({
+test("an uncleared CAPTCHA stops after automatic verification without waiting for an external event", async ({
   browser,
 }) => {
-  const record = bookingCase("case-forged-interaction");
-  const session = await createFreshRunContext(browser, {
-    caseId: record.caseId,
-    runId: "run-forged-interaction",
-  });
-  const page = await session.page();
-  await page.setContent("<main><p>Complete el CAPTCHA</p></main>");
-  let durableFailure: string | null = null;
-  const checkpoint: PersistedInteractionCheckpoint = {
-    checkpointId: "checkpoint-forged",
-    runId: "run-forged-interaction",
-    workerId: "worker-forged",
-    leaseVersion: 1,
-    deadlineAt: "2026-07-20T10:05:00.000Z",
-    pageState: PageState.INTERACTION_GATE,
-    state: "WAITING",
-    fingerprint: `sha256:${"b".repeat(64)}`,
-  };
-  const adapter = new TomaDeHuellasAdapter({
-    session,
-    bookingCase: record,
-    finalSubmitDispatcher: {
-      binding: { caseId: record.caseId, runId: "run-forged-interaction" },
-      dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
-        throw new Error("submit must not be reached");
-      },
-    },
-    interactionProvider: {
-      kind: "PRODUCTION",
-      wait: async () => "COMPLETED",
-    },
-    durability: {
-      now: () => Date.parse("2026-07-20T10:00:00.000Z"),
-      heartbeat: async () => undefined,
-      checkpoint: async () => undefined,
-      captureErrorEvidence: async () => null,
-      transitionError: async () => {
-        throw new Error("unexpected error transition");
-      },
-      beginInteraction: async (input) => ({
-        ...checkpoint,
-        fingerprint: input.fingerprint,
-        deadlineAt: input.deadlineAt,
-      }),
-      interactionCheckpointState: async () => "WAITING",
-      settleInteraction: async () => undefined,
-      transitionAdapterActionRequired: async (input) => {
-        durableFailure = input.reason;
-        return {
-          outcome: RunOutcome.ACTION_REQUIRED,
-          finalState: input.finalState,
-          transitions: input.transitions,
-          lastMarker: input.lastMarker,
-          reason: input.reason,
-        };
-      },
-      transitionFlowStalled: async (input) => ({
-        outcome: RunOutcome.FLOW_STALLED,
-        finalState: input.finalState,
-        transitions: input.transitions,
-        lastMarker: input.lastMarker,
-        reason: input.reason,
-      }),
-    },
-  });
-
-  await expect(adapter.run({ maxTransitions: 2 })).resolves.toMatchObject({
-    outcome: RunOutcome.ACTION_REQUIRED,
-    finalState: PageState.INTERACTION_GATE,
-    reason: "INTERACTION_COMPLETION_UNVERIFIED",
-  });
-  expect(durableFailure).toBe("INTERACTION_COMPLETION_UNVERIFIED");
-  await session.close();
-});
-
-test("interaction provider failure is durably cancelled with zero submit", async ({
-  browser,
-}) => {
-  const record = bookingCase("case-interaction-provider-failure");
-  const runId = "run-interaction-provider-failure";
+  const record = bookingCase("case-automatic-verification-not-cleared");
+  const runId = "run-automatic-verification-not-cleared";
   const session = await createFreshRunContext(browser, {
     caseId: record.caseId,
     runId,
   });
   const page = await session.page();
   await page.setContent("<main><p>Complete el CAPTCHA</p></main>");
-  const settled: string[] = [];
-  const durableReasons: string[] = [];
+  let externalWaitCalls = 0;
   const adapter = new TomaDeHuellasAdapter({
     session,
     bookingCase: record,
@@ -1736,47 +1627,22 @@ test("interaction provider failure is durably cancelled with zero submit", async
         throw new Error("submit must not be reached");
       },
     },
+    verification: async () => undefined,
     interactionProvider: {
       kind: "PRODUCTION",
       wait: async () => {
-        throw new Error("provider unavailable");
-      },
-    },
-    durability: {
-      now: () => Date.parse("2026-07-20T10:00:00.000Z"),
-      heartbeat: async () => undefined,
-      checkpoint: async () => undefined,
-      captureErrorEvidence: async () => null,
-      transitionError: async () => {
-        throw new Error("unexpected error transition");
-      },
-      beginInteraction: async (input) => ({
-        runId,
-        workerId: "worker-interaction-provider-failure",
-        leaseVersion: 1,
-        checkpointId: input.checkpointId,
-        deadlineAt: input.deadlineAt,
-        pageState: input.pageState,
-        state: "WAITING",
-        fingerprint: input.fingerprint,
-      }),
-      interactionCheckpointState: async () => "WAITING",
-      settleInteraction: async (_checkpoint, result) => {
-        settled.push(result);
-      },
-      transitionAdapterActionRequired: async (input) => {
-        durableReasons.push(input.reason);
-        return { outcome: RunOutcome.ACTION_REQUIRED, ...input };
+        externalWaitCalls += 1;
+        return "COMPLETED";
       },
     },
   });
 
   await expect(adapter.run({ maxTransitions: 2 })).resolves.toMatchObject({
     outcome: RunOutcome.ACTION_REQUIRED,
-    reason: "INTERACTION_PROVIDER_FAILED",
+    finalState: PageState.INTERACTION_GATE,
+    reason: "INTERACTION_GATE_NOT_CLEARED",
   });
-  expect(settled).toEqual(["CANCELLED"]);
-  expect(durableReasons).toEqual(["INTERACTION_PROVIDER_FAILED"]);
+  expect(externalWaitCalls).toBe(0);
   await session.close();
 });
 

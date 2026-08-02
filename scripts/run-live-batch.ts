@@ -9,6 +9,7 @@ import {
   FatalBatchAttemptError,
   LiveBatchCoordinator,
   acquireBatchRunLock,
+  findBoundBatchApplicantCheckpoint,
   type BatchAttemptResult,
 } from "../src/batch/index.js";
 import {
@@ -28,6 +29,7 @@ import {
   limitStartCases,
   retainStartCaseScope,
   createRunUntilBatchPolicy,
+  advanceLiveTarget,
   type LiveCaseConfig,
   type LiveRunConfig,
   type RunUntilCheckpoint,
@@ -60,8 +62,14 @@ interface BatchApplicantRecord {
   readonly id: string;
   readonly applicantFingerprint: string;
   readonly checkpointBinding: string;
-  readonly caseId: string;
-  readonly interactionEventUri: string;
+  readonly targets: readonly {
+    readonly caseId: string;
+    readonly interactionEventUri: string;
+    readonly targetIndex: number;
+  }[];
+  targetIndex: number;
+  readonly targetCount: number;
+  readonly targetEligibleAt: number[];
   readonly nextEligibleAt?: number;
   readonly queueSequence?: number;
   readonly confirmationPending?: boolean;
@@ -291,14 +299,50 @@ async function runBatch(): Promise<void> {
     process.once("SIGTERM", stop);
     try {
       const applicants: BatchApplicantRecord[] = [];
+      const casesByApplicant = new Map<string, LiveCaseConfig[]>();
       for (const item of enabledCases) {
-        const checkpointBinding = batchApplicantCheckpointBinding(item);
-        applicants.push({
-          id: item.applicantId,
-          applicantFingerprint: item.applicantFingerprint,
+        const grouped = casesByApplicant.get(item.applicantId) ?? [];
+        grouped.push(item);
+        casesByApplicant.set(item.applicantId, grouped);
+      }
+      for (const [applicantId, applicantCases] of casesByApplicant) {
+        const orderedCases = [...applicantCases].sort((left, right) =>
+          (left.targetIndex ?? 0) - (right.targetIndex ?? 0)
+        );
+        const first = orderedCases[0]!;
+        const checkpointBinding = batchApplicantCheckpointBinding(orderedCases);
+        const restored = findBoundBatchApplicantCheckpoint(
+          restoredBatchState,
+          applicantId,
           checkpointBinding,
-          caseId: item.caseId,
-          interactionEventUri: item.interactionEventUri,
+        );
+        const targetIndex = restored?.targetIndex !== undefined &&
+            restored.targetIndex < orderedCases.length
+          ? restored.targetIndex
+          : 0;
+        const targetEligibleAt = restored?.targetEligibleAt !== undefined &&
+            restored.targetEligibleAt.length === orderedCases.length
+          ? [...restored.targetEligibleAt]
+          : orderedCases.map(() => 0);
+        applicants.push({
+          id: applicantId,
+          applicantFingerprint: first.applicantFingerprint,
+          checkpointBinding,
+          targets: orderedCases.map((item, index) => ({
+            caseId: item.caseId,
+            interactionEventUri: item.interactionEventUri,
+            targetIndex: item.targetIndex ?? index,
+          })),
+          targetIndex,
+          targetCount: orderedCases.length,
+          targetEligibleAt,
+          ...(restored === undefined
+            ? {}
+            : {
+                nextEligibleAt: restored.nextEligibleAt,
+                queueSequence: restored.sequence,
+                confirmationPending: restored.confirmationPending,
+              }),
         });
       }
 
@@ -318,16 +362,19 @@ async function runBatch(): Promise<void> {
           if (result.outcome === "STOPPED_AT_CHECKPOINT") {
             abort.abort("run-until stop completed");
           }
-          return result;
+          const now = Date.now();
+          return advanceLiveTarget(
+            applicant,
+            result,
+            now,
+            now + settings.cycleDelaySeconds * 1_000,
+          );
         },
         disableApplicant: runPolicy.disableConfirmedApplicant
           ? ({ id, applicantFingerprint }) =>
             applicantStatusStore.disable(id, applicantFingerprint)
           : async () => undefined,
-        checkpoint: (checkpoint) => batchStateStore.save({
-          applicants: [],
-          routes: checkpoint.routes,
-        }),
+        checkpoint: (checkpoint) => batchStateStore.save(checkpoint),
         event: (event) => reporter.batchEvent(event),
       });
 
@@ -429,6 +476,8 @@ async function runOne(
     readonly scheduleStore: SqliteScheduleStore;
   },
 ): Promise<BatchAttemptResult> {
+  const target = applicant.targets[applicant.targetIndex];
+  if (target === undefined) throw new FatalBatchAttemptError("INVALID_TARGET_INDEX");
   const runner = createPreparedLiveCaseRunner({
     executor: { run: main },
     runtime: { create: createDefaultProductionRuntime },
@@ -443,8 +492,8 @@ async function runOne(
   try {
     const result = await runner.run({
       preparedCase: {
-        caseId: applicant.caseId,
-        interactionEventUri: applicant.interactionEventUri,
+        caseId: target.caseId,
+        interactionEventUri: target.interactionEventUri,
         bookingCaseUri: dependencies.rawConfig.bookingCaseUri,
         bookingCaseKeyPath: dependencies.rawConfig.bookingCaseKeyPath,
         bookingKey: dependencies.bookingKey,
@@ -453,7 +502,7 @@ async function runOne(
       route: routeLease.route,
       signal,
       drainBeforeRun: false,
-      waitForActionRequiredOperatorStop: true,
+      waitForActionRequiredOperatorStop: false,
       ...(runUntil === null ? {} : { runUntil }),
       inspectionHoldMs: batchInspectionHoldMs,
       writeNavigationLine: (line) => reporter.structuredLine(line),
@@ -510,11 +559,11 @@ function writeBatchComplete(value: {
   reporter.complete(value);
 }
 
-function batchApplicantCheckpointBinding(item: LiveCaseConfig): string {
+function batchApplicantCheckpointBinding(items: readonly LiveCaseConfig[]): string {
   return `sha256:${createHash("sha256")
-    .update(item.caseId, "utf8")
+    .update(items.map((item) => `${item.targetIndex ?? 0}:${item.caseId}`).join("\0"), "utf8")
     .update("\0")
-    .update(item.applicantFingerprint, "utf8")
+    .update(items[0]?.applicantFingerprint ?? "", "utf8")
     .digest("hex")}`;
 }
 

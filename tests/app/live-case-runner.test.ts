@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import { createPreparedLiveCaseRunner } from "../../src/app/live-case-runner.js";
-import { PageState, type BookingCase } from "../../src/domain/index.js";
+import { ErrorKind, PageState, type BookingCase } from "../../src/domain/index.js";
 
 describe("prepared live case runner", () => {
   it.each([
@@ -432,6 +432,51 @@ describe("prepared live case runner", () => {
     })).resolves.toMatchObject({ outcome: "OTHER_FAILURE" });
 
     expect(publish).toHaveBeenCalledWith({ kind: "LOAD_FAILED" });
+  });
+
+  it("maps an existing appointment to a paused batch result", async () => {
+    const publish = vi.fn();
+    const readRunErrorKind = vi.fn(async () => ErrorKind.EXISTING_APPOINTMENT);
+    const runner = createPreparedLiveCaseRunner({
+      executor: {
+        run: vi.fn(async (options) => {
+          await options.runtimeFactory?.({
+            environment: options.environment ?? {},
+            workspaceRoot: "C:\\workspace",
+          });
+          options.writeLine?.(JSON.stringify({
+            phase: "PRODUCTION_RUN",
+            reason: "EXISTING_APPOINTMENT_DETECTED",
+            runId: "run-existing-appointment",
+          }));
+          return 0;
+        }),
+      },
+      runtime: {
+        create: vi.fn(async () => ({
+          run: vi.fn(),
+          close: vi.fn(async () => undefined),
+        })),
+      },
+      repositories: {
+        readCase: vi.fn(async () => ({ caseId: "case-a" } as BookingCase)),
+        readRunErrorKind,
+        hasCompletedReceipt: vi.fn(async () => false),
+      },
+      notifications: {
+        publish,
+        observe: vi.fn(async () => undefined),
+        flush: vi.fn(async () => undefined),
+        drainBooked: vi.fn(async () => undefined),
+      },
+    });
+
+    await expect(runner.run({
+      preparedCase: preparedCaseFixture(),
+    })).resolves.toMatchObject({ outcome: "EXISTING_APPOINTMENT" });
+
+    expect(readRunErrorKind).toHaveBeenCalledWith("run-existing-appointment");
+    expect(publish).toHaveBeenCalledWith({ kind: "TICK" });
   });
 });
 

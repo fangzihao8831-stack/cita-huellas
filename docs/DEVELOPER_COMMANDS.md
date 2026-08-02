@@ -120,6 +120,20 @@ npx playwright install chromium
 | `province` | 目标省份，程序会按每位候选人自己的配置进入对应省份。 |
 | `procedure` | 要办理的事项，建议使用下表里的简短代码。 |
 
+如果一个申请人需要按顺序尝试多个省份，可以增加 `targets`：
+
+```json
+"targets": [
+  { "province": "Soria", "offices": [] },
+  { "province": "Burgos", "offices": ["ANY"] }
+]
+```
+
+- 没有 `targets`：继续使用原来的 `province`，接受该省任意 Oficina。
+- 有 `targets`：严格按数组顺序尝试，同一申请人的不同目标不会同时运行。
+- `offices` 为空或只有 `"ANY"`：接受该省任意 Oficina。
+- 填写具体 Oficina 名称：只接受列出的 Oficina。名称必须来自实际采集结果；程序不会猜测或预填名称。
+
 可以同时把多个申请人的 `enabled` 设为 `true`。程序会按照
 `network.local.json` 中的 `threads` 数量并发运行，其余申请人公平排队。
 同一个申请人不会同时出现在两个浏览器里。
@@ -271,7 +285,6 @@ cita-姓名-预约代码.pdf
 |---|---|---|
 | `npm start` | 打开终端中文菜单，并由同一执行层按所选终点和处理范围运行。 | 取决于菜单选择 |
 | `npm run status:live` | 查看正式任务状态、下次运行时间、提交次数和排队数量。 | 不会 |
-| `npm run complete:interaction` | 为最新的等待中 verification 检查点写入“已经完成”事件。 | 本指令本身不会 |
 | 菜单“取消预约” | 自动读取最新已确认预约，完整进入 `Anular Cita`，点击最终确认，并检查网页显示预约已取消。 | **会取消** |
 
 ### 网络和验证设置
@@ -304,7 +317,6 @@ verification 图片时都会重新读取这个文件，所以正在运行的持�
 | `npm run test:e2e` | 运行 Playwright 端到端测试。 |
 | `npm run test:offline` | 依次运行类型检查、单元测试和端到端测试。 |
 | `npm run build` | 将 TypeScript 编译到 `dist/`。 |
-| `npm run scan:sensitive` | 检查代码和报告中是否误写入本地申请人敏感信息。 |
 
 ## `network:setup` 参数
 
@@ -392,8 +404,8 @@ http://username:password@host:port
 ## 统一执行层（开发/内部）
 
 菜单中的“开始运行”会让统一执行层读取当前 `applicant.local.json` 和 `network.local.json`，自动建立本次工作池、
-候选人队列和线路池。每次启动都会按当前 JSON 建立新队列，不恢复上次的浏览器页面、验证码、
-输入内容、worker 占用、候选人排队顺序或普通重试等待。
+候选人队列和线路池。每次启动都会按当前 JSON 建立队列；不会恢复上次的浏览器页面、验证码、输入内容或 worker 占用。
+会恢复申请人的排队顺序、当前省份目标和每个省份目标的等待时间，避免重启后过早重试。
 已经提交的预约、预约代码、PDF 恢复记录和成功后的 `enabled: false` 会保留，防止重复预约或丢失结果。
 网站限流冷却和已经确认失效的代理也会保留到到期或配置变化，因为重启程序不会让网站解除限制。
 确认后停用申请人时，会先写可恢复事务记录，再原子更新 `applicant.local.json`；进程在中间退出时，

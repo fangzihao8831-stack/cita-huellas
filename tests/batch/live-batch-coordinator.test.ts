@@ -148,6 +148,34 @@ describe("LiveBatchCoordinator", () => {
     expect(disabled.sort()).toEqual(["A", "B"]);
   });
 
+  it("pauses an applicant that already has an appointment without retrying or disabling it", async () => {
+    const routePool = pool(1);
+    const runAttempt = vi.fn(async () => ({
+      outcome: "EXISTING_APPOINTMENT" as const,
+    }));
+    const disableApplicant = vi.fn(async () => undefined);
+
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool,
+      runAttempt,
+      disableApplicant,
+    }).run([{ id: "A" }]);
+
+    expect(result).toMatchObject({
+      stopped: false,
+      confirmedApplicantIds: [],
+      remainingApplicantIds: ["A"],
+    });
+    expect(runAttempt).toHaveBeenCalledOnce();
+    expect(disableApplicant).not.toHaveBeenCalled();
+    expect(routePool.snapshot()[0]).toMatchObject({
+      state: "AVAILABLE",
+      failureCount: 0,
+    });
+  });
+
 
   it("disables only the confirmed applicant and continues the remaining queue", async () => {
     const disabled: string[] = [];
@@ -231,6 +259,41 @@ describe("LiveBatchCoordinator", () => {
       { id: "B", nextEligibleAt: 1_000, queueSequence: 3 },
     ], controller.signal);
     expect(order).toEqual(["B"]);
+  });
+
+  it("saves the current province target and its cooldown when stopped", async () => {
+    const controller = new AbortController();
+    const checkpoints: Array<{
+      applicants: readonly {
+        targetIndex?: number;
+        targetEligibleAt?: readonly number[];
+        nextEligibleAt: number;
+      }[];
+    }> = [];
+    const applicant = {
+      id: "A",
+      targetIndex: 0,
+      targetEligibleAt: [0, 0],
+    };
+    await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool: pool(1),
+      runAttempt: async (current) => {
+        current.targetIndex = 1;
+        (current.targetEligibleAt as number[])[1] = 9_000;
+        controller.abort();
+        return { outcome: "NO_SLOTS", nextEligibleAt: 9_000 };
+      },
+      disableApplicant: async () => undefined,
+      checkpoint: async (checkpoint) => { checkpoints.push(checkpoint); },
+    }).run([applicant], controller.signal);
+
+    expect(checkpoints.at(-1)?.applicants[0]).toMatchObject({
+      targetIndex: 1,
+      targetEligibleAt: [0, 9_000],
+      nextEligibleAt: 9_000,
+    });
   });
 
   it("aborts peer attempts and returns a fatal configuration error", async () => {

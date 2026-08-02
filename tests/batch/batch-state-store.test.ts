@@ -46,6 +46,8 @@ describe("BatchStateStore", () => {
       applicants: [{
         id: "A", enabled: true, leased: false,
         nextEligibleAt: 123, sequence: 4, confirmationPending: true,
+        targetIndex: 2,
+        targetEligibleAt: [1, 2, 3],
       }],
       routes: [{
         id: "PROXY_1", fingerprint: "abc", kind: "PROXY" as const,

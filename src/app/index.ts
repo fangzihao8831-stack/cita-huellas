@@ -12,6 +12,7 @@ export * from "./live-batch-settings.js";
 export * from "./live-batch-reporter.js";
 export * from "./run-until-batch-policy.js";
 export * from "./start-case-limit.js";
+export * from "./live-target-cycle.js";
 export {
   parseRunUntilCheckpoint,
   RUN_UNTIL_CHECKPOINTS,

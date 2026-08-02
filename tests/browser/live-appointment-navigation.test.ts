@@ -89,6 +89,19 @@ async function freshSession(
   return bindFreshRunContext(context, { caseId: record.caseId, runId });
 }
 
+async function receiptPdf(locator: string): Promise<Buffer> {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.setContent(`<!doctype html><html><body>
+      <h1>Justificante de cita</h1><p>Nº de justificante: ${locator}</p>
+    </body></html>`);
+    return await page.pdf();
+  } finally {
+    await context.close();
+  }
+}
+
 function appointmentRecord(locator: string): string {
   return `
     <section data-appointment-record>
@@ -628,7 +641,10 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
       }
       if (path === "/information") {
         selectedOffice = url.searchParams.get("office");
-        response.end(`<main><h1>Informacion</h1><button onclick="location.href='/identity'">Entrar</button></main>`);
+        response.end(`<main><h1>Informacion</h1><form name="info">
+          <input id="btnSubmit" type="button" value="Aceptar"
+            onclick="location.href='/identity'">
+        </form></main>`);
         return;
       }
       if (path === "/identity") {
@@ -1431,8 +1447,17 @@ describe("receipt browser fetch", () => {
     }
   });
 
-  it("prints the confirmed receipt page when the real receipt controls have no GET target", async () => {
-    const server = await localServer((_request, response) => {
+  it("reads the real PDF main response from the receipt popup and closes it", async () => {
+    const pdf = await receiptPdf("FIXTURE-LOCATOR-1");
+    let pdfRequests = 0;
+    const server = await localServer((request, response) => {
+      if (request.url === "/receipt.pdf") {
+        pdfRequests += 1;
+        response.setHeader("content-type", "application/pdf");
+        response.setHeader("content-length", String(pdf.length));
+        response.end(pdf);
+        return;
+      }
       response.setHeader("content-type", "text/html; charset=utf-8");
       response.end(`<!doctype html>
         <html lang="es"><body><main>
@@ -1441,7 +1466,8 @@ describe("receipt browser fetch", () => {
           <table class="fld mf-nocompl--container"><tbody><tr><td>
             N\u00ba de Justificante de cita: FIXTURE-LOCATOR-1
           </td></tr></tbody></table>
-          <input id="btnImprimir" type="button" value="Imprimir">
+          <input id="btnImprimir" type="button" value="Imprimir"
+            onclick="window.open('/receipt.pdf', '_blank')">
         </main></body></html>`);
     });
     const record = confirmedCase();
@@ -1449,10 +1475,6 @@ describe("receipt browser fetch", () => {
     try {
       const page = await session.page();
       await page.goto(`${server.origin}/confirmed`);
-      const printPage = page.pdf.bind(page);
-      const pdf = vi.spyOn(page, "pdf").mockImplementation(
-        (options) => printPage(options),
-      );
       const receipt = await navigator(`${server.origin}/entry`).fetchReceipt({
         session,
         bookingCase: record,
@@ -1461,53 +1483,190 @@ describe("receipt browser fetch", () => {
         maxBytes: 512 * 1_024,
       });
 
-      expect(receipt.subarray(0, 5).toString("ascii")).toBe("%PDF-");
-      expect(receipt.length).toBeLessThanOrEqual(512 * 1_024);
-      expect(pdf).toHaveBeenCalledOnce();
-      expect(pdf).toHaveBeenCalledWith({
-        printBackground: true,
-        preferCSSPageSize: true,
-      });
+      expect(receipt).toEqual(pdf);
+      // Chrome's built-in PDF viewer does not expose response.body(). The
+      // observed same-origin GET is replayed as a browser download so the
+      // stream can be size-limited while it is read.
+      expect(pdfRequests).toBe(2);
+      expect(page.context().pages()).toEqual([page]);
     } finally {
       await session.close();
       await server.close();
     }
   });
 
-  it("validates printed receipt size and confirmed locator", async () => {
+  it("clicks the unique download control in an HTML popup and reads the download", async () => {
+    const pdf = await receiptPdf("FIXTURE-LOCATOR-1");
+    let downloadRequests = 0;
     const server = await localServer((request, response) => {
+      if (request.url === "/receipt.pdf") {
+        downloadRequests += 1;
+        response.setHeader("content-type", "application/pdf");
+        response.setHeader("content-disposition", "attachment; filename=justificante.pdf");
+        response.setHeader("content-length", String(pdf.length));
+        response.end(pdf);
+        return;
+      }
       response.setHeader("content-type", "text/html; charset=utf-8");
+      if (request.url === "/receipt-window") {
+        response.end(`<!doctype html><html lang="es"><body><main>
+          <h1>Descargar justificante</h1>
+          <button type="button" onclick="location.href='/receipt.pdf'">
+            Descargar justificante
+          </button>
+        </main></body></html>`);
+        return;
+      }
       response.end(`<!doctype html>
         <html lang="es"><body><main>
           <h3>CITA CONFIRMADA</h3>
           <a id="descargarCodigo"></a>
           <table class="fld mf-nocompl--container"><tbody><tr><td>
-            N\u00ba de Justificante de cita:
-            ${request.url === "/wrong" ? "OTHER-LOCATOR" : "FIXTURE-LOCATOR-1"}
+            N\u00ba de Justificante de cita: FIXTURE-LOCATOR-1
           </td></tr></tbody></table>
-          <input id="btnImprimir" type="button" value="Imprimir">
+          <input id="btnImprimir" type="button" value="Imprimir"
+            onclick="window.open('/receipt-window', '_blank')">
         </main></body></html>`);
     });
     const record = confirmedCase();
     const session = await freshSession(record);
-    const subject = navigator(`${server.origin}/entry`);
     try {
-      await (await session.page()).goto(`${server.origin}/confirmed`);
-      await expect(subject.fetchReceipt({
+      const page = await session.page();
+      await page.goto(`${server.origin}/confirmed`);
+      await expect(navigator(`${server.origin}/entry`).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+        maxBytes: 512 * 1_024,
+      })).resolves.toEqual(pdf);
+      expect(downloadRequests).toBe(1);
+      expect(page.context().pages()).toEqual([page]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("stops an HTML-popup download stream that exceeds the byte limit without Content-Length", async () => {
+    const oversized = Buffer.concat([
+      Buffer.from("%PDF-1.7\n", "utf8"),
+      Buffer.alloc(512, 65),
+      Buffer.from("\n%%EOF", "utf8"),
+    ]);
+    const server = await localServer((request, response) => {
+      if (request.url === "/oversize.pdf") {
+        response.setHeader("content-type", "application/pdf");
+        response.setHeader("content-disposition", "attachment; filename=receipt.pdf");
+        response.write(oversized.subarray(0, 128));
+        response.end(oversized.subarray(128));
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (request.url === "/receipt-window") {
+        response.end(`<!doctype html><html><body><main>
+          <button type="button" onclick="location.href='/oversize.pdf'">
+            Descargar justificante
+          </button>
+        </main></body></html>`);
+        return;
+      }
+      response.end(`<!doctype html><html><body><main>
+        <h3>CITA CONFIRMADA</h3><a id="descargarCodigo"></a>
+        <input id="btnImprimir" type="button" value="Imprimir"
+          onclick="window.open('/receipt-window', '_blank')">
+      </main></body></html>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      const page = await session.page();
+      await page.goto(`${server.origin}/confirmed`);
+      await expect(navigator(`${server.origin}/entry`).fetchReceipt({
         session,
         bookingCase: record,
         runId: "run-browser-fixture",
         locator: "FIXTURE-LOCATOR-1",
         maxBytes: 64,
       })).rejects.toMatchObject({ code: "RECEIPT_OVERSIZE" });
+      expect(page.context().pages()).toEqual([page]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
 
-      await (await session.page()).goto(`${server.origin}/wrong`);
-      await expect(subject.fetchReceipt({
+  it("rejects a receipt popup after a cross-origin redirect", async () => {
+    let crossOriginRequests = 0;
+    const target = await localServer((_request, response) => {
+      crossOriginRequests += 1;
+      response.end("unexpected");
+    });
+    const source = await localServer((request, response) => {
+      if (request.url === "/receipt-window") {
+        response.statusCode = 302;
+        response.setHeader("location", `${target.origin}/receipt.pdf`);
+        response.end();
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<!doctype html><html><body><main>
+        <h3>CITA CONFIRMADA</h3><a id="descargarCodigo"></a>
+        <input id="btnImprimir" type="button" value="Imprimir"
+          onclick="window.open('/receipt-window', '_blank')">
+      </main></body></html>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      await (await session.page()).goto(`${source.origin}/confirmed`);
+      await expect(navigator(`${source.origin}/entry`).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+      })).rejects.toMatchObject({ code: "RECEIPT_CROSS_ORIGIN" });
+      expect(crossOriginRequests).toBe(1);
+    } finally {
+      await session.close();
+      await source.close();
+      await target.close();
+    }
+  });
+
+  it("rejects an inline PDF URL when its required second GET changes content", async () => {
+    const pdf = await receiptPdf("FIXTURE-LOCATOR-1");
+    let pdfRequests = 0;
+    const server = await localServer((request, response) => {
+      if (request.url === "/one-time.pdf") {
+        pdfRequests += 1;
+        if (pdfRequests === 1) {
+          response.setHeader("content-type", "application/pdf");
+          response.end(pdf);
+        } else {
+          response.setHeader("content-type", "text/html; charset=utf-8");
+          response.end("<!doctype html><html><body>expired</body></html>");
+        }
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<!doctype html><html><body><main>
+        <h3>CITA CONFIRMADA</h3><a id="descargarCodigo"></a>
+        <input id="btnImprimir" type="button" value="Imprimir"
+          onclick="window.open('/one-time.pdf', '_blank')">
+      </main></body></html>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      await (await session.page()).goto(`${server.origin}/confirmed`);
+      await expect(navigator(`${server.origin}/entry`).fetchReceipt({
         session,
         bookingCase: record,
         runId: "run-browser-fixture",
         locator: "FIXTURE-LOCATOR-1",
       })).rejects.toMatchObject({ code: "RECEIPT_FORMAT_INVALID" });
+      expect(pdfRequests).toBe(2);
     } finally {
       await session.close();
       await server.close();

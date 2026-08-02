@@ -27,7 +27,10 @@ import {
   findUniqueSelectContainingTarget,
   resolveDependentProcedureSelection,
 } from "./adaptive-control-resolution.js";
-import { identityNameInput } from "./identity-input.js";
+import {
+  identityDocumentInput,
+  identityNameInput,
+} from "./identity-input.js";
 import type {
   HandlerPostconditionContext,
   TomaDeHuellasHandlerDependencies,
@@ -67,12 +70,12 @@ const ACCEPT: SemanticControlSpec = {
   ids: ["accept", "aceptar", "continuar"],
   texts: ["Aceptar", "Continuar", "Siguiente"],
 };
-const ENTER: SemanticControlSpec = {
+const INFORMATION_CONTINUE: SemanticControlSpec = {
   role: "button",
-  roleNames: ["Entrar", "Continuar"],
-  names: ["entrar", "continuar"],
-  ids: ["entrar", "continuar"],
-  texts: ["Entrar", "Continuar"],
+  roleNames: ["Entrar", "Continuar", "Aceptar"],
+  names: ["entrar", "continuar", "btnSubmit"],
+  ids: ["entrar", "continuar", "btnSubmit"],
+  texts: ["Entrar", "Continuar", "Aceptar"],
 };
 const DOCUMENT_TYPE: SemanticControlSpec = {
   role: "combobox",
@@ -483,19 +486,24 @@ export function createTomaDeHuellasHandlers(
       state: PageState.INFORMATION,
       capability: "informationPage",
       precondition: async () =>
-        await canResolveControls(page, [ENTER]) ||
+        await canResolveControls(page, [INFORMATION_CONTINUE]) ||
         await canResolveControls(page, [ACCESS_WITHOUT_CLAVE]),
       execute: async () => {
         const control = await waitForPreferredSemanticControl(
           page,
           ACCESS_WITHOUT_CLAVE,
-          ENTER,
+          INFORMATION_CONTINUE,
           "information continue",
           3_000,
         );
         return click(perform, control, "information-accepted");
       },
-      postStates: [PageState.ACCESS_BRANCH, PageState.IDENTITY],
+      postStates: [
+        PageState.ACCESS_BRANCH,
+        PageState.IDENTITY,
+        PageState.CONTACT,
+        PageState.SLOT,
+      ],
     },
     {
       state: PageState.ACCESS_BRANCH,
@@ -536,7 +544,11 @@ export function createTomaDeHuellasHandlers(
           DOCUMENT_NUMBER,
           "document number",
         );
-        await actions.fill(page, documentNumber, bookingCase.documentNumber);
+        await actions.fill(
+          page,
+          documentNumber,
+          identityDocumentInput(bookingCase.documentNumber),
+        );
         const fullName = await requireSemanticControl(page, FULL_NAME, "full name");
         await actions.fill(
           page,
@@ -614,7 +626,7 @@ export function createTomaDeHuellasHandlers(
           "office-selected",
         );
       },
-      postStates: [PageState.CONTACT, PageState.SLOT],
+      postStates: [PageState.INFORMATION, PageState.CONTACT, PageState.SLOT],
     },
     {
       state: PageState.CONTACT,

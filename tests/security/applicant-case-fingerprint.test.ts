@@ -40,6 +40,29 @@ describe("applicantCaseFingerprint", () => {
 
     expect(applicantCaseFingerprint(coded)).toBe(applicantCaseFingerprint(resolved));
   });
+
+  it("binds the ordered province and office targets", () => {
+    const original = {
+      ...applicant(),
+      targets: [
+        { province: "Soria", offices: ["OFICINA 1", "OFICINA 2"] },
+        { province: "Burgos", offices: ["ANY"] },
+      ],
+    };
+    const fingerprint = applicantCaseFingerprint(original);
+
+    expect(applicantCaseFingerprint({
+      ...original,
+      targets: [...original.targets].reverse(),
+    })).not.toBe(fingerprint);
+    expect(applicantCaseFingerprint({
+      ...original,
+      targets: [
+        { province: "Soria", offices: ["OFICINA 2"] },
+        original.targets[1]!,
+      ],
+    })).not.toBe(fingerprint);
+  });
 });
 
 function applicant(): LocalApplicant {

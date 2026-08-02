@@ -380,6 +380,8 @@ function attemptOutcomeFor(errorKind: ErrorKind | null): BatchAttemptOutcome {
     case ErrorKind.ORIGIN_ERROR:
     case ErrorKind.SITE_UNAVAILABLE:
       return "TARGET_TIMEOUT";
+    case ErrorKind.EXISTING_APPOINTMENT:
+      return "EXISTING_APPOINTMENT";
     default:
       return "OTHER_FAILURE";
   }
@@ -419,6 +421,7 @@ function publishBrowserFailure(
     case ErrorKind.PAGE_CHANGED:
     case ErrorKind.AMBIGUOUS_PAGE:
     case ErrorKind.INTERACTION_REQUIRED:
+    case ErrorKind.EXISTING_APPOINTMENT:
       notifications.publish({ kind: "TICK" });
       return;
     default:

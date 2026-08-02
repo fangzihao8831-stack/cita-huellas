@@ -18,9 +18,7 @@
     "verification:status": "tsx scripts/configure-verification-storage.ts --status",
     "network:setup": "tsx scripts/configure-network-mode.ts",
     "test:offline": "npm run typecheck && npm test && npm run test:e2e",
-    "scan:sensitive": "tsx scripts/scan-sensitive.ts",
     "status:live": "tsx scripts/inspect-live-status.ts",
-    "complete:interaction": "tsx scripts/complete-interaction.ts",
     "cancel:execute": "tsx scripts/execute-cancellation.ts"
   },
   "dependencies": {
