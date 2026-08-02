@@ -108,6 +108,7 @@ async function runBatch(
     : [];
   const routes = createLiveNetworkRoutes(proxies, {
     includeDirect: liveNetworkModeIncludesDirect(settings.networkMode),
+    proxyType: settings.proxyType,
   });
   const routePool = new LiveNetworkRoutePool(routes, {
     cooldownMs: settings.routeCooldownSeconds * 1_000,

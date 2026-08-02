@@ -159,13 +159,13 @@ describe("中文统一入口", () => {
   });
 
   it("用中文网络菜单路由现有网络设置命令，不启动子命令交互", async () => {
-    const fixture = cliFixture(["3", "1", "1", "5", "0"]);
+    const fixture = cliFixture(["3", "1", "1", "2", "5", "0"]);
 
     await runChineseCli(fixture.dependencies);
 
     expect(fixture.execute).toHaveBeenCalledWith(
       "network:setup",
-      ["--mode=smart-auto"],
+      ["--mode=smart-auto", "--proxy-type=socks5"],
     );
   });
 

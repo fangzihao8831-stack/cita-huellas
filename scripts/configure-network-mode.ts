@@ -5,11 +5,15 @@ import { createInterface } from "node:readline/promises";
 
 import {
   DEFAULT_LIVE_NETWORK_SETTINGS,
+  formatLiveProxyType,
+  liveNetworkModeUsesProxy,
   parseLiveNetworkSettings,
   parseLiveNetworkMode,
+  parseLiveProxyType,
   serializeLiveNetworkSettings,
   type LiveNetworkSettings,
   type LiveNetworkMode,
+  type LiveProxyType,
 } from "../src/network/index.js";
 
 interface Choice {
@@ -57,9 +61,15 @@ const arguments_ = parseArguments(process.argv.slice(2));
 const mode = arguments_.mode ?? await askForMode();
 const configPath = workspacePath(arguments_.configFile);
 const existing = await loadExistingSettings(configPath);
+const proxyType = arguments_.proxyType ?? (
+  arguments_.mode === null && liveNetworkModeUsesProxy(mode)
+    ? await askForProxyType()
+    : existing.proxyType
+);
 const settings: LiveNetworkSettings = Object.freeze({
   ...existing,
   networkMode: mode,
+  proxyType,
 });
 const contents = `${JSON.stringify(serializeLiveNetworkSettings(settings), null, 2)}\n`;
 
@@ -84,6 +94,8 @@ console.log(`已保存：${relative(workspace, configPath)}`);
 console.log(`当前模式：${selected.label}`);
 console.log(`代理文件：${settings.proxyFile ?? "未使用"}（${proxyCount} 条）`);
 
+console.log(`代理类型：${formatLiveProxyType(settings.proxyType).toUpperCase()}`);
+
 async function askForMode(): Promise<LiveNetworkMode> {
   if (!input.isTTY || !output.isTTY) throw new Error("NETWORK_MODE_REQUIRED");
   console.log("\n请选择网络运行方式：\n");
@@ -104,16 +116,37 @@ async function askForMode(): Promise<LiveNetworkMode> {
   }
 }
 
+async function askForProxyType(): Promise<LiveProxyType> {
+  if (!input.isTTY || !output.isTTY) throw new Error("PROXY_TYPE_REQUIRED");
+  const prompt = createInterface({ input, output });
+  try {
+    while (true) {
+      console.log("\n请选择代理类型：\n1. HTTP/HTTPS\n2. SOCKS5");
+      const answer = (await prompt.question("\n输入数字（直接回车选 1）：")).trim() || "1";
+      if (answer === "1") return "HTTP";
+      if (answer === "2") return "SOCKS5";
+      console.log("请输入 1 或 2。");
+    }
+  } finally {
+    prompt.close();
+  }
+}
+
 function parseArguments(values: readonly string[]): {
   readonly mode: LiveNetworkMode | null;
+  readonly proxyType: LiveProxyType | null;
   readonly configFile: string;
 } {
   let mode: LiveNetworkMode | null = null;
+  let proxyType: LiveProxyType | null = null;
   let configFile = "network.local.json";
   for (const value of values) {
     if (value.startsWith("--mode=")) {
       if (mode !== null) throw new Error("DUPLICATE_NETWORK_MODE");
       mode = parseLiveNetworkMode(value.slice("--mode=".length));
+    } else if (value.startsWith("--proxy-type=")) {
+      if (proxyType !== null) throw new Error("DUPLICATE_PROXY_TYPE");
+      proxyType = parseLiveProxyType(value.slice("--proxy-type=".length));
     } else if (value.startsWith("--config=")) {
       const candidate = value.slice("--config=".length).trim();
       if (!candidate) throw new Error("INVALID_NETWORK_CONFIG_FILE");
@@ -122,7 +155,7 @@ function parseArguments(values: readonly string[]): {
       throw new Error("UNKNOWN_ARGUMENT");
     }
   }
-  return { mode, configFile };
+  return { mode, proxyType, configFile };
 }
 
 function workspacePath(value: string): string {
@@ -167,6 +200,7 @@ async function loadExistingSettings(path: string): Promise<LiveNetworkSettings> 
     const record = value as Record<string, unknown>;
     return parseLiveNetworkSettings({
       networkMode: record.networkMode,
+      proxyType: record.proxyType,
       proxyFile: record.proxyFile,
     });
   }
@@ -190,6 +224,7 @@ async function migrateInlineProxies(
   await writeProxyEntries(workspacePath(proxyFile), proxies);
   return parseLiveNetworkSettings({
     networkMode: value.networkMode,
+    proxyType: value.proxyType,
     proxyFile,
   });
 }

@@ -44,9 +44,11 @@ npm start
 正常设置来自项目根目录的本地文件：
 
 - `applicant.local.json`：申请人资料和是否启用。
-- `network.local.json`：网络模式、并发数和等待时间。
+- `network.local.json`：网络模式、代理类型、并发数和等待时间。
 - `verification.local.json`：verification 图片临时保存开关。
 - `proxies.local.txt`：需要代理时使用的代理列表。
+
+在菜单中选择 HTTP 或 SOCKS5。`proxies.local.txt` 每行只需写 `用户名:密码@地址:端口`，程序会按所选类型使用。
 
 用菜单的“集中设置”可以查看或修改常用设置。修改申请人资料时，直接编辑 `applicant.local.json`，然后重新运行 `npm start`。
 

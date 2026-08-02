@@ -45,6 +45,10 @@ import {
   verification,
 } from "../interaction/verification.js";
 import type { LiveNetworkRoute } from "../network/live-network-route.js";
+import {
+  prepareLiveProxyEnvironment,
+  type PreparedLiveProxyEnvironment,
+} from "../network/live-proxy-bridge.js";
 import type {
   CommitConfirmationInput,
   DurableConfirmation,
@@ -288,8 +292,12 @@ async function executeLiveApplicantAttempt(
   let collector: SanitizedErrorEvidenceCollector | null = null;
   let dispatcher: InMemoryFinalSubmitDispatcher | null = null;
   let abortBeforeSubmit: (() => void) | null = null;
+  let preparedProxy: PreparedLiveProxyEnvironment | null = null;
   try {
-    browser = await launchHeadedChrome({}, input.route.environment(input.environment));
+    preparedProxy = await prepareLiveProxyEnvironment(
+      input.route.environment(input.environment),
+    );
+    browser = await launchHeadedChrome({}, preparedProxy.environment);
     if (input.signal?.aborted) return stoppedResult();
     session = await createFingerprintedRunContext(
       browser,
@@ -416,6 +424,7 @@ async function executeLiveApplicantAttempt(
     collector?.dispose();
     await session?.close().catch(() => undefined);
     await browser?.close().catch(() => undefined);
+    await preparedProxy?.close().catch(() => undefined);
   }
 }
 

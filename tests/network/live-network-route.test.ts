@@ -55,6 +55,21 @@ describe("live network route pool", () => {
     expect(environment.NO_PROXY).toBe("");
   });
 
+  it("uses the configured SOCKS5 type for scheme-free proxy entries", () => {
+    const [proxy] = createLiveNetworkRoutes([
+      "fixture-user:fixture-pass@127.0.0.1:1080",
+    ], { includeDirect: false, proxyType: "SOCKS5" });
+    const environment = proxy!.environment({});
+    expect(environment.CITA_PROXY_URL).toBe(
+      "socks5://fixture-user:fixture-pass@127.0.0.1:1080",
+    );
+    expect(environment.CITA_REQUIRE_PROXY).toBe("1");
+    expect(() => createLiveNetworkRoutes([
+      "fixture-user:fixture-pass@localhost",
+    ], { includeDirect: false, proxyType: "SOCKS5" }))
+      .toThrow("INVALID_PROXY_CONFIGURATION");
+  });
+
   it("supports proxy-only mode and rejects malformed, duplicate, or oversized pools", () => {
     expect(createLiveNetworkRoutes([
       "user:pass@127.0.0.1:8080",

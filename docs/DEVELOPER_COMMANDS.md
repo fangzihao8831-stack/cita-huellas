@@ -16,7 +16,7 @@ npm start
 | `scripts/run-live-batch.ts` | 正式预约入口。读取申请人，分配代理，打开浏览器并执行完整预约。 |
 | `scripts/execute-cancellation.ts` | 取消预约。接收预约号，使用申请人的资料进入网页取消。 |
 | `scripts/inspect-live-status.ts` | 查看 `applicant.local.json` 中有多少申请人启用或停用。 |
-| `scripts/configure-network-mode.ts` | 修改直连、代理和并发浏览器数量。 |
+| `scripts/configure-network-mode.ts` | 修改直连、代理类型和并发浏览器数量。 |
 | `scripts/configure-verification-storage.ts` | 控制是否临时保存验证码图片，方便调试 OCR。 |
 | `scripts/recognize-verification.py` | 本地验证码模型入口，由 TypeScript 自动调用。 |
 | `scripts/package-lite.mjs` | 打包可运行副本，不参与预约。 |

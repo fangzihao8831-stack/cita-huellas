@@ -42,18 +42,26 @@ export function resolveLiveBrowserLaunchOptions(
   try {
     const proxy = new URL(rawProxy);
     if (
-      !["http:", "https:"].includes(proxy.protocol) ||
+      !["http:", "https:", "socks5:"].includes(proxy.protocol) ||
       !proxy.hostname ||
       (proxy.pathname !== "" && proxy.pathname !== "/") ||
       proxy.search ||
       proxy.hash
     ) throw new Error("invalid proxy URL");
+    if (proxy.protocol === "socks5:" && (proxy.username || proxy.password)) {
+      throw new Error("authenticated SOCKS5 must use the local bridge");
+    }
+    const credentials = proxy.protocol === "socks5:"
+      ? {}
+      : {
+          username: decodeURIComponent(proxy.username),
+          password: decodeURIComponent(proxy.password),
+        };
     return {
       ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
       proxy: {
         server: `${proxy.protocol}//${proxy.host}`,
-        username: decodeURIComponent(proxy.username),
-        password: decodeURIComponent(proxy.password),
+        ...credentials,
       },
     };
   } catch {

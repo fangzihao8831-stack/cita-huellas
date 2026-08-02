@@ -10,12 +10,14 @@ describe("single-file live network settings", () => {
     const settings = parseLiveNetworkSettings({
       _说明: "fixture",
       networkMode: "smart-proxy",
+      proxyType: "socks5",
       proxyFile: "proxies.local.txt",
       threads: 3,
       routeCooldownSeconds: 300,
       cycleDelaySeconds: 300,
     });
     expect(settings.networkMode).toBe("SMART_PROXY");
+    expect(settings.proxyType).toBe("SOCKS5");
     expect(settings.proxyFile).toBe("proxies.local.txt");
     expect(settings.threads).toBe(3);
     expect(settings.routeCooldownSeconds).toBe(300);
@@ -30,6 +32,7 @@ describe("single-file live network settings", () => {
     expect(serialized._说明).toContain("threads");
     expect(parseLiveNetworkSettings(serialized)).toEqual(initial);
     expect(initial.routeCooldownSeconds).toBe(300);
+    expect(initial.proxyType).toBe("HTTP");
     expect(parseLiveNetworkSettings({
       networkMode: "direct-only",
       routeCooldownSeconds: 600,
@@ -44,6 +47,8 @@ describe("single-file live network settings", () => {
     expect(() => parseLiveNetworkSettings({ maxWatchHours: 24 }))
       .toThrow("INVALID_NETWORK_CONFIG");
     expect(() => parseLiveNetworkSettings({ threads: 0 }))
+      .toThrow("INVALID_NETWORK_CONFIG");
+    expect(() => parseLiveNetworkSettings({ proxyType: "automatic" }))
       .toThrow("INVALID_NETWORK_CONFIG");
   });
 });

@@ -1,6 +1,7 @@
 {
   "_说明": "threads 控制同时运行的浏览器数量；代理每行一个写在 proxies.local.txt。",
   "networkMode": "smart-auto",
+  "proxyType": "http",
   "proxyFile": "proxies.local.txt",
   "threads": 1,
   "routeCooldownSeconds": 300,

@@ -1,11 +1,15 @@
 import {
   formatLiveNetworkMode,
+  formatLiveProxyType,
   parseLiveNetworkMode,
+  parseLiveProxyType,
   type LiveNetworkMode,
+  type LiveProxyType,
 } from "./live-network-route.js";
 
 export interface LiveNetworkSettings {
   readonly networkMode: LiveNetworkMode;
+  readonly proxyType: LiveProxyType;
   readonly proxyFile: string | null;
   readonly threads: number;
   readonly routeCooldownSeconds: number;
@@ -14,6 +18,7 @@ export interface LiveNetworkSettings {
 
 export const DEFAULT_LIVE_NETWORK_SETTINGS: LiveNetworkSettings = Object.freeze({
   networkMode: "DIRECT_ONLY",
+  proxyType: "HTTP",
   proxyFile: "proxies.local.txt",
   threads: 1,
   routeCooldownSeconds: 300,
@@ -23,6 +28,7 @@ export const DEFAULT_LIVE_NETWORK_SETTINGS: LiveNetworkSettings = Object.freeze(
 const ALLOWED_KEYS = new Set([
   "_说明",
   "networkMode",
+  "proxyType",
   "proxyFile",
   "threads",
   "routeCooldownSeconds",
@@ -48,6 +54,11 @@ export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
   const proxyFile = record.proxyFile === undefined
     ? DEFAULT_LIVE_NETWORK_SETTINGS.proxyFile
     : parseProxyFile(record.proxyFile);
+  const proxyType = record.proxyType === undefined
+    ? DEFAULT_LIVE_NETWORK_SETTINGS.proxyType
+    : typeof record.proxyType === "string"
+      ? parseProxyType(record.proxyType)
+      : invalidConfig();
   const threads = parseIntegerSetting(
     record.threads,
     DEFAULT_LIVE_NETWORK_SETTINGS.threads,
@@ -68,6 +79,7 @@ export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
   );
   return Object.freeze({
     networkMode,
+    proxyType,
     proxyFile,
     threads,
     routeCooldownSeconds,
@@ -81,11 +93,20 @@ export function serializeLiveNetworkSettings(
   return {
     _说明: "threads 控制同时运行的浏览器数量；代理每行一个写在 proxies.local.txt。",
     networkMode: formatLiveNetworkMode(settings.networkMode),
+    proxyType: formatLiveProxyType(settings.proxyType),
     proxyFile: settings.proxyFile,
     threads: settings.threads,
     routeCooldownSeconds: settings.routeCooldownSeconds,
     cycleDelaySeconds: settings.cycleDelaySeconds,
   };
+}
+
+function parseProxyType(value: string): LiveProxyType {
+  try {
+    return parseLiveProxyType(value);
+  } catch {
+    throw new Error("INVALID_NETWORK_CONFIG");
+  }
 }
 
 function parseIntegerSetting(

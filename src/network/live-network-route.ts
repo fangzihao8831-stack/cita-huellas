@@ -37,6 +37,7 @@ export interface LiveNetworkRoute {
 export interface LiveNetworkRouteOptions {
   readonly includeDirect?: boolean;
   readonly maxProxies?: number;
+  readonly proxyType?: LiveProxyType;
 }
 
 export type LiveNetworkMode =
@@ -45,6 +46,23 @@ export type LiveNetworkMode =
   | "PROXY_ONLY"
   | "SMART_AUTO"
   | "SMART_PROXY";
+
+export type LiveProxyType = "HTTP" | "SOCKS5";
+
+export function parseLiveProxyType(value: string): LiveProxyType {
+  switch (value.trim().toLowerCase()) {
+    case "http":
+      return "HTTP";
+    case "socks5":
+      return "SOCKS5";
+    default:
+      throw new Error("INVALID_PROXY_TYPE");
+  }
+}
+
+export function formatLiveProxyType(value: LiveProxyType): string {
+  return value === "SOCKS5" ? "socks5" : "http";
+}
 
 export function isSmartLiveNetworkMode(mode: LiveNetworkMode): boolean {
   return mode === "SMART_AUTO" || mode === "SMART_PROXY";
@@ -120,12 +138,13 @@ export function createLiveNetworkRoutes(
 ): readonly LiveNetworkRoute[] {
   const includeDirect = options.includeDirect ?? true;
   const maxProxies = options.maxProxies ?? 20;
+  const proxyType = options.proxyType ?? "HTTP";
   if (!Number.isSafeInteger(maxProxies) || maxProxies < 1 || maxProxies > 100) {
     throw new Error("INVALID_MAX_PROXIES");
   }
   if (proxyEntries.length > maxProxies) throw new Error("PROXY_POOL_TOO_LARGE");
 
-  const normalized = proxyEntries.map(normalizeProxyEntry);
+  const normalized = proxyEntries.map((entry) => normalizeProxyEntry(entry, proxyType));
   if (new Set(normalized).size !== normalized.length) {
     throw new Error("DUPLICATE_PROXY_CONFIGURATION");
   }
@@ -182,19 +201,23 @@ function proxyRoute(index: number, proxyUrl: string): LiveNetworkRoute {
   });
 }
 
-function normalizeProxyEntry(entry: string): string {
+function normalizeProxyEntry(entry: string, proxyType: LiveProxyType): string {
   const trimmed = entry.trim();
   if (!trimmed || /[\r\n\0]/.test(trimmed)) {
     throw new Error("INVALID_PROXY_CONFIGURATION");
   }
   const candidate = /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)
     ? trimmed
-    : `http://${trimmed}`;
+    : `${formatLiveProxyType(proxyType)}://${trimmed}`;
   try {
     const proxy = new URL(candidate);
+    const validProtocol = proxyType === "SOCKS5"
+      ? proxy.protocol === "socks5:"
+      : ["http:", "https:"].includes(proxy.protocol);
     if (
-      !["http:", "https:"].includes(proxy.protocol) ||
+      !validProtocol ||
       !proxy.hostname ||
+      (proxyType === "SOCKS5" && !isUsableProxyPort(proxy.port)) ||
       (proxy.pathname !== "" && proxy.pathname !== "/") ||
       proxy.search ||
       proxy.hash
@@ -205,4 +228,8 @@ function normalizeProxyEntry(entry: string): string {
   } catch {
     throw new Error("INVALID_PROXY_CONFIGURATION");
   }
+}
+
+function isUsableProxyPort(value: string): boolean {
+  return /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65_535;
 }

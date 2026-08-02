@@ -186,10 +186,24 @@ async function runNetworkSettingsMenu(
     if (choice === "0") return;
     const selected = modes.find(([key]) => key === choice);
     if (selected !== undefined) {
+      const arguments_ = [`--mode=${selected[1]}`];
+      if (selected[1] !== "direct-only") {
+        dependencies.write("\n=== 代理类型 ===");
+        dependencies.write("1. HTTP/HTTPS");
+        dependencies.write("2. SOCKS5");
+        while (true) {
+          const proxyChoice = (await dependencies.ask("请选择（1-2）：")).trim();
+          if (proxyChoice === "1" || proxyChoice === "2") {
+            arguments_.push(`--proxy-type=${proxyChoice === "2" ? "socks5" : "http"}`);
+            break;
+          }
+          dependencies.write("请输入 1 或 2。");
+        }
+      }
       await runCommand(
         dependencies,
         "network:setup",
-        [`--mode=${selected[1]}`],
+        arguments_,
       );
       return;
     }
