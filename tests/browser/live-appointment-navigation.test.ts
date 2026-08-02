@@ -25,6 +25,10 @@ import {
   bindFreshRunContext,
   type RunBoundBrowserContext,
 } from "../../src/runtime/index.js";
+import {
+  inspectPdfDocument,
+  receiptHasExpectedLocator,
+} from "../../src/receipt/verified-pdf-exporter.js";
 
 let browser: Browser;
 
@@ -1496,10 +1500,21 @@ describe("receipt browser fetch", () => {
   });
 
   it("uses the printable receipt HTML popup itself when it has no second download control", async () => {
+    let stylesheetRequests = 0;
     const server = await localServer((request, response) => {
+      if (request.url === "/receipt.css") {
+        stylesheetRequests += 1;
+        response.setHeader("content-type", "text/css; charset=utf-8");
+        response.end(`@media print {
+          main::after { content: "LIVE-PRINT-STYLE"; display: block; }
+        }`);
+        return;
+      }
       response.setHeader("content-type", "text/html; charset=utf-8");
       if (request.url === "/printjustificante") {
-        response.end(`<!doctype html><html lang="es"><body><main>
+        response.end(`<!doctype html><html lang="es"><head>
+          <link rel="stylesheet" href="/receipt.css">
+        </head><body><main>
           <h1>Justificante de la cita</h1>
           <p>Nº de Justificante de cita: FIXTURE-LOCATOR-1</p>
           <button id="btnImprimir" type="button"
@@ -1532,11 +1547,87 @@ describe("receipt browser fetch", () => {
         maxBytes: 512 * 1_024,
       });
 
-      expect(receipt.toString("utf8")).toContain("FIXTURE-LOCATOR-1");
+      expect(receipt.subarray(0, 5).toString("ascii")).toBe("%PDF-");
+      expect(await receiptHasExpectedLocator(
+        receipt,
+        "application/pdf",
+        "FIXTURE-LOCATOR-1",
+      )).toBe(true);
+      expect((await inspectPdfDocument(receipt)).text).toContain("LIVE-PRINT-STYLE");
+      expect(stylesheetRequests).toBe(1);
       expect(await page.evaluate(() =>
         (window as typeof window & { __receiptPrintClicks?: number })
           .__receiptPrintClicks ?? 0
       )).toBe(0);
+      expect(page.context().pages()).toEqual([page]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("bounds a PDF printed from the live receipt popup and closes the popup", async () => {
+    const server = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<!doctype html><html lang="es"><body><main>
+        <h1>Justificante de la cita</h1>
+        <p>Nº de Justificante de cita: FIXTURE-LOCATOR-1</p>
+        <input id="btnImprimir" type="button" value="Imprimir"
+          onclick="window.open('/printjustificante', '_blank')">
+      </main></body></html>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      const page = await session.page();
+      await page.goto(`${server.origin}/confirmed`);
+      await expect(navigator(`${server.origin}/entry`).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+        maxBytes: 128,
+      })).rejects.toMatchObject({ code: "RECEIPT_OVERSIZE" });
+      expect(page.context().pages()).toEqual([page]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("times out an incomplete printable receipt and closes the popup", async () => {
+    const server = await localServer((request, response) => {
+      if (request.url === "/never-load.css") return;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (request.url === "/printjustificante") {
+        response.end(`<!doctype html><html lang="es"><head>
+          <link rel="stylesheet" href="/never-load.css">
+        </head><body><main>
+          <h1>Justificante de la cita</h1>
+          <p>Nº de Justificante de cita: FIXTURE-LOCATOR-1</p>
+        </main></body></html>`);
+        return;
+      }
+      response.end(`<!doctype html><html lang="es"><body><main>
+        <h3>CITA CONFIRMADA</h3>
+        <p>Nº de Justificante de cita: FIXTURE-LOCATOR-1</p>
+        <input id="btnImprimir" type="button" value="Imprimir"
+          onclick="window.open('/printjustificante', '_blank')">
+      </main></body></html>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      const page = await session.page();
+      await page.goto(`${server.origin}/confirmed`);
+      await expect(navigator(`${server.origin}/entry`, {
+        transitionDwellMs: 250,
+      }).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+      })).rejects.toMatchObject({ code: "RECEIPT_FETCH_FAILED" });
       expect(page.context().pages()).toEqual([page]);
     } finally {
       await session.close();

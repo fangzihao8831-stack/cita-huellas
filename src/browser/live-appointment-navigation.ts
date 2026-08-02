@@ -3,6 +3,7 @@ import { performance } from "node:perf_hooks";
 
 import type {
   APIResponse,
+  CDPSession,
   Download,
   Locator,
   Page,
@@ -1473,9 +1474,7 @@ export class LiveAppointmentNavigator {
       if (mediaType !== "text/html") {
         throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
       }
-      await popup.waitForLoadState("domcontentloaded", {
-        timeout: this.#transitionDwellMs,
-      });
+      await this.#waitForReceiptPopupReady(popup);
       this.#assertReceiptOrigin(popup.url(), origin);
       const downloadControl = await this.#uniqueReceiptControl(
         popup,
@@ -1483,13 +1482,10 @@ export class LiveAppointmentNavigator {
         ["descargarCodigo"],
       );
       if (downloadControl === null) {
-        const body = Buffer.from(await popup.content(), "utf8");
-        if (body.length > maxBytes) {
-          throw new LiveNavigationError("RECEIPT_OVERSIZE");
-        }
+        const body = await this.#printReceiptPopup(popup, maxBytes);
         if (
-          !validHtml(body) ||
-          !(await receiptHasExpectedLocator(body, "text/html", locator))
+          !validPdf(body) ||
+          !(await receiptHasExpectedLocator(body, "application/pdf", locator))
         ) {
           throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
         }
@@ -1510,6 +1506,91 @@ export class LiveAppointmentNavigator {
       if (popup !== undefined && !popup.isClosed()) {
         await popup.close({ runBeforeUnload: false }).catch(() => undefined);
       }
+    }
+  }
+
+  async #waitForReceiptPopupReady(popup: Page): Promise<void> {
+    await popup.waitForLoadState("domcontentloaded", {
+      timeout: this.#transitionDwellMs,
+    });
+    await popup.waitForLoadState("load", {
+      timeout: this.#transitionDwellMs,
+    });
+    await popup.waitForTimeout(Math.min(500, this.#transitionDwellMs));
+    await popup.waitForFunction(
+      () => {
+        for (const image of Array.from(document.images)) image.loading = "eager";
+        return document.fonts.status === "loaded" &&
+          Array.from(document.images).every((image) => image.complete);
+      },
+      null,
+      { timeout: this.#transitionDwellMs, polling: 100 },
+    );
+  }
+
+  async #printReceiptPopup(popup: Page, maxBytes: number): Promise<Buffer> {
+    const cdp = await popup.context().newCDPSession(popup);
+    let stream: string | undefined;
+    try {
+      const printed = await this.#boundedReceiptOperation(cdp.send("Page.printToPDF", {
+        printBackground: true,
+        preferCSSPageSize: true,
+        transferMode: "ReturnAsStream",
+      })) as { readonly stream?: string };
+      stream = printed.stream;
+      if (typeof stream !== "string" || stream === "") {
+        throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
+      }
+      return await this.#readPdfStream(cdp, stream, maxBytes);
+    } finally {
+      if (stream !== undefined) {
+        await this.#boundedReceiptOperation(
+          cdp.send("IO.close", { handle: stream }),
+        ).catch(() => undefined);
+      }
+      await this.#boundedReceiptOperation(cdp.detach()).catch(() => undefined);
+    }
+  }
+
+  async #readPdfStream(
+    cdp: CDPSession,
+    stream: string,
+    maxBytes: number,
+  ): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    let length = 0;
+    while (true) {
+      const read = await this.#boundedReceiptOperation(cdp.send("IO.read", {
+        handle: stream,
+        size: 64 * 1024,
+      })) as {
+        readonly data: string;
+        readonly base64Encoded?: boolean;
+        readonly eof: boolean;
+      };
+      const chunk = Buffer.from(
+        read.data,
+        read.base64Encoded === true ? "base64" : "utf8",
+      );
+      length += chunk.length;
+      if (length > maxBytes) throw new LiveNavigationError("RECEIPT_OVERSIZE");
+      chunks.push(chunk);
+      if (read.eof) return Buffer.concat(chunks, length);
+    }
+  }
+
+  async #boundedReceiptOperation<T>(operation: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new LiveNavigationError("RECEIPT_FETCH_FAILED")),
+          this.#transitionDwellMs,
+        );
+      });
+      return await Promise.race([operation, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
