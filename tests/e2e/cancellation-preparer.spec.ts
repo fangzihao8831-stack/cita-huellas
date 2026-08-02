@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 
 import { expect, test } from "@playwright/test";
 
-import { CancellationPreparer } from "../../src/cancellation/index.js";
+import { CancellationPreparer } from "../../src/cancellation/cancellation-preparer.js";
 import { LiveAppointmentNavigator } from "../../src/browser/index.js";
 import {
   AppointmentIntent,

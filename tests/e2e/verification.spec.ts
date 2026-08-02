@@ -7,7 +7,7 @@ import {
   fillVerificationAnswer,
   reloadVerificationChallenge,
   verification,
-} from "../../src/interaction/index.js";
+} from "../../src/interaction/verification.js";
 
 const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";

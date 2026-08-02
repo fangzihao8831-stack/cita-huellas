@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { loadLocalConfigurationSummary } from "../../src/cli/index.js";
+import { loadLocalConfigurationSummary } from "../../src/cli/local-configuration-summary.js";
 
 describe("本地配置安全摘要", () => {
   const directories: string[] = [];

@@ -5,12 +5,14 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
 import {
-  existingCommandOutputPolicy,
-  loadLocalConfigurationSummary,
-  resolveExistingCommandInvocation,
   runChineseCli,
   type ExistingCommand,
-} from "../src/cli/index.js";
+} from "../src/cli/chinese-entry.js";
+import { loadLocalConfigurationSummary } from "../src/cli/local-configuration-summary.js";
+import {
+  existingCommandOutputPolicy,
+  resolveExistingCommandInvocation,
+} from "../src/cli/local-command-execution.js";
 
 const currentScriptPath = fileURLToPath(import.meta.url);
 const compiledRuntimeDirectory = extname(currentScriptPath) === ".js"
@@ -112,8 +114,8 @@ function printSafeStatus(output: string): void {
   }
   console.log("当前状态：");
   console.log(`- 申请数量：${safeCount(status.applicantCount)}`);
-  console.log(`- 已确认：${safeCount(status.confirmedCount)}`);
-  console.log(`- 等待运行：${safeCount(status.queuedRuns)}`);
+  console.log(`- 等待运行：${safeCount(status.enabledCount)}`);
+  console.log(`- 已停用：${safeCount(status.disabledCount)}`);
 }
 
 function lastJsonObject(value: string): Readonly<Record<string, unknown>> | null {

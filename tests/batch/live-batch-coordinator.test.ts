@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   FatalBatchAttemptError,
   LiveBatchCoordinator,
-} from "../../src/batch/index.js";
+} from "../../src/batch/live-batch-coordinator.js";
 import { LiveNetworkRoutePool, createLiveNetworkRoutes } from "../../src/network/index.js";
 
 describe("LiveBatchCoordinator", () => {
@@ -148,7 +148,7 @@ describe("LiveBatchCoordinator", () => {
     expect(disabled.sort()).toEqual(["A", "B"]);
   });
 
-  it("pauses an applicant that already has an appointment without retrying or disabling it", async () => {
+  it("disables an applicant when the website confirms an existing appointment", async () => {
     const routePool = pool(1);
     const runAttempt = vi.fn(async () => ({
       outcome: "EXISTING_APPOINTMENT" as const,
@@ -165,11 +165,11 @@ describe("LiveBatchCoordinator", () => {
 
     expect(result).toMatchObject({
       stopped: false,
-      confirmedApplicantIds: [],
-      remainingApplicantIds: ["A"],
+      confirmedApplicantIds: ["A"],
+      remainingApplicantIds: [],
     });
     expect(runAttempt).toHaveBeenCalledOnce();
-    expect(disableApplicant).not.toHaveBeenCalled();
+    expect(disableApplicant).toHaveBeenCalledOnce();
     expect(routePool.snapshot()[0]).toMatchObject({
       state: "AVAILABLE",
       failureCount: 0,

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseRunUntilCheckpoint,
   type RunUntilCheckpoint,
-} from "../../src/adapters/index.js";
+} from "../../src/adapters/run-until-policy.js";
 
 describe("start run-until policy", () => {
   it.each<RunUntilCheckpoint>([

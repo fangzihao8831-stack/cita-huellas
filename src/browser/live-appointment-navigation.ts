@@ -280,6 +280,12 @@ const RECEIPT_CONTROL_TEXT = [
   "imprimir cita",
 ];
 
+const POPUP_RECEIPT_CONTROL_TEXT = [
+  "descargar justificante",
+  "descargar resguardo",
+  "descargar pdf",
+];
+
 const EXPLICIT_EMPTY_PATTERNS = [
   /\bno existe ninguna cita concertada\b/,
   /\bno existen citas concertadas\b/,
@@ -1386,7 +1392,11 @@ export class LiveAppointmentNavigator {
     return target;
   }
 
-  async #uniqueReceiptControl(page: Page): Promise<Locator | null> {
+  async #uniqueReceiptControl(
+    page: Page,
+    acceptedText: readonly string[] = RECEIPT_CONTROL_TEXT,
+    acceptedIds: readonly string[] = ["btnImprimir", "descargarCodigo"],
+  ): Promise<Locator | null> {
     const controls = page.locator(
       "a, button, input[type=button], input[type=submit]",
     );
@@ -1410,8 +1420,8 @@ export class LiveAppointmentNavigator {
       if (
         !unsafePostSubmit &&
         (
-          ["btnImprimir", "descargarCodigo"].includes(value.id) ||
-          RECEIPT_CONTROL_TEXT.some((marker) => label === marker || label.includes(marker))
+          acceptedIds.includes(value.id) ||
+          acceptedText.some((marker) => label === marker || label.includes(marker))
         )
       ) {
         candidates.push(control);
@@ -1467,9 +1477,23 @@ export class LiveAppointmentNavigator {
         timeout: this.#transitionDwellMs,
       });
       this.#assertReceiptOrigin(popup.url(), origin);
-      const downloadControl = await this.#uniqueReceiptControl(popup);
+      const downloadControl = await this.#uniqueReceiptControl(
+        popup,
+        POPUP_RECEIPT_CONTROL_TEXT,
+        ["descargarCodigo"],
+      );
       if (downloadControl === null) {
-        throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
+        const body = Buffer.from(await popup.content(), "utf8");
+        if (body.length > maxBytes) {
+          throw new LiveNavigationError("RECEIPT_OVERSIZE");
+        }
+        if (
+          !validHtml(body) ||
+          !(await receiptHasExpectedLocator(body, "text/html", locator))
+        ) {
+          throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
+        }
+        return body;
       }
       return await this.#clickForReceiptAsset(
         popup,

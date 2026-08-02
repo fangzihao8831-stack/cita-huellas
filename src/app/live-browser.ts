@@ -1,0 +1,72 @@
+import type { Browser, BrowserContextOptions, LaunchOptions } from "playwright";
+
+import {
+  createStableLiveBrowserContextOptions,
+  createStableLiveBrowserLaunchOptions,
+} from "../browser/stable-live-profile.js";
+import {
+  launchInteractiveChrome,
+  type InteractiveChromeOptions,
+} from "./interactive-chrome.js";
+
+export const DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS = Object.freeze(
+  createStableLiveBrowserLaunchOptions(),
+);
+
+export const DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS: BrowserContextOptions =
+  Object.freeze(createStableLiveBrowserContextOptions());
+
+export function resolveLiveBrowserLaunchOptions(
+  environment: NodeJS.ProcessEnv = process.env,
+): LaunchOptions {
+  const rawProxy = environment.CITA_PROXY_URL?.trim();
+  if (environment.CITA_FORCE_DIRECT === "1") {
+    if (rawProxy || environment.CITA_REQUIRE_PROXY === "1") {
+      throw new Error("LIVE_NETWORK_ROUTE_CONFLICT");
+    }
+    return {
+      ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
+      args: [
+        ...(DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS.args ?? []),
+        "--no-proxy-server",
+      ],
+    };
+  }
+  if (!rawProxy) {
+    if (environment.CITA_REQUIRE_PROXY === "1") {
+      throw new Error("LIVE_PROXY_REQUIRED");
+    }
+    return { ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS };
+  }
+
+  try {
+    const proxy = new URL(rawProxy);
+    if (
+      !["http:", "https:"].includes(proxy.protocol) ||
+      !proxy.hostname ||
+      (proxy.pathname !== "" && proxy.pathname !== "/") ||
+      proxy.search ||
+      proxy.hash
+    ) throw new Error("invalid proxy URL");
+    return {
+      ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
+      proxy: {
+        server: `${proxy.protocol}//${proxy.host}`,
+        username: decodeURIComponent(proxy.username),
+        password: decodeURIComponent(proxy.password),
+      },
+    };
+  } catch {
+    throw new Error("LIVE_PROXY_CONFIGURATION_INVALID");
+  }
+}
+
+export async function launchHeadedChrome(
+  interactive: InteractiveChromeOptions = {},
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<Browser> {
+  return launchInteractiveChrome(
+    resolveLiveBrowserLaunchOptions(environment),
+    interactive,
+  );
+}

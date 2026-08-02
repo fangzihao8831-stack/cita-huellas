@@ -17,7 +17,7 @@ import {
   ExistingAppointmentExtractor,
   ReviewSummaryExtractor,
 } from "../../src/extraction/index.js";
-import { ReviewSummaryVerifier } from "../../src/orchestration/index.js";
+import { ReviewSummaryVerifier } from "../../src/orchestration/review-summary-verifier.js";
 
 let browser: Browser;
 

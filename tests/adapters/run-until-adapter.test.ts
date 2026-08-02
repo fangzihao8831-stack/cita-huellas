@@ -1,9 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import {
-  TomaDeHuellasAdapter,
-  type RunUntilCheckpoint,
-} from "../../src/adapters/index.js";
+import { TomaDeHuellasAdapter } from "../../src/adapters/toma-de-huellas-adapter.js";
+import type { RunUntilCheckpoint } from "../../src/adapters/run-until-policy.js";
 import {
   AppointmentIntent,
   PageState,
@@ -32,6 +30,8 @@ function capabilities(): PageCapabilities {
 function fixture(
   requested: RunUntilCheckpoint | undefined,
   observedState: PageState,
+  bodyText = "",
+  hiddenBodyText = bodyText,
 ) {
   const caseId = "case-run-until";
   const runId = "run-run-until";
@@ -46,11 +46,17 @@ function fixture(
     binding: { caseId, runId },
     dispatch: dispatchFinal,
   };
+  const page = {
+    locator: vi.fn(() => ({
+      innerText: vi.fn(async () => bodyText),
+      textContent: vi.fn(async () => hiddenBodyText),
+    })),
+  };
   const adapter = new TomaDeHuellasAdapter({
     session: {
       binding: { caseId, runId },
       assertBinding: vi.fn(),
-      page: vi.fn(async () => ({})),
+      page: vi.fn(async () => page),
       rememberSelectedSlot: vi.fn(),
     } as never,
     bookingCase: {
@@ -141,6 +147,7 @@ function fakePage() {
     click: vi.fn(async () => undefined),
     allTextContents: vi.fn(async () => []),
     getAttribute: vi.fn(async () => null),
+    innerText: vi.fn(async () => ""),
     textContent: vi.fn(async () => ""),
   };
   const emptyLocator = {
@@ -165,6 +172,40 @@ function fakePage() {
 }
 
 describe("adapter run-until stop points", () => {
+  it("stops when the live site reports that the applicant already has the maximum active appointments", async () => {
+    const { adapter, dispatch } = fixture(
+      undefined,
+      PageState.OPTIONS,
+      "Lo sentimos, pero has superado el máximo de citas en vigor para este trámite en la provincia seleccionada. Tendrás que anular previamente alguna cita para poder solicitar una nueva.",
+    );
+
+    const result = await adapter.run({ maxTransitions: 5 });
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      finalState: PageState.OPTIONS,
+      reason: "EXISTING_APPOINTMENT_DETECTED",
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("ignores an existing-appointment message that is only present in hidden page text", async () => {
+    const hiddenNotice = "Has superado el máximo de citas en vigor para este trámite. Tendrás que anular previamente alguna cita.";
+    const { adapter } = fixture(
+      undefined,
+      PageState.UNKNOWN_PAGE,
+      "Página pública normal",
+      hiddenNotice,
+    );
+
+    const result = await adapter.run({ maxTransitions: 5 });
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.VALIDATION_ERROR,
+      reason: "PAGE_NOT_DECISIVE",
+    });
+  });
+
   it.each([
     ["OPTIONS", PageState.OPTIONS],
     ["SLOT", PageState.SLOT],

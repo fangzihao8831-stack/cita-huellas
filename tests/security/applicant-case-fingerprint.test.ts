@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { resolveProcedureChoice } from "../../src/config/procedure-options.js";
-import {
-  applicantCaseFingerprint,
-  type LocalApplicant,
-} from "../../src/security/index.js";
+import { applicantCaseFingerprint } from "../../src/security/applicant-case-fingerprint.js";
+import type { LocalApplicant } from "../../src/security/local-applicant-source.js";
 
 describe("applicantCaseFingerprint", () => {
   it("binds every prepared case input while allowing enabled to change", () => {

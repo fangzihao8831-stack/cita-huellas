@@ -1,5 +1,4 @@
-import { mkdtemp } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   BatchAlreadyRunningError,
   acquireBatchRunLock,
-} from "../../src/batch/index.js";
+} from "../../src/batch/batch-run-lock.js";
 
 describe("batch run lock", () => {
   it("allows only one batch process and releases idempotently", async () => {
@@ -38,7 +37,7 @@ describe("batch run lock", () => {
   it("reclaims a stale lock", async () => {
     const directory = await mkdtemp(join(tmpdir(), "cita-batch-lock-"));
     const path = join(directory, "batch.lock");
-    seedLock(path, 999_999, "stale");
+    await seedLock(path, 999_999, "stale");
     const lock = await acquireBatchRunLock(path, {
       pid: 789,
       tokenFactory: () => "replacement",
@@ -50,7 +49,7 @@ describe("batch run lock", () => {
   it("atomically lets only one process replace a stale lock", async () => {
     const directory = await mkdtemp(join(tmpdir(), "cita-batch-lock-"));
     const path = join(directory, "batch.lock");
-    seedLock(path, 999_999, "stale");
+    await seedLock(path, 999_999, "stale");
 
     const acquired = await Promise.allSettled([
       acquireBatchRunLock(path, {
@@ -74,22 +73,10 @@ describe("batch run lock", () => {
   });
 });
 
-function seedLock(path: string, pid: number, token: string): void {
-  const database = new DatabaseSync(path);
-  try {
-    database.exec(`
-      CREATE TABLE batch_run_lock (
-        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-        pid INTEGER NOT NULL CHECK (pid > 0),
-        token TEXT NOT NULL CHECK (length(token) > 0),
-        started_at TEXT NOT NULL
-      ) STRICT;
-    `);
-    database.prepare(`
-      INSERT INTO batch_run_lock (singleton, pid, token, started_at)
-      VALUES (1, ?, ?, ?)
-    `).run(pid, token, "2026-07-20T10:00:00.000Z");
-  } finally {
-    database.close();
-  }
+async function seedLock(path: string, pid: number, token: string): Promise<void> {
+  await writeFile(path, JSON.stringify({
+    pid,
+    token,
+    startedAt: "2026-07-20T10:00:00.000Z",
+  }));
 }

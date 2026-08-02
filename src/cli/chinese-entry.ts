@@ -207,6 +207,13 @@ async function confirmFinalCancellation(
     dependencies.write("预约号格式不正确，已返回主菜单。");
     return;
   }
+  const applicantId = (await dependencies.ask(
+    "如果配置了多个申请人，请输入申请人 ID；只有一个申请人时直接回车：",
+  )).trim();
+  if (applicantId !== "" && !/^[A-Za-z0-9._-]{1,128}$/.test(applicantId)) {
+    dependencies.write("申请人 ID 格式不正确，已返回主菜单。");
+    return;
+  }
   const confirmation = (await dependencies.ask(
     "此操作会取消这个预约。输入“确认取消”继续：",
   )).trim();
@@ -216,6 +223,7 @@ async function confirmFinalCancellation(
   }
   await runCommand(dependencies, "cancel:execute", undefined, {
     CITA_CANCELLATION_LOCATOR: appointmentLocator,
+    ...(applicantId === "" ? {} : { CITA_CANCELLATION_APPLICANT_ID: applicantId }),
   });
 }
 

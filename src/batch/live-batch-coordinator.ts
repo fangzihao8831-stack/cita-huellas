@@ -282,9 +282,10 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
       }
 
       if (result.outcome === "EXISTING_APPOINTMENT") {
-        state.leased = false;
-        state.paused = true;
+        confirmed.add(state.applicant.id);
+        state.confirmationPending = true;
         await this.#saveCheckpoint(states);
+        await this.#completeDisable(workerId, state, states);
         continue;
       }
 

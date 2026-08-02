@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 
-import { DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS, launchHeadedChrome } from "../src/app/index.js";
+import {
+  DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
+  launchHeadedChrome,
+} from "../src/app/live-browser.js";
 import { resolveProcedureChoice } from "../src/config/procedure-options.js";
 import {
   CancellationPreparationError,
   CancellationPreparer,
-} from "../src/cancellation/index.js";
+} from "../src/cancellation/cancellation-preparer.js";
 import { LiveAppointmentNavigator, PUBLIC_ENTRY_URL } from "../src/browser/index.js";
 import {
   AppointmentIntent,
@@ -25,18 +28,24 @@ import {
   createFingerprintedRunContext,
   waitBeforeLiveBrowserClose,
 } from "../src/runtime/index.js";
-import { applicantTargets, readLocalApplicants } from "../src/security/index.js";
+import { applicantTargets, readLocalApplicants } from "../src/security/local-applicant-source.js";
 
 const appointmentLocator = requiredAppointmentLocator(
   process.env.CITA_CANCELLATION_LOCATOR,
 );
-const enabledApplicants = (await readLocalApplicants(
+const applicants = (await readLocalApplicants(
   resolve(process.cwd(), "applicant.local.json"),
-)).applicants.filter(({ enabled }) => enabled);
-if (enabledApplicants.length !== 1) {
-  throw new Error("cancellation requires exactly one enabled applicant");
+)).applicants;
+const requestedApplicantId = process.env.CITA_CANCELLATION_APPLICANT_ID?.trim();
+const matchingApplicants = requestedApplicantId
+  ? applicants.filter(({ id }) => id === requestedApplicantId)
+  : applicants;
+if (matchingApplicants.length !== 1) {
+  throw new Error(requestedApplicantId
+    ? "cancellation applicant was not found or was duplicated"
+    : "cancellation requires CITA_CANCELLATION_APPLICANT_ID when multiple applicants are configured");
 }
-const applicant = enabledApplicants[0]!;
+const applicant = matchingApplicants[0]!;
 const target = applicantTargets(applicant)[0];
 if (target === undefined) throw new Error("cancellation target is missing");
 const runId = `cancel-execute-${randomUUID()}`;

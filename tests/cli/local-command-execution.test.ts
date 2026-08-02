@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   existingCommandOutputPolicy,
   resolveExistingCommandInvocation,
-} from "../../src/cli/index.js";
+} from "../../src/cli/local-command-execution.js";
 
 describe("unified start command execution", () => {
   it("runs the batch execution layer directly on Windows without recursing through npm start", () => {

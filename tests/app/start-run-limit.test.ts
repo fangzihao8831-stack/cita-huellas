@@ -5,7 +5,7 @@ import {
   limitStartCases,
   parseStartCaseLimit,
   retainStartCaseScope,
-} from "../../src/app/index.js";
+} from "../../src/app/start-case-limit.js";
 
 describe("start case scope", () => {
   it.each([undefined, "", "   "])(

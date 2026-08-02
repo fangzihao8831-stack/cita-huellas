@@ -10,8 +10,8 @@ import type {
 import type {
   BrowserActionSequence,
   BrowserActionSleep,
-  FinalSubmitDispatcher,
-} from "../runtime/index.js";
+} from "../runtime/browser-action-sequence.js";
+import type { FinalSubmitDispatcher } from "../runtime/single-submit-dispatcher.js";
 import type { RandomIndex } from "./semantic-locator.js";
 
 interface SelectedSlotSink {

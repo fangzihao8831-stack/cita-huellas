@@ -9,7 +9,7 @@ import { appointmentApplicantHash } from "../../src/booking/index.js";
 import {
   ReviewSummaryVerifier,
   reviewSummaryEvidenceHash,
-} from "../../src/orchestration/index.js";
+} from "../../src/orchestration/review-summary-verifier.js";
 
 const bookingCase = createBookingCase({
   caseId: "review-case",

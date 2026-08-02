@@ -1495,6 +1495,55 @@ describe("receipt browser fetch", () => {
     }
   });
 
+  it("uses the printable receipt HTML popup itself when it has no second download control", async () => {
+    const server = await localServer((request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (request.url === "/printjustificante") {
+        response.end(`<!doctype html><html lang="es"><body><main>
+          <h1>Justificante de la cita</h1>
+          <p>Nº de Justificante de cita: FIXTURE-LOCATOR-1</p>
+          <button id="btnImprimir" type="button"
+            onclick="window.opener.__receiptPrintClicks = (window.opener.__receiptPrintClicks || 0) + 1; window.print()">
+            Imprimir
+          </button>
+        </main></body></html>`);
+        return;
+      }
+      response.end(`<!doctype html><html lang="es"><body><main>
+        <h3>CITA CONFIRMADA</h3>
+        <a id="descargarCodigo"></a>
+        <table class="fld mf-nocompl--container"><tbody><tr><td>
+          Nº de Justificante de cita: FIXTURE-LOCATOR-1
+        </td></tr></tbody></table>
+        <input id="btnImprimir" type="button" value="Imprimir"
+          onclick="window.open('/printjustificante', '_blank')">
+      </main></body></html>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      const page = await session.page();
+      await page.goto(`${server.origin}/confirmed`);
+      const receipt = await navigator(`${server.origin}/entry`).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+        maxBytes: 512 * 1_024,
+      });
+
+      expect(receipt.toString("utf8")).toContain("FIXTURE-LOCATOR-1");
+      expect(await page.evaluate(() =>
+        (window as typeof window & { __receiptPrintClicks?: number })
+          .__receiptPrintClicks ?? 0
+      )).toBe(0);
+      expect(page.context().pages()).toEqual([page]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
   it("clicks the unique download control in an HTML popup and reads the download", async () => {
     const pdf = await receiptPdf("FIXTURE-LOCATOR-1");
     let downloadRequests = 0;
@@ -1510,9 +1559,9 @@ describe("receipt browser fetch", () => {
       response.setHeader("content-type", "text/html; charset=utf-8");
       if (request.url === "/receipt-window") {
         response.end(`<!doctype html><html lang="es"><body><main>
-          <h1>Descargar justificante</h1>
+          <h1>Descargar PDF</h1>
           <button type="button" onclick="location.href='/receipt.pdf'">
-            Descargar justificante
+            Descargar PDF
           </button>
         </main></body></html>`);
         return;
@@ -1524,6 +1573,7 @@ describe("receipt browser fetch", () => {
           <table class="fld mf-nocompl--container"><tbody><tr><td>
             N\u00ba de Justificante de cita: FIXTURE-LOCATOR-1
           </td></tr></tbody></table>
+          <a href="/unrelated.pdf">Descargar PDF</a>
           <input id="btnImprimir" type="button" value="Imprimir"
             onclick="window.open('/receipt-window', '_blank')">
         </main></body></html>`);

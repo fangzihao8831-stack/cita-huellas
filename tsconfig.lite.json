@@ -14,7 +14,6 @@
     "scripts/configure-verification-storage.ts",
     "scripts/execute-cancellation.ts",
     "scripts/inspect-live-status.ts",
-    "scripts/prepare-live-case.ts",
     "scripts/run-live-batch.ts"
   ],
   "exclude": [

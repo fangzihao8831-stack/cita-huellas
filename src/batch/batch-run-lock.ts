@@ -1,18 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 interface BatchRunLockRecord {
   readonly pid: number;
   readonly token: string;
   readonly startedAt: string;
-}
-
-interface BatchRunLockRow {
-  readonly pid: number;
-  readonly token: string;
-  readonly started_at: string;
 }
 
 export interface BatchRunLock {
@@ -34,11 +27,7 @@ export class BatchAlreadyRunningError extends Error {
   }
 }
 
-/**
- * The lock record lives in a tiny SQLite database. BEGIN IMMEDIATE serializes
- * stale-lock replacement, so two restart processes cannot both remove the same
- * stale file and acquire the lock.
- */
+/** A single small lock file prevents two local batches from running together. */
 export async function acquireBatchRunLock(
   path: string,
   options: AcquireBatchRunLockOptions = {},
@@ -63,38 +52,30 @@ export async function acquireBatchRunLock(
   };
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
 
-  const database = openLockDatabase(destination);
-  try {
-    database.exec("BEGIN IMMEDIATE");
+  while (true) {
     try {
-      const existing = database.prepare(`
-        SELECT pid, token, started_at
-        FROM batch_run_lock
-        WHERE singleton = 1
-      `).get() as unknown as BatchRunLockRow | undefined;
-      if (existing !== undefined && processAlive(existing.pid)) {
-        database.exec("ROLLBACK");
+      const handle = await open(destination, "wx", 0o600);
+      try {
+        await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      break;
+    } catch (error) {
+      if (!hasCode(error, "EEXIST")) throw error;
+      const existing = await readLockRecord(destination);
+      if (existing !== null && processAlive(existing.pid)) {
         throw new BatchAlreadyRunningError();
       }
-      database.prepare(`
-        INSERT INTO batch_run_lock (
-          singleton,
-          pid,
-          token,
-          started_at
-        ) VALUES (1, ?, ?, ?)
-        ON CONFLICT(singleton) DO UPDATE SET
-          pid = excluded.pid,
-          token = excluded.token,
-          started_at = excluded.started_at
-      `).run(record.pid, record.token, record.startedAt);
-      database.exec("COMMIT");
-    } catch (error) {
-      if (database.isTransaction) database.exec("ROLLBACK");
-      throw error;
+      const stale = `${destination}.stale.${randomUUID()}`;
+      try {
+        await rename(destination, stale);
+        await rm(stale, { force: true });
+      } catch (renameError) {
+        if (!hasCode(renameError, "ENOENT")) throw renameError;
+      }
     }
-  } finally {
-    database.close();
   }
 
   let released = false;
@@ -103,43 +84,37 @@ export async function acquireBatchRunLock(
     release: async () => {
       if (released) return;
       released = true;
-      const releaseDatabase = openLockDatabase(destination);
-      try {
-        releaseDatabase.exec("BEGIN IMMEDIATE");
-        try {
-          releaseDatabase.prepare(`
-            DELETE FROM batch_run_lock
-            WHERE singleton = 1 AND pid = ? AND token = ?
-          `).run(record.pid, record.token);
-          releaseDatabase.exec("COMMIT");
-        } catch (error) {
-          if (releaseDatabase.isTransaction) releaseDatabase.exec("ROLLBACK");
-          throw error;
-        }
-      } finally {
-        releaseDatabase.close();
+      const current = await readLockRecord(destination);
+      if (current?.pid === record.pid && current.token === record.token) {
+        await rm(destination, { force: true });
       }
     },
   };
 }
 
-function openLockDatabase(path: string): DatabaseSync {
-  const database = new DatabaseSync(path);
+async function readLockRecord(path: string): Promise<BatchRunLockRecord | null> {
+  let raw: unknown;
   try {
-    database.exec(`
-      PRAGMA busy_timeout = 10000;
-      CREATE TABLE IF NOT EXISTS batch_run_lock (
-        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-        pid INTEGER NOT NULL CHECK (pid > 0),
-        token TEXT NOT NULL CHECK (length(token) > 0),
-        started_at TEXT NOT NULL
-      ) STRICT;
-    `);
-    return database;
+    raw = JSON.parse(await readFile(path, "utf8"));
   } catch (error) {
-    database.close();
-    throw error;
+    if (hasCode(error, "ENOENT")) return null;
+    return null;
   }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  if (
+    !Number.isSafeInteger(value.pid) ||
+    (value.pid as number) <= 0 ||
+    typeof value.token !== "string" ||
+    value.token.trim() === "" ||
+    typeof value.startedAt !== "string" ||
+    !Number.isFinite(Date.parse(value.startedAt))
+  ) return null;
+  return {
+    pid: value.pid as number,
+    token: value.token,
+    startedAt: value.startedAt,
+  };
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -147,6 +122,11 @@ function isProcessAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return hasCode(error, "EPERM");
   }
+}
+
+function hasCode(error: unknown, code: string): boolean {
+  return typeof error === "object" && error !== null &&
+    "code" in error && (error as { code?: unknown }).code === code;
 }

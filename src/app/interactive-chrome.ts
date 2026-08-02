@@ -34,7 +34,7 @@ export async function launchInteractiveChrome(
   const executable = resolveChromeExecutable();
   const profile = await mkdtemp(join(tmpdir(), PROFILE_PREFIX));
   const port = await freePort();
-  const initialUrl = interactiveStartUrl(interactive.initialUrl);
+  const startupArguments = interactiveStartArguments(interactive.initialUrl);
   const preConnectDelayMs = validPreConnectDelay(interactive.preConnectDelayMs);
   const launchArguments = [...new Set([
     ...STABLE_LIVE_BROWSER_PROFILE.launchArgs,
@@ -47,7 +47,7 @@ export async function launchInteractiveChrome(
     "--no-default-browser-check",
     `--lang=${STABLE_LIVE_BROWSER_PROFILE.locale}`,
     ...launchArguments,
-    initialUrl,
+    ...startupArguments,
   ], {
     stdio: "ignore",
     windowsHide: false,
@@ -67,8 +67,12 @@ export async function launchInteractiveChrome(
   }
 }
 
-function interactiveStartUrl(value: string | undefined): string {
-  if (value === undefined) return "about:blank";
+function interactiveStartArguments(value: string | undefined): readonly string[] {
+  // Chrome otherwise creates a visible default about:blank window. The live
+  // attempt then creates its isolated fingerprinted context in a second
+  // window. Start without a window so the fingerprinted context is the only
+  // visible booking window.
+  if (value === undefined) return ["--no-startup-window"];
   const url = new URL(value);
   if (
     url.protocol !== "https:" ||
@@ -77,7 +81,7 @@ function interactiveStartUrl(value: string | undefined): string {
     url.search ||
     url.hash
   ) throw new Error("LIVE_CHROME_INITIAL_URL_INVALID");
-  return url.href;
+  return [url.href];
 }
 
 function validPreConnectDelay(value: number | undefined): number {

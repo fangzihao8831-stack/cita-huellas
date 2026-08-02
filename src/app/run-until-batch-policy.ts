@@ -1,9 +1,8 @@
-import type { RunUntilCheckpoint } from "../adapters/index.js";
+import type { RunUntilCheckpoint } from "../adapters/run-until-policy.js";
 
 export interface RunUntilBatchPolicy {
   readonly threads: number;
   readonly disableConfirmedApplicant: boolean;
-  readonly reconcileApplicantStatus: boolean;
 }
 
 export function createRunUntilBatchPolicy(
@@ -14,12 +13,10 @@ export function createRunUntilBatchPolicy(
     return {
       threads: configuredThreads,
       disableConfirmedApplicant: true,
-      reconcileApplicantStatus: true,
     };
   }
   return {
     threads: 1,
     disableConfirmedApplicant: false,
-    reconcileApplicantStatus: false,
   };
 }

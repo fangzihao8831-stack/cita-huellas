@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import type { LiveBatchEvent } from "../batch/index.js";
+import type { LiveBatchEvent } from "../batch/live-batch-coordinator.js";
 
 export type LiveOutputFormat = "human" | "json";
 

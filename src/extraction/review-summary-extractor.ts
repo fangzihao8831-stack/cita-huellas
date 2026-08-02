@@ -1,7 +1,7 @@
 import type { Page } from "playwright";
 
-import { appointmentApplicantHash } from "../booking/index.js";
-import type { ReviewSummaryObservation } from "../orchestration/index.js";
+import { appointmentApplicantHash } from "../booking/baseline-guard.js";
+import type { ReviewSummaryObservation } from "../orchestration/types.js";
 import {
   collectDomRecords,
   hasKnownFields,

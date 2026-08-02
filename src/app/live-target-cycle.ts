@@ -1,4 +1,4 @@
-import type { BatchAttemptResult } from "../batch/index.js";
+import type { BatchAttemptResult } from "../batch/live-batch-coordinator.js";
 
 export interface LiveTargetCursor {
   targetIndex: number;

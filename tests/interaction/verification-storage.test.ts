@@ -5,8 +5,8 @@ import { afterEach, expect, test } from "vitest";
 
 import {
   VerificationStorage,
-  type VerificationResult,
-} from "../../src/interaction/index.js";
+} from "../../src/interaction/verification-storage.js";
+import type { VerificationResult } from "../../src/interaction/verification.js";
 
 const workspaces: string[] = [];
 

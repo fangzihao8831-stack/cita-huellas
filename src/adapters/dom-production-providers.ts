@@ -10,7 +10,7 @@ import type {
   ConfirmedCommitProof,
   DurableConfirmation,
   ReviewSummaryObservation,
-} from "../orchestration/index.js";
+} from "../orchestration/types.js";
 import type { BookingCase } from "../domain/index.js";
 
 export interface ReviewSummaryDomExtractor {

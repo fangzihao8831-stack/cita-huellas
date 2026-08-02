@@ -3,7 +3,7 @@ import { relative } from "node:path";
 import {
   VerificationStorage,
   type VerificationStorageSettings,
-} from "../src/interaction/index.js";
+} from "../src/interaction/verification-storage.js";
 
 type Action = "ON" | "OFF" | "STATUS";
 

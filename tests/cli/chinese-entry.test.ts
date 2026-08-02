@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   runChineseCli,
   type ChineseCliDependencies,
-} from "../../src/cli/index.js";
+} from "../../src/cli/chinese-entry.js";
 
 function cliFixture(answers: readonly string[], summary: unknown = {}) {
   const pending = [...answers];
@@ -170,23 +170,26 @@ describe("中文统一入口", () => {
   });
 
   it("取消预约必须输入精确确认短语后直接执行", async () => {
-    const rejected = cliFixture(["4", "TEST-LOCATOR", "取消", "0"]);
+    const rejected = cliFixture(["4", "TEST-LOCATOR", "", "取消", "0"]);
     await runChineseCli(rejected.dependencies);
     expect(rejected.execute).not.toHaveBeenCalledWith("cancel:execute");
 
-    const confirmed = cliFixture(["4", "TEST-LOCATOR", "确认取消", "0"]);
+    const confirmed = cliFixture(["4", "TEST-LOCATOR", "applicant-a", "确认取消", "0"]);
     await runChineseCli(confirmed.dependencies);
     expect(confirmed.execute).toHaveBeenCalledWith(
       "cancel:execute",
       undefined,
-      { CITA_CANCELLATION_LOCATOR: "TEST-LOCATOR" },
+      {
+        CITA_CANCELLATION_LOCATOR: "TEST-LOCATOR",
+        CITA_CANCELLATION_APPLICANT_ID: "applicant-a",
+      },
     );
   });
 
   it("取消执行失败后仍可从同一入口重新明确确认", async () => {
     const fixture = cliFixture([
-      "4", "TEST-LOCATOR", "确认取消",
-      "4", "TEST-LOCATOR", "确认取消",
+      "4", "TEST-LOCATOR", "", "确认取消",
+      "4", "TEST-LOCATOR", "", "确认取消",
       "0",
     ]);
     let attempts = 0;

@@ -11,7 +11,7 @@ import {
   receiptHasExpectedContent,
   receiptHasExpectedLocator,
   renderHtmlReceiptToPdf,
-} from "../../src/receipt/index.js";
+} from "../../src/receipt/verified-pdf-exporter.js";
 
 async function realPdf(text: string): Promise<Buffer> {
   return renderHtmlReceiptToPdf(Buffer.from(

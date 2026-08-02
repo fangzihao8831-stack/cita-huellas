@@ -1,13 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { createRunUntilBatchPolicy } from "../../src/app/index.js";
+import { createRunUntilBatchPolicy } from "../../src/app/run-until-batch-policy.js";
 
 describe("start batch run-until policy", () => {
   it("keeps the complete workflow settings unchanged", () => {
     expect(createRunUntilBatchPolicy(null, 4)).toEqual({
       threads: 4,
       disableConfirmedApplicant: true,
-      reconcileApplicantStatus: true,
     });
   });
 
@@ -17,7 +16,6 @@ describe("start batch run-until policy", () => {
       expect(createRunUntilBatchPolicy(runUntil, 4)).toEqual({
         threads: 1,
         disableConfirmedApplicant: false,
-        reconcileApplicantStatus: false,
       });
     },
   );

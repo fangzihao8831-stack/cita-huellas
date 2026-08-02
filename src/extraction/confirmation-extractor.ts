@@ -1,7 +1,7 @@
 import type { Page } from "playwright";
 
 import { ConfirmationSource } from "../domain/index.js";
-import type { DurableConfirmation } from "../orchestration/index.js";
+import type { DurableConfirmation } from "../orchestration/types.js";
 import { normalizeText } from "../recognition/normalize.js";
 import {
   collectDomRecords,

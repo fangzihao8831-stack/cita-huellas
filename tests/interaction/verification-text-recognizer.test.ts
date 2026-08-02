@@ -13,7 +13,7 @@ import {
   recognizeVerificationText,
   type VerificationModelProcess,
   type VerificationModelSpawn,
-} from "../../src/interaction/index.js";
+} from "../../src/interaction/verification-text-recognizer.js";
 
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",

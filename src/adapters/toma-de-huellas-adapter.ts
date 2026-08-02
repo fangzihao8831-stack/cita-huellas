@@ -10,12 +10,12 @@ import {
   type RandomIndex,
   type VerifiedPageHandler,
 } from "../handlers/index.js";
-import {
-  ReviewSummaryVerifier,
-  type CommitConfirmationInput,
-  type ReviewSummaryObservation,
-} from "../orchestration/index.js";
-import { sanitizedPageFingerprint } from "../privacy/index.js";
+import { ReviewSummaryVerifier } from "../orchestration/review-summary-verifier.js";
+import type {
+  CommitConfirmationInput,
+  ReviewSummaryObservation,
+} from "../orchestration/types.js";
+import { sanitizedPageFingerprint } from "../privacy/fingerprint.js";
 import {
   CapabilityExtractor,
   HandlerRegistry,
@@ -30,19 +30,11 @@ import {
   LIVE_BROWSER_CLICK_DELAY_MS,
   type BrowserActionSequence,
   type BrowserActionSleep,
-  type FinalSubmitDispatcher,
-  type RunBoundBrowserContext,
-} from "../runtime/index.js";
+} from "../runtime/browser-action-sequence.js";
+import type { FinalSubmitDispatcher } from "../runtime/single-submit-dispatcher.js";
+import type { RunBoundBrowserContext } from "../runtime/run-browser-context.js";
 import type { PageChangeObserver } from "../observability/index.js";
-import type { PersistedCheckpoint } from "../workflow/index.js";
-import type {
-  InteractionCheckpoint,
-  InteractionCheckpointState,
-  InteractionProvider,
-  InteractionResult,
-  PersistedInteractionCheckpoint,
-} from "../interaction/index.js";
-import { VerificationWorkflowError } from "../interaction/index.js";
+import { VerificationWorkflowError } from "../interaction/verification.js";
 import { createDomReviewSummaryProvider } from "./dom-production-providers.js";
 import type { RunUntilCheckpoint } from "./run-until-policy.js";
 
@@ -51,6 +43,14 @@ export interface AdapterTerminalTransitionInput {
   readonly transitions: number;
   readonly lastMarker: string | null;
   readonly reason: string;
+}
+
+export interface PersistedCheckpoint {
+  readonly state: PageState;
+  readonly handlerId: string;
+  readonly marker: string;
+  readonly fingerprint: string;
+  readonly transition: number;
 }
 
 export interface VerificationReloadRecovery {
@@ -62,29 +62,12 @@ export interface VerificationReloadRecovery {
   restoreAppointmentSelection(): Promise<boolean>;
 }
 
-export interface BeginAdapterInteractionInput {
-  readonly checkpointId: string;
-  readonly pageState: PageState.INTERACTION_GATE;
-  readonly fingerprint: string;
-  readonly deadlineAt: string;
-}
-
 export interface AdapterDurabilityRuntime {
   heartbeat(): Promise<void>;
   checkpoint(checkpoint: PersistedCheckpoint): Promise<void>;
   captureErrorEvidence(): Promise<ErrorEvidence | null>;
   transitionError(evidence: ErrorEvidence): Promise<AdapterRunResult>;
   loadCheckpoint?(): Promise<PersistedCheckpoint | null>;
-  beginInteraction?(
-    input: BeginAdapterInteractionInput,
-  ): Promise<PersistedInteractionCheckpoint>;
-  interactionCheckpointState?(
-    checkpoint: InteractionCheckpoint,
-  ): Promise<InteractionCheckpointState | null>;
-  settleInteraction?(
-    checkpoint: InteractionCheckpoint,
-    result: Extract<InteractionResult, "CANCELLED" | "TIMEOUT">,
-  ): Promise<void>;
   transitionAdapterActionRequired?(
     input: AdapterTerminalTransitionInput,
   ): Promise<AdapterRunResult>;
@@ -105,8 +88,6 @@ export interface TomaDeHuellasAdapterOptions {
   readonly extractor?: CapabilityExtractor;
   readonly recognizer?: PageRecognizer;
   readonly durability?: AdapterDurabilityRuntime;
-  readonly interactionProvider?: InteractionProvider;
-  readonly interactionCheckpointIdFactory?: () => string;
   readonly verification?: (
     page: Page,
     recovery: VerificationReloadRecovery,
@@ -486,7 +467,6 @@ export class TomaDeHuellasAdapter {
           };
         }
         if (
-          beforeState === PageState.INFORMATION &&
           this.#bookingCase.appointmentIntent === AppointmentIntent.CREATE_NEW &&
           await existingAppointmentNotice(page)
         ) {
@@ -1145,10 +1125,13 @@ export class TomaDeHuellasAdapter {
 
 async function existingAppointmentNotice(page: Page): Promise<boolean> {
   const text = normalizeText(
-    await page.locator("body").textContent({ timeout: 1_000 }).catch(() => "") ?? "",
+    await page.locator("body").innerText({ timeout: 1_000 }).catch(() => "") ?? "",
   );
-  return /\btienes citas? en vigor para este tramite\b/.test(text) &&
-    /\banular previamente (?:dicha |la )?cita\b/.test(text);
+  const activeAppointment =
+    /\btienes citas? en vigor para este tramite\b/.test(text) ||
+    /\bhas superado el maximo de citas en vigor para este tramite\b/.test(text);
+  return activeAppointment &&
+    /\banular previamente (?:(?:dicha|la|alguna) )?cita\b/.test(text);
 }
 
 function noSubmitDispatcher(
