@@ -65,10 +65,18 @@ const productionStatePath = join(
 );
 
 export async function prepareLiveCases(
-  options: { readonly silent?: boolean } = {},
+  options: {
+    readonly silent?: boolean;
+    readonly activeApplicantIds?: readonly string[];
+  } = {},
 ): Promise<void> {
   const vault = await readLocalApplicants(applicantSourcePath);
-  const enabled = vault.applicants.filter(({ enabled }) => enabled);
+  const activeApplicantIds = options.activeApplicantIds === undefined
+    ? null
+    : new Set(options.activeApplicantIds);
+  const enabled = vault.applicants.filter(({ enabled, id }) =>
+    enabled && (activeApplicantIds === null || activeApplicantIds.has(id))
+  );
   const now = new Date();
   const bookingCaseKey = await loadOrCreateKey(bookingCaseKeyPath);
   const previousBindings = await loadPreviousCaseBindings(
@@ -85,18 +93,20 @@ export async function prepareLiveCases(
     recoveryOnly?: boolean;
   }>;
   for (const applicant of vault.applicants) {
+    const isActive = applicant.enabled &&
+      (activeApplicantIds === null || activeApplicantIds.has(applicant.id));
     let procedure: string;
     try {
       procedure = resolveProcedureChoice(applicant.procedure);
     } catch (error) {
-      if (!applicant.enabled) continue;
+      if (!isActive) continue;
       throw error;
     }
     let caseId = previousBindings.get(applicant.id) ??
       `asturias-${applicant.id}-${procedureKey(procedure)}`;
     let result: Awaited<ReturnType<typeof createOrLoadCase>> | null;
     try {
-      if (applicant.enabled) {
+      if (isActive) {
         validateLiveApplicant(applicant);
         result = await createOrLoadCase(
           caseId,
@@ -127,7 +137,7 @@ export async function prepareLiveCases(
         procedureKey(procedure),
         applicantCaseFingerprint(applicant).replace(/^sha256:/, "").slice(0, 16),
       ].join("-");
-      result = applicant.enabled
+      result = isActive
         ? await createOrLoadCase(caseId, bookingCaseKey, applicant, procedure, now)
         : await loadExistingDisabledCase(
             caseId,
@@ -147,6 +157,7 @@ export async function prepareLiveCases(
       applicantFingerprint: applicantCaseFingerprint(applicant),
       caseId,
       interactionEventUri: pathToFileURL(interactionEventPath).href,
+      ...(applicant.enabled && !isActive ? { recoveryOnly: true } : {}),
       ...result,
     });
   }

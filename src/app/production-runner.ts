@@ -26,16 +26,9 @@ import type {
   Lease,
 } from "../lease/index.js";
 import type { InteractionProvider } from "../interaction/index.js";
-import type {
-  SubmitCoordinationStore,
-  TakeoverDecision,
-} from "../orchestration/index.js";
-import type {
-  ReceiptRecoveryInput,
-  ReceiptRecoveryTask,
-} from "../receipt/index.js";
+import type { SubmitCoordinationStore } from "../orchestration/index.js";
+import type { ReceiptRecoveryInput, ReceiptRecoveryTask } from "../receipt/index.js";
 import {
-  FinalSubmitDispatchError,
   ReservedSingleSubmitDispatcher,
   type FinalSubmitCommand,
   type FinalSubmitDispatcher,
@@ -56,9 +49,9 @@ export type ProductionRunReason =
   | "APPLICANT_MISMATCH"
   | "PREFERENCES_MISMATCH"
   | "NO_SLOTS"
-  | "RECONCILIATION_INCONCLUSIVE"
-  | "RECONCILIATION_SLOT_LOST"
+  | "CONFIRMATION_PARSE_FAILED"
   | "ADAPTER_ACTION_REQUIRED"
+  | "RUN_UNTIL_STOP"
   | "SITE_ACTION_REQUIRED"
   | "VERIFICATION_IMAGE_NOT_FOUND"
   | "VERIFICATION_MODEL_NOT_STARTED"
@@ -71,6 +64,7 @@ export type ProductionRunReason =
   | "ADAPTER_FAILED"
   | "CLEANUP_FAILED"
   | "INTERNAL_ERROR"
+  | "RECEIPT_SAVE_FAILED"
   | "RECEIPT_RETRY_REQUIRED"
   | null;
 
@@ -154,17 +148,8 @@ export type ProductionSubmitCoordination = Pick<
   | "consumeSubmitPermit"
   | "markSubmitUncertain"
   | "commitConfirmation"
-  | "prepareTakeover"
   | "commitRecoveredExisting"
 >;
-
-export type PendingCommitReconciliation =
-  | {
-      readonly kind: "CONFIRMED";
-      readonly receipt: ReceiptRecoveryInput;
-    }
-  | { readonly kind: "UNKNOWN" }
-  | { readonly kind: "SLOT_LOST" };
 
 export interface ProductionNoSlotsScheduler {
   /**
@@ -207,7 +192,7 @@ export interface ProductionRunCoordinatorDependencies {
     readonly workerId: string;
     readonly now: number;
   }) => Promise<void>;
-  /** Must call createFreshRunContext (or enforce the same empty-state checks). */
+  /** Must call createFingerprintedRunContext (or enforce the same guarantees). */
   readonly createFreshContext: (binding: {
     readonly caseId: string;
     readonly runId: string;
@@ -231,16 +216,6 @@ export interface ProductionRunCoordinatorDependencies {
     readonly baselineHash: string;
     readonly interactionProvider: InteractionProvider;
   }) => ProductionAdapter;
-  /** Performs authoritative reconciliation and persists its durable decision. */
-  readonly reconcilePendingCommit: (input: {
-    readonly bookingCase: BookingCase;
-    readonly session: ProductionRunSession;
-    readonly fence: FencingToken;
-    readonly currentRunId: string;
-    readonly previousRunId: string;
-    readonly attemptId: string;
-    readonly now: number;
-  }) => Promise<PendingCommitReconciliation>;
   readonly receiptInputFor: (input: {
     readonly bookingCaseId: string;
     readonly fence: FencingToken;
@@ -386,11 +361,12 @@ export class ProductionRunCoordinator {
           receiptStatus: bookingCase.receipt.status,
         });
         return {
-          outcome: RunOutcome.CONFIRMED,
-          reason:
-            receipt.status === ReceiptStatus.RETRY_REQUIRED
-              ? "RECEIPT_RETRY_REQUIRED"
-              : null,
+          outcome: receipt.status === ReceiptStatus.RETRY_REQUIRED
+            ? RunOutcome.ACTION_REQUIRED
+            : RunOutcome.CONFIRMED,
+          reason: receipt.status === ReceiptStatus.RETRY_REQUIRED
+            ? "RECEIPT_SAVE_FAILED"
+            : null,
           runId: null,
           nextRunId: null,
           browserStarted: false,
@@ -410,6 +386,18 @@ export class ProductionRunCoordinator {
           cleanup: { contextClosed: false, leaseReleased: false },
         };
       }
+    }
+    if (bookingCase.submission.count === 1) {
+      return {
+        outcome: RunOutcome.ACTION_REQUIRED,
+        reason: "CONFIRMATION_PARSE_FAILED",
+        runId: null,
+        nextRunId: null,
+        browserStarted: false,
+        submitted: false,
+        finalSubmitCount: 0,
+        cleanup: { contextClosed: false, leaseReleased: false },
+      };
     }
     const runId = safeId(this.dependencies.runIdFactory, "runId");
     const workerId = safeId(
@@ -472,25 +460,16 @@ export class ProductionRunCoordinator {
         throw new Error("browser context binding mismatch");
       }
 
-      if (bookingCase.submission.count === 1) {
-        draft = await this.reconcileTakeover(
-          bookingCase,
-          session,
-          fence,
-          runId,
-        );
-      } else {
-        draft = await this.runFreshAttempt(
-          bookingCase,
-          session,
-          fence,
-          runId,
-          workerId,
-          () => {
-            finalSubmitCount = 1;
-          },
-        );
-      }
+      draft = await this.runFreshAttempt(
+        bookingCase,
+        session,
+        fence,
+        runId,
+        workerId,
+        () => {
+          finalSubmitCount = 1;
+        },
+      );
     } catch (error) {
       if (error instanceof ProductionNoSlotsError && fence !== null) {
         browserStarted = error.browserStarted;
@@ -560,6 +539,9 @@ export class ProductionRunCoordinator {
           (
             draft.reason === "SITE_ACTION_REQUIRED" ||
             draft.reason === "ADAPTER_ACTION_REQUIRED" ||
+            draft.reason === "RUN_UNTIL_STOP" ||
+            draft.reason === "CONFIRMATION_PARSE_FAILED" ||
+            draft.reason === "RECEIPT_SAVE_FAILED" ||
             isVerificationReason(draft.reason)
           ) &&
           this.dependencies.retainSiteActionSession
@@ -650,11 +632,12 @@ export class ProductionRunCoordinator {
         receiptStatus: ReceiptStatus.PENDING,
       });
       return {
-        outcome: RunOutcome.CONFIRMED,
-        reason:
-          receipt.status === ReceiptStatus.RETRY_REQUIRED
-            ? "RECEIPT_RETRY_REQUIRED"
-            : null,
+        outcome: receipt.status === ReceiptStatus.RETRY_REQUIRED
+          ? RunOutcome.ACTION_REQUIRED
+          : RunOutcome.CONFIRMED,
+        reason: receipt.status === ReceiptStatus.RETRY_REQUIRED
+          ? "RECEIPT_SAVE_FAILED"
+          : null,
         nextRunId: null,
       };
     }
@@ -709,10 +692,11 @@ export class ProductionRunCoordinator {
       },
       clock: () => readClock(this.dependencies.clock),
     });
-    const dispatcher = new MeasuredSubmitDispatcher(
-      rawDispatcher,
-      onExternalSubmit,
-    );
+    let finalSubmitDispatched = false;
+    const dispatcher = new MeasuredSubmitDispatcher(rawDispatcher, () => {
+      finalSubmitDispatched = true;
+      onExternalSubmit();
+    });
     const adapter = this.dependencies.createAdapter({
       session,
       bookingCase: structuredClone(bookingCase),
@@ -727,20 +711,24 @@ export class ProductionRunCoordinator {
     try {
       result = await adapter.run(this.dependencies.adapterLimits);
     } catch (error) {
-      if (
-        error instanceof FinalSubmitDispatchError &&
-        error.code === "SUBMIT_RESULT_UNKNOWN"
-      ) {
-        return this.reconcileKnownAttempt(
-          bookingCase,
-          session,
-          fence,
-          runId,
-          runId,
-          attemptId,
-        );
+      if (finalSubmitDispatched) {
+        return {
+          outcome: RunOutcome.ACTION_REQUIRED,
+          reason: "CONFIRMATION_PARSE_FAILED",
+          nextRunId: null,
+        };
       }
       throw error;
+    }
+    if (
+      finalSubmitDispatched &&
+      result.outcome !== RunOutcome.CONFIRMED
+    ) {
+      return {
+        outcome: RunOutcome.ACTION_REQUIRED,
+        reason: "CONFIRMATION_PARSE_FAILED",
+        nextRunId: null,
+      };
     }
     if (result.outcome === RunOutcome.RETRY_SCHEDULED) {
       const scheduled = await this.dependencies.retryScheduler.scheduleNoSlots({
@@ -767,29 +755,22 @@ export class ProductionRunCoordinator {
       });
       const receipt = await this.dependencies.receiptRecoveryTask.run(receiptInput);
       return {
-        outcome: RunOutcome.CONFIRMED,
-        reason:
-          receipt.status === ReceiptStatus.RETRY_REQUIRED
-            ? "RECEIPT_RETRY_REQUIRED"
-            : null,
+        outcome: receipt.status === ReceiptStatus.RETRY_REQUIRED
+          ? RunOutcome.ACTION_REQUIRED
+          : RunOutcome.CONFIRMED,
+        reason: receipt.status === ReceiptStatus.RETRY_REQUIRED
+          ? "RECEIPT_SAVE_FAILED"
+          : null,
         nextRunId: null,
       };
-    }
-    if (result.outcome === RunOutcome.UNKNOWN_COMMIT_RESULT) {
-      return this.reconcileKnownAttempt(
-        bookingCase,
-        session,
-        fence,
-        runId,
-        runId,
-        attemptId,
-      );
     }
     if (result.outcome === RunOutcome.ACTION_REQUIRED) {
       return {
         outcome: RunOutcome.ACTION_REQUIRED,
         reason: isVerificationReason(result.reason)
           ? result.reason
+          : result.reason?.startsWith("RUN_UNTIL_")
+          ? "RUN_UNTIL_STOP"
           : "ADAPTER_ACTION_REQUIRED",
         nextRunId: null,
       };
@@ -797,93 +778,6 @@ export class ProductionRunCoordinator {
     return {
       outcome: result.outcome,
       reason: result.outcome === RunOutcome.FAILED ? "ADAPTER_FAILED" : null,
-      nextRunId: null,
-    };
-  }
-
-  private async reconcileTakeover(
-    bookingCase: BookingCase,
-    session: ProductionRunSession,
-    fence: FencingToken,
-    runId: string,
-  ): Promise<ResultDraft> {
-    const previousRunId = bookingCase.submission.dispatchedByRunId;
-    if (previousRunId === null) {
-      return {
-        outcome: RunOutcome.UNKNOWN_COMMIT_RESULT,
-        reason: "RECONCILIATION_INCONCLUSIVE",
-        nextRunId: null,
-      };
-    }
-    const reading = readClock(this.dependencies.clock);
-    const takeover: TakeoverDecision =
-      await this.dependencies.coordination.prepareTakeover({
-        fence,
-        previousRunId,
-        at: reading.iso,
-        now: reading.epochMs,
-      });
-    if (takeover.action !== "RECONCILE") {
-      return {
-        outcome: RunOutcome.UNKNOWN_COMMIT_RESULT,
-        reason: "RECONCILIATION_INCONCLUSIVE",
-        nextRunId: null,
-      };
-    }
-    return this.reconcileKnownAttempt(
-      bookingCase,
-      session,
-      fence,
-      runId,
-      previousRunId,
-      takeover.attemptId,
-    );
-  }
-
-  private async reconcileKnownAttempt(
-    bookingCase: BookingCase,
-    session: ProductionRunSession,
-    fence: FencingToken,
-    currentRunId: string,
-    previousRunId: string,
-    attemptId: string,
-  ): Promise<ResultDraft> {
-    const reconciliation = await this.dependencies.reconcilePendingCommit({
-      bookingCase: structuredClone(bookingCase),
-      session,
-      fence,
-      currentRunId,
-      previousRunId,
-      attemptId,
-      now: readClock(this.dependencies.clock).epochMs,
-    });
-    if (reconciliation.kind === "CONFIRMED") {
-      const receiptInput = await this.dependencies.receiptInputFor({
-        bookingCaseId: bookingCase.caseId,
-        fence,
-        runId: currentRunId,
-        session,
-      });
-      const receipt = await this.dependencies.receiptRecoveryTask.run(receiptInput);
-      return {
-        outcome: RunOutcome.CONFIRMED,
-        reason:
-          receipt.status === ReceiptStatus.RETRY_REQUIRED
-            ? "RECEIPT_RETRY_REQUIRED"
-            : null,
-        nextRunId: null,
-      };
-    }
-    if (reconciliation.kind === "SLOT_LOST") {
-      return {
-        outcome: RunOutcome.SLOT_LOST,
-        reason: "RECONCILIATION_SLOT_LOST",
-        nextRunId: null,
-      };
-    }
-    return {
-      outcome: RunOutcome.UNKNOWN_COMMIT_RESULT,
-      reason: "RECONCILIATION_INCONCLUSIVE",
       nextRunId: null,
     };
   }

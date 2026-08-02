@@ -143,9 +143,11 @@ export class BrowserActionSequence {
     } finally {
       let pauseMs = 0;
       let pauseReason: NonNullable<BrowserActionTimingEvent["pauseReason"]>;
-      if (outcome === "SUCCEEDED" && shouldPauseAfterAction && this.#delayMs > 0) {
+      if (outcome === "SUCCEEDED" && this.#delayMs > 0) {
         pauseMs = this.#nextDelayMs(this.#delayMs);
-        pauseReason = "AFTER_SUCCESS";
+        pauseReason = shouldPauseAfterAction
+          ? "AFTER_SUCCESS"
+          : "DESTINATION_HANDOFF";
         await this.#sleep(page, pauseMs);
       } else if (outcome === "FAILED") {
         pauseReason = "ACTION_FAILED";

@@ -117,16 +117,43 @@ test("点击最终取消后，网页显示预约已取消", async ({ browser }) 
   const runId = "cancel-confirm-success";
   const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
   try {
+    const cancellation = preparer(fixture.origin);
+    const input = {
+      session,
+      bookingCase,
+      runId,
+      appointmentLocator: "FIX-LOC-1",
+    };
+    const prepared = await cancellation.prepare(input);
+    expect(fixture.counts.finalCancellation).toBe(0);
+    const result = await cancellation.confirmPrepared(input, prepared);
+    const page = await session.page();
+    expect(result.finalCancellationClicked).toBe(true);
+    expect(new URL(page.url()).pathname).toBe("/cancel/confirm");
+    await expect(page.locator("body")).toContainText("Cita anulada");
+    expect(fixture.counts.finalCancellation).toBe(1);
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
+test("accepts a native cancellation confirmation before verifying cancellation", async ({
+  browser,
+}) => {
+  const fixture = await cancellationFixture({ nativeFinalConfirmation: true });
+  const bookingCase = testBookingCase();
+  const runId = "cancel-confirm-native";
+  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  try {
     const result = await preparer(fixture.origin).confirm({
       session,
       bookingCase,
       runId,
       appointmentLocator: "FIX-LOC-1",
     });
-    const page = await session.page();
+
     expect(result.finalCancellationClicked).toBe(true);
-    expect(new URL(page.url()).pathname).toBe("/cancel/confirm");
-    await expect(page.locator("body")).toContainText("Cita anulada");
     expect(fixture.counts.finalCancellation).toBe(1);
   } finally {
     await session.close();
@@ -191,6 +218,7 @@ async function cancellationFixture(
   options: {
     readonly clearLocatorAfterFill?: boolean;
     readonly missingAppointmentField?: boolean;
+    readonly nativeFinalConfirmation?: boolean;
   } = {},
 ): Promise<CancellationFixture> {
   const counts = { lookup: 0, finalCancellation: 0 };
@@ -263,7 +291,9 @@ async function cancellationFixture(
         <main>
           <h1>Información</h1>
           <input id="btnSubmit" type="button" value="Aceptar"
-            onclick="location.href='/cancel/confirm'">
+            onclick="${options.nativeFinalConfirmation
+              ? "if (!window.confirm('¿Desea anular la cita seleccionada?')) return; "
+              : ""}location.href='/cancel/confirm'">
         </main>
       `);
       return;

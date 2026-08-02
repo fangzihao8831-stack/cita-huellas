@@ -44,12 +44,22 @@ import type {
 } from "../interaction/index.js";
 import { VerificationWorkflowError } from "../interaction/index.js";
 import { createDomReviewSummaryProvider } from "./dom-production-providers.js";
+import type { RunUntilCheckpoint } from "./run-until-policy.js";
 
 export interface AdapterTerminalTransitionInput {
   readonly finalState: PageState;
   readonly transitions: number;
   readonly lastMarker: string | null;
   readonly reason: string;
+}
+
+export interface VerificationReloadRecovery {
+  /**
+   * Re-observe the page after a CAPTCHA refresh. Returns false when the site
+   * moved back to an earlier booking step, so the normal state machine can
+   * continue from there instead of filling a CAPTCHA on the wrong page.
+   */
+  restoreAppointmentSelection(): Promise<boolean>;
 }
 
 export interface BeginAdapterInteractionInput {
@@ -97,7 +107,10 @@ export interface TomaDeHuellasAdapterOptions {
   readonly durability?: AdapterDurabilityRuntime;
   readonly interactionProvider?: InteractionProvider;
   readonly interactionCheckpointIdFactory?: () => string;
-  readonly verification?: (page: Page) => Promise<void>;
+  readonly verification?: (
+    page: Page,
+    recovery: VerificationReloadRecovery,
+  ) => Promise<void>;
   readonly confirmationProvider?: (
     page: Page,
     bookingCase: BookingCase,
@@ -109,8 +122,13 @@ export interface TomaDeHuellasAdapterOptions {
   readonly pageChangeObserver?: PageChangeObserver;
   /** Runs only after an otherwise unattributed browser timeout. */
   readonly proxyResponsivenessCheck?: () => Promise<boolean>;
-  /** Stop as soon as availability is observed, before selecting a slot. */
+  /** Stop a read-only availability probe before slot selection or verification. */
   readonly stopAtAvailableSlot?: boolean;
+  /**
+   * Run the normal workflow only until this user-selected point. Any selected
+   * point also makes REVIEW a mandatory no-submit fallback.
+   */
+  readonly runUntil?: RunUntilCheckpoint;
 }
 
 export interface AdapterRunLimits {
@@ -226,6 +244,30 @@ async function observePostActionPage(
   return { capabilities, state };
 }
 
+/**
+ * A CAPTCHA advance can remove its controls before the review form has fully
+ * rendered. Do not create an interaction checkpoint from that transient DOM.
+ * A visible review form wins over any stale CAPTCHA marker left by the page.
+ */
+async function observePostVerificationPage(
+  page: Page,
+  extractor: CapabilityExtractor,
+  recognizer: PageRecognizer,
+): Promise<{ capabilities: PageCapabilities; state: PageState }> {
+  const deadlineAt = Date.now() + 2_000;
+  let observation = await observePostActionPage(page, extractor, recognizer);
+  do {
+    if (hasCapability(observation.capabilities, "reviewSummary")) {
+      return { ...observation, state: PageState.REVIEW };
+    }
+    if (isAllowedAfterInteraction(observation.state)) return observation;
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return observation;
+    await page.waitForTimeout(Math.min(100, remainingMs));
+    observation = await observePostActionPage(page, extractor, recognizer);
+  } while (true);
+}
+
 function isAllowedAfterInteraction(state: PageState): boolean {
   return ![
     PageState.UNKNOWN,
@@ -260,6 +302,7 @@ export class TomaDeHuellasAdapter {
   readonly #reviewSummaryProvider: TomaDeHuellasAdapterOptions["reviewSummaryProvider"];
   readonly #pageChangeObserver: PageChangeObserver | null;
   readonly #stopAtAvailableSlot: boolean;
+  readonly #runUntil: RunUntilCheckpoint | null;
   readonly #proxyResponsivenessCheck: (() => Promise<boolean>) | undefined;
   #started = false;
   #confirmationPersisted = false;
@@ -268,7 +311,10 @@ export class TomaDeHuellasAdapter {
   public constructor(options: TomaDeHuellasAdapterOptions) {
     this.#session = options.session;
     this.#bookingCase = structuredClone(options.bookingCase);
-    this.#dispatcher = options.finalSubmitDispatcher;
+    this.#runUntil = options.runUntil ?? null;
+    this.#dispatcher = this.#runUntil === null
+      ? options.finalSubmitDispatcher
+      : noSubmitDispatcher(options.finalSubmitDispatcher);
     this.#randomOfficeIndex = options.randomOfficeIndex;
     this.#actionSequence = options.actionSequence;
     this.#actionDelayMs = options.actionDelayMs ?? 0;
@@ -429,6 +475,12 @@ export class TomaDeHuellasAdapter {
           wallDeadlineAt,
         );
         if (beforeError !== null) return beforeError;
+        const runUntilStop = this.#runUntilStop(
+          beforeState,
+          transition,
+          lastMarker,
+        );
+        if (runUntilStop !== null) return runUntilStop;
         if (this.#stopAtAvailableSlot && beforeState === PageState.SLOT) {
           return {
             outcome: RunOutcome.ACTION_REQUIRED,
@@ -436,6 +488,18 @@ export class TomaDeHuellasAdapter {
             transitions: transition,
             lastMarker,
             reason: "AVAILABILITY_FOUND_DRY_RUN_STOP",
+          };
+        }
+        if (
+          this.#stopAtAvailableSlot &&
+          beforeState === PageState.INTERACTION_GATE
+        ) {
+          return {
+            outcome: RunOutcome.ACTION_REQUIRED,
+            finalState: PageState.INTERACTION_GATE,
+            transitions: transition,
+            lastMarker,
+            reason: "INTERACTION_GATE_DRY_RUN_STOP",
           };
         }
         if (beforeState !== previousState) stateEnteredAt = now;
@@ -595,6 +659,12 @@ export class TomaDeHuellasAdapter {
           page,
           capabilities: after.capabilities,
         });
+        const postActionRunUntilStop = this.#runUntilStop(
+          after.state,
+          transition + 1,
+          action.marker,
+        );
+        if (postActionRunUntilStop !== null) return postActionRunUntilStop;
         const capturedAfterAction = await this.#bounded(
           () => this.#captureErrorEvidence(),
           wallDeadlineAt,
@@ -792,6 +862,49 @@ export class TomaDeHuellasAdapter {
     return null;
   }
 
+  #runUntilStop(
+    state: PageState,
+    transitions: number,
+    lastMarker: string | null,
+  ): AdapterRunResult | null {
+    const requested = this.#runUntil;
+    if (requested === null) return null;
+    if (
+      state === PageState.UNKNOWN_PAGE ||
+      state === PageState.AMBIGUOUS_PAGE
+    ) {
+      return {
+        outcome: RunOutcome.ACTION_REQUIRED,
+        finalState: state,
+        transitions,
+        lastMarker,
+        reason: "RUN_UNTIL_PAGE_CHANGED_STOP",
+      };
+    }
+    const requestedState = requested === "VERIFICATION"
+      ? PageState.INTERACTION_GATE
+      : PageState[requested];
+    if (state === requestedState) {
+      return {
+        outcome: RunOutcome.ACTION_REQUIRED,
+        finalState: state,
+        transitions,
+        lastMarker,
+        reason: "RUN_UNTIL_CHECKPOINT_REACHED",
+      };
+    }
+    if (state === PageState.REVIEW) {
+      return {
+        outcome: RunOutcome.ACTION_REQUIRED,
+        finalState: state,
+        transitions,
+        lastMarker,
+        reason: "RUN_UNTIL_REVIEW_FALLBACK",
+      };
+    }
+    return null;
+  }
+
   #terminalError(
     state: PageState,
     transitions: number,
@@ -880,7 +993,13 @@ export class TomaDeHuellasAdapter {
     if (!this.#verificationAttempted && this.#verification) {
       this.#verificationAttempted = true;
       try {
-        await this.#verification(page);
+        await this.#verification(page, {
+          restoreAppointmentSelection: () =>
+            this.#restoreAppointmentSelectionAfterVerificationReload(
+              page,
+              wallDeadlineAt,
+            ),
+        });
       } catch (error) {
         if (error instanceof VerificationWorkflowError) {
           return failure(error.code);
@@ -889,10 +1008,21 @@ export class TomaDeHuellasAdapter {
       }
     }
     const afterVerification = await this.#bounded(
-      () => observePostActionPage(page, this.#extractor, this.#recognizer),
+      () => observePostVerificationPage(
+        page,
+        this.#extractor,
+        this.#recognizer,
+      ),
       wallDeadlineAt,
     );
+    const runUntilStop = this.#runUntilStop(
+      afterVerification.state,
+      transitions + 1,
+      lastMarker,
+    );
+    if (runUntilStop !== null) return runUntilStop;
     if (isAllowedAfterInteraction(afterVerification.state)) {
+      this.#verificationAttempted = false;
       return null;
     }
     if (
@@ -989,8 +1119,21 @@ export class TomaDeHuellasAdapter {
     wallDeadlineAt: number,
   ): Promise<void> {
     if (!hasCapability(capabilities, "slotList")) return;
+    const radios = page.getByRole("radio");
+    let hasSelectableRadio = false;
+    for (let index = 0; index < await radios.count(); index += 1) {
+      const radio = radios.nth(index);
+      if (
+        await radio.isVisible().catch(() => false) &&
+        await radio.isEnabled().catch(() => false)
+      ) {
+        hasSelectableRadio = true;
+        break;
+      }
+    }
+    if (!hasSelectableRadio) return;
     const slot = await this.#bounded(
-      () => findEarliestSlot(page.getByRole("radio"), this.#bookingCase),
+      () => findEarliestSlot(radios, this.#bookingCase),
       wallDeadlineAt,
     );
     const select = async (): Promise<void> => {
@@ -1018,6 +1161,23 @@ export class TomaDeHuellasAdapter {
       await this.#bounded(select, wallDeadlineAt);
     }
     this.#session.rememberSelectedSlot("selected-in-this-run");
+  }
+
+  async #restoreAppointmentSelectionAfterVerificationReload(
+    page: Page,
+    wallDeadlineAt: number,
+  ): Promise<boolean> {
+    const observed = await this.#bounded(
+      () => observePostActionPage(page, this.#extractor, this.#recognizer),
+      wallDeadlineAt,
+    );
+    if (observed.state !== PageState.INTERACTION_GATE) return false;
+    await this.#selectEarliestSlotBeforeVerification(
+      page,
+      observed.capabilities,
+      wallDeadlineAt,
+    );
+    return true;
   }
 
   #actionRequired(
@@ -1059,4 +1219,15 @@ export class TomaDeHuellasAdapter {
       if (timer !== undefined) clearTimeout(timer);
     }
   }
+}
+
+function noSubmitDispatcher(
+  dispatcher: FinalSubmitDispatcher,
+): FinalSubmitDispatcher {
+  return {
+    binding: { ...dispatcher.binding },
+    dispatch: async () => {
+      throw new Error("RUN_UNTIL_FINAL_SUBMIT_FORBIDDEN");
+    },
+  };
 }

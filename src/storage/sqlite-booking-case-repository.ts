@@ -73,12 +73,27 @@ export class ExpiredAuthorizationRenewalError extends Error {
   }
 }
 
+export interface SqliteBookingCaseRepositoryOptions {
+  readonly readOnly?: boolean;
+}
+
 export class SqliteBookingCaseRepository implements BookingCaseRepository {
   private readonly database: DatabaseSync;
   private readonly authorizationVerifier = new AuthorizationVerifier();
 
-  constructor(path: string, private readonly encryptionKey: Buffer) {
+  constructor(
+    path: string,
+    private readonly encryptionKey: Buffer,
+    options: SqliteBookingCaseRepositoryOptions = {},
+  ) {
     if (encryptionKey.length !== 32) throw new Error("booking case encryption key must be 32 bytes");
+    if (options.readOnly) {
+      this.database = new DatabaseSync(path, {
+        readOnly: true,
+        timeout: 5_000,
+      });
+      return;
+    }
     this.database = new DatabaseSync(path);
     this.database.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
     this.database.exec(`

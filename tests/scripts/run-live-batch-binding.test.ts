@@ -6,12 +6,19 @@ import { promisify } from "node:util";
 
 import { describe, expect, it } from "vitest";
 
-import type { BookingCase } from "../../src/domain/index.js";
+import { deriveProductionSubkeys } from "../../src/app/index.js";
+import {
+  BookingCaseStatus,
+  ConfirmationSource,
+  ReceiptStatus,
+  type BookingCase,
+} from "../../src/domain/index.js";
 import {
   EncryptedJsonStore,
   applicantCaseFingerprint,
   type LocalApplicant,
 } from "../../src/security/index.js";
+import { SqliteBookingCaseRepository } from "../../src/storage/index.js";
 
 const run = promisify(execFile);
 
@@ -87,6 +94,99 @@ describe("run-live-batch applicant binding", () => {
     );
     expect(config.caseId).not.toContain(CURRENT_APPLICANT.id);
   }, 20_000);
+
+  it("prepares only the frozen first N enabled applicants", async () => {
+    const repository = process.cwd();
+    const root = await mkdtemp(join(tmpdir(), "cita-batch-binding-limit-"));
+    const workspace = join(root, "workspace");
+    const local = join(root, "local");
+    const roaming = join(root, "roaming");
+    await mkdir(workspace, { recursive: true });
+    await writeFile(
+      join(workspace, "applicant.local.json"),
+      JSON.stringify({
+        applicants: [
+          CURRENT_APPLICANT,
+          {
+            ...REPLACEMENT_APPLICANT,
+            email: "not-an-email",
+          },
+        ],
+      }),
+    );
+    await writeFile(join(workspace, "network.local.json"), JSON.stringify({
+      networkMode: "proxy-only",
+      proxyFile: "proxies.local.txt",
+      threads: 1,
+      routeCooldownSeconds: 60,
+      cycleDelaySeconds: 1,
+    }));
+    await writeFile(join(workspace, "proxies.local.txt"), "");
+
+    await expectNoRouteFailure(runBatch(
+      repository,
+      workspace,
+      local,
+      roaming,
+      { CITA_CASE_LIMIT: "1" },
+    ));
+
+    await expectCurrentBinding(liveConfigPath(local), CURRENT_APPLICANT);
+  }, 20_000);
+
+  it("does not auto-repair or consult an already-confirmed case during default start", async () => {
+    const repository = process.cwd();
+    const root = await mkdtemp(join(tmpdir(), "cita-batch-no-confirmed-repair-"));
+    const workspace = join(root, "workspace");
+    const local = join(root, "local");
+    const roaming = join(root, "roaming");
+    await prepareNoRouteWorkspace(workspace, CURRENT_APPLICANT);
+    await expectNoRouteFailure(runBatch(repository, workspace, local, roaming));
+
+    const config = JSON.parse(
+      await readFile(liveConfigPath(local), "utf8"),
+    );
+    const bookingKey = Buffer.from(
+      (await readFile(config.bookingCaseKeyPath, "utf8")).trim(),
+      "base64",
+    );
+    const envelope = await new EncryptedJsonStore(bookingKey).read<{
+      readonly cases: readonly BookingCase[];
+    }>(config.bookingCaseUri);
+    const confirmed = structuredClone(envelope.cases[0]!);
+    confirmed.status = BookingCaseStatus.CONFIRMED;
+    confirmed.submission = {
+      count: 1,
+      dispatchedAt: "2026-07-30T10:00:00.000Z",
+      dispatchedByRunId: "run-already-confirmed",
+    };
+    confirmed.confirmation = {
+      confirmationId: "CONFIRMED-WITHOUT-RECEIPT",
+      source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+      confirmedAt: "2026-07-30T10:00:01.000Z",
+      appointmentAt: null,
+    };
+    confirmed.receipt = {
+      status: ReceiptStatus.RETRY_REQUIRED,
+      receiptRef: null,
+      updatedAt: "2026-07-30T10:00:02.000Z",
+    };
+    const keys = deriveProductionSubkeys(bookingKey);
+    const state = new SqliteBookingCaseRepository(
+      join(local, "cita-huellas-assistant", "state.sqlite"),
+      keys.state,
+    );
+    try {
+      await state.importOrLoadContract(confirmed);
+    } finally {
+      state.close();
+      keys.state.fill(0);
+      keys.receipt.fill(0);
+      bookingKey.fill(0);
+    }
+
+    await expectNoRouteFailure(runBatch(repository, workspace, local, roaming));
+  }, 20_000);
 });
 
 const CURRENT_APPLICANT: LocalApplicant = {
@@ -135,6 +235,7 @@ async function runBatch(
   workspace: string,
   local: string,
   roaming: string,
+  environment: Readonly<Record<string, string>> = {},
 ) {
   return run(
     process.execPath,
@@ -149,6 +250,7 @@ async function runBatch(
         LOCALAPPDATA: local,
         APPDATA: roaming,
         DISCORD_NOTIFICATIONS_ENABLED: "0",
+        ...environment,
       },
     },
   );

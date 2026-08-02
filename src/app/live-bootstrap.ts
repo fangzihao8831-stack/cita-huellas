@@ -166,6 +166,9 @@ export async function runLiveBootstrap(
       (
         execution.result.reason === "SITE_ACTION_REQUIRED" ||
         execution.result.reason === "ADAPTER_ACTION_REQUIRED" ||
+        execution.result.reason === "CONFIRMATION_PARSE_FAILED" ||
+        execution.result.reason === "RECEIPT_SAVE_FAILED" ||
+        execution.result.reason === "RUN_UNTIL_STOP" ||
         execution.result.reason?.startsWith("VERIFICATION_")
       ) &&
       execution.result.browserStarted &&

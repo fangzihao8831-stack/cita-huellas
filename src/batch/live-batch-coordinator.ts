@@ -20,6 +20,8 @@ export type BatchAttemptOutcome =
   | "PAGE_REJECTED"
   | "RATE_LIMITED"
   | "TARGET_TIMEOUT"
+  | "ACTION_REQUIRED"
+  | "STOPPED_AT_CHECKPOINT"
   | "OTHER_FAILURE";
 
 export interface BatchAttemptResult {
@@ -155,10 +157,15 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
       await this.#saveCheckpoint(states);
       settled = await Promise.allSettled(
         Array.from({ length: workerCount }, (_, index) =>
-          this.#worker(index + 1, states, confirmed, stop.signal).catch((error) => {
-            stop.abort(error);
-            throw error;
-          })
+          this.#worker(
+            index + 1,
+            states,
+            confirmed,
+            stop.signal,
+          ).catch((error) => {
+              stop.abort(error);
+              throw error;
+            })
         ),
       );
     } finally {
@@ -239,6 +246,11 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         routeId: routeLease.route.id,
         outcome: result.outcome,
       });
+
+      if (signal.aborted) {
+        state.leased = false;
+        return;
+      }
 
       if (result.outcome === "CONFIRMED") {
         confirmed.add(state.applicant.id);
@@ -363,7 +375,12 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
 }
 
 function routeDisposition(outcome: BatchAttemptOutcome): LiveNetworkRouteDisposition {
-  if (outcome === "CONFIRMED" || outcome === "PAGE_REJECTED") return "SUCCESS";
+  if (
+    outcome === "CONFIRMED" ||
+    outcome === "PAGE_REJECTED" ||
+    outcome === "ACTION_REQUIRED" ||
+    outcome === "STOPPED_AT_CHECKPOINT"
+  ) return "SUCCESS";
   return outcome;
 }
 

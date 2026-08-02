@@ -147,6 +147,27 @@ describe("SqliteBookingCaseRepository", () => {
     );
   });
 
+  it("supports status reads through a database-enforced read-only connection", async () => {
+    const path = join(await mkdtemp(join(tmpdir(), "cita-cases-")), "state.sqlite");
+    const key = randomBytes(32);
+    const writer = new SqliteBookingCaseRepository(path, key);
+    const initial = makeCase();
+    await writer.importOrLoadContract(initial);
+    writer.close();
+    const before = await readFile(path);
+
+    const reader = new SqliteBookingCaseRepository(path, key, {
+      readOnly: true,
+    });
+    await expect(reader.get(initial.caseId)).resolves.toEqual(initial);
+    await expect(
+      reader.importOrLoadContract(makeCase("read-only-new-case")),
+    ).rejects.toThrow(/read.?only/i);
+    reader.close();
+
+    expect(await readFile(path)).toEqual(before);
+  });
+
   it("persists encrypted case data behind the exact durable lease fence", async () => {
     const { path, leases, lease, repository } = await setup();
     await repository.insert(makeCase(), lease, NOW + 1);

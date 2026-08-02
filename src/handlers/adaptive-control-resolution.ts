@@ -100,6 +100,235 @@ export async function waitForUniqueSelectContainingTarget(
   } while (true);
 }
 
+type SelectOptionSnapshot = {
+  readonly value: string;
+  readonly label: string;
+  readonly disabled: boolean;
+  readonly selected: boolean;
+};
+
+type ProcedureSelectSnapshot = {
+  readonly locator: Locator;
+  readonly index: number;
+  readonly context: string;
+  readonly options: readonly SelectOptionSnapshot[];
+};
+
+export type ProcedureSelectionAction = (
+  select: Locator,
+  targets: readonly string[],
+) => Promise<void>;
+
+export interface ResolveDependentProcedureSelectionOptions {
+  /** Maximum time for controls populated by a previous select event to appear. */
+  readonly waitMs: number;
+  /** The caller owns action sequencing, pacing, and observability. */
+  readonly selectOption: ProcedureSelectionAction;
+}
+
+function optionMatchesTargets(
+  option: Pick<SelectOptionSnapshot, "value" | "label">,
+  targets: readonly string[],
+): boolean {
+  const value = normalizeText(option.value);
+  const label = normalizeText(option.label);
+  return targets.map(normalizeText).filter(Boolean).some((target) =>
+    label === target ||
+    label.includes(target) ||
+    (label.length > 0 && target.includes(label)) ||
+    value === target ||
+    value.includes(target),
+  );
+}
+
+function optionLabelMatchesTargets(
+  option: Pick<SelectOptionSnapshot, "label">,
+  targets: readonly string[],
+): boolean {
+  const label = normalizeText(option.label);
+  return targets.map(normalizeText).filter(Boolean).some((target) =>
+    label === target ||
+    label.includes(target) ||
+    (label.length > 0 && target.includes(label)),
+  );
+}
+
+function selectedOptionMatchesTargets(
+  snapshot: ProcedureSelectSnapshot,
+  targets: readonly string[],
+): boolean {
+  return snapshot.options.some((option) =>
+    option.selected && optionMatchesTargets(option, targets)
+  );
+}
+
+function selectedOptionLabelMatchesTargets(
+  snapshot: ProcedureSelectSnapshot,
+  targets: readonly string[],
+): boolean {
+  return snapshot.options.some((option) =>
+    option.selected && optionLabelMatchesTargets(option, targets)
+  );
+}
+
+function containsTargetOption(
+  snapshot: ProcedureSelectSnapshot,
+  targets: readonly string[],
+): boolean {
+  return targetOptionCount(snapshot, targets) > 0;
+}
+
+function targetOptionCount(
+  snapshot: ProcedureSelectSnapshot,
+  targets: readonly string[],
+): number {
+  return snapshot.options.filter((option) =>
+    !option.disabled && optionMatchesTargets(option, targets)
+  ).length;
+}
+
+function matchingOptionLabels(
+  snapshot: ProcedureSelectSnapshot,
+  targets: readonly string[],
+): string[] {
+  return snapshot.options
+    .filter((option) =>
+      !option.disabled && optionLabelMatchesTargets(option, targets)
+    )
+    .map(({ label }) => label);
+}
+
+function labelTargetOptionCount(
+  snapshot: ProcedureSelectSnapshot,
+  targets: readonly string[],
+): number {
+  return matchingOptionLabels(snapshot, targets).length;
+}
+
+function isProcedureGroupControl(snapshot: ProcedureSelectSnapshot): boolean {
+  return /\b(?:grupo|familia|categoria|tramitegrupo|proceduregroup)\b/.test(
+    snapshot.context,
+  );
+}
+
+function isOfficeControl(snapshot: ProcedureSelectSnapshot): boolean {
+  const optionLabels = snapshot.options.map(({ label }) => label).join(" ");
+  return /\b(?:oficina|office|sede|idsede)\b/.test(
+    `${snapshot.context} ${normalizeText(optionLabels)}`,
+  );
+}
+
+async function procedureSelectSnapshots(
+  page: Page,
+): Promise<readonly ProcedureSelectSnapshot[]> {
+  const selects = page.locator("select");
+  const snapshots: ProcedureSelectSnapshot[] = [];
+  for (let index = 0; index < await selects.count(); index += 1) {
+    const locator = selects.nth(index);
+    if (!(await locator.isVisible())) continue;
+    const details = await locator.evaluate((element) => {
+      const select = element as HTMLSelectElement;
+      return {
+        context: [
+          select.id,
+          select.getAttribute("name") ?? "",
+          select.getAttribute("aria-label") ?? "",
+          select.getAttribute("title") ?? "",
+          ...Array.from(select.labels ?? []).map((label) => label.textContent ?? ""),
+        ].join(" "),
+        options: Array.from(select.options).map((option) => ({
+          value: option.value,
+          label: option.textContent?.replace(/\s+/g, " ").trim() ?? "",
+          disabled: option.disabled,
+          selected: option.selected,
+        })),
+      };
+    });
+    snapshots.push({
+      locator,
+      index,
+      context: normalizeText(details.context),
+      options: details.options,
+    });
+  }
+  return snapshots;
+}
+
+/**
+ * Derives only a semantic procedure-family hint. It is deliberately based on
+ * procedure text, not on a province, URL, selector, or option value.
+ */
+export function bookingProcedureGroupTargets(
+  bookingCase: Pick<BookingCase, "procedure" | "provincePreference">,
+): string[] {
+  const configured = bookingCase.procedure.trim();
+  const normalized = normalizeText(configured);
+  const leading = normalized.split(/\s*[-–—:/]\s*/, 1)[0]?.trim() ?? "";
+  const targets = leading.length > 0 && leading !== normalized ? [leading] : [];
+  if (/\btoma de huellas?\b/.test(normalized)) targets.push("POLICIA");
+  return [...new Set(targets)];
+}
+
+/**
+ * Selects a procedure through one or more dependent selects. A control is
+ * changed only when one of its current options semantically identifies either
+ * the requested procedure or its procedure family. This keeps the resolver
+ * generic across province layouts without guessing a concrete option.
+ */
+export async function resolveDependentProcedureSelection(
+  page: Page,
+  bookingCase: Pick<BookingCase, "procedure" | "provincePreference">,
+  options: ResolveDependentProcedureSelectionOptions,
+): Promise<Locator | null> {
+  const procedureTargets = bookingProcedureTargets(bookingCase);
+  const groupTargets = bookingProcedureGroupTargets(bookingCase);
+  const deadline = Date.now() + Math.max(0, options.waitMs);
+  let actions = 0;
+
+  do {
+    const snapshots = await procedureSelectSnapshots(page);
+    const groupCandidates = groupTargets.length === 0
+      ? []
+      : snapshots.filter((snapshot) =>
+        !isOfficeControl(snapshot) &&
+        labelTargetOptionCount(snapshot, groupTargets) === 1 &&
+        !selectedOptionLabelMatchesTargets(snapshot, groupTargets)
+      );
+    const nextGroup =
+      groupCandidates.find(isProcedureGroupControl) ??
+      groupCandidates.find((snapshot) =>
+        !containsTargetOption(snapshot, procedureTargets)
+    );
+    if (nextGroup) {
+      await options.selectOption(
+        nextGroup.locator,
+        matchingOptionLabels(nextGroup, groupTargets),
+      );
+      actions += 1;
+      continue;
+    }
+
+    const procedureControls = snapshots.filter((snapshot) =>
+      !isOfficeControl(snapshot) &&
+      containsTargetOption(snapshot, procedureTargets)
+    );
+    const nextProcedure = procedureControls.find((snapshot) =>
+      !selectedOptionMatchesTargets(snapshot, procedureTargets)
+    );
+    if (nextProcedure) {
+      await options.selectOption(nextProcedure.locator, procedureTargets);
+      actions += 1;
+      continue;
+    }
+    if (procedureControls.length > 0) {
+      return procedureControls.at(-1)!.locator;
+    }
+
+    if (Date.now() >= deadline || actions >= 8) return null;
+    await page.waitForTimeout(Math.min(100, Math.max(1, deadline - Date.now())));
+  } while (true);
+}
+
 /** Province profiles add aliases only; they never choose a province-specific code path. */
 export function bookingProcedureTargets(
   bookingCase: Pick<BookingCase, "procedure" | "provincePreference">,

@@ -5,6 +5,8 @@ import {
   type PageSurface,
 } from "../../src/recognition/capability-extractor.js";
 import { hasCapability } from "../../src/recognition/capabilities.js";
+import { PageRecognizer } from "../../src/recognition/page-recognizer.js";
+import { PageState } from "../../src/domain/index.js";
 
 function surface(overrides: Partial<PageSurface>): PageSurface {
   return {
@@ -191,5 +193,71 @@ describe("inferCapabilities", () => {
     expect(hasCapability(result, "accessMethod")).toBe(true);
     expect(hasCapability(result, "actionMenu")).toBe(false);
     expect(hasCapability(result, "receiptEntry")).toBe(false);
+  });
+
+  it("recognizes ICP review and confirmed pages from the visible action and headings", () => {
+    const recognizer = new PageRecognizer();
+    const review = inferCapabilities(surface({
+      headings: [
+        "CITA PREVIA EXTRANJERIA",
+        "POLICIA - TOMA DE HUELLAS (EXPEDICION DE TARJETA)",
+      ],
+      buttons: ["CONFIRMAR"],
+      controls: [{
+        tag: "input",
+        type: "checkbox",
+        id: "enviarCorreo",
+        name: "enviarCorreo",
+        label: "Deseo recibir un correo electrónico",
+      }],
+    }));
+    const confirmed = inferCapabilities(surface({
+      headings: [
+        "CITA CONFIRMADA",
+        "POLICIA - TOMA DE HUELLAS (EXPEDICION DE TARJETA)",
+      ],
+    }));
+
+    expect(hasCapability(review, "reviewSummary")).toBe(true);
+    expect(hasCapability(review, "contactFields")).toBe(false);
+    expect(recognizer.recognize(review)).toBe(PageState.REVIEW);
+    expect(hasCapability(confirmed, "successNumber")).toBe(true);
+    expect(recognizer.recognize(confirmed)).toBe(PageState.CONFIRMED);
+  });
+
+  it("recognizes the real ICP confirmed receipt controls as RECEIPT", () => {
+    const capabilities = inferCapabilities(surface({
+      headings: [
+        "CITA CONFIRMADA",
+        "POLICIA - TOMA DE HUELLAS (EXPEDICION DE TARJETA)",
+      ],
+      buttons: ["Imprimir", "Salir"],
+      controls: [
+        { tag: "a", id: "descargarCodigo" },
+        { tag: "input", type: "button", id: "btnImprimir" },
+      ],
+      bodyText: "Nº de Justificante de cita: SYNTHETIC-LOCATOR",
+    }));
+
+    expect(hasCapability(capabilities, "successNumber")).toBe(true);
+    expect(hasCapability(capabilities, "receiptEntry")).toBe(true);
+    expect(new PageRecognizer().recognize(capabilities)).toBe(PageState.RECEIPT);
+  });
+
+  it("does not treat pre-rendered hidden receipt controls as a receipt page", () => {
+    const capabilities = inferCapabilities(surface({
+      headings: ["CITA CONFIRMADA"],
+      buttons: ["Imprimir", "Continuar"],
+      controls: [{
+        tag: "input",
+        type: "button",
+        id: "btnImprimir",
+        visible: false,
+      }],
+    }));
+
+    expect(hasCapability(capabilities, "successNumber")).toBe(true);
+    expect(hasCapability(capabilities, "receiptEntry")).toBe(false);
+    expect(new PageRecognizer().recognize(capabilities)).toBe(PageState.CONFIRMED);
   });
 });

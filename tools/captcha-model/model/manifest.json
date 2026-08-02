@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "sourcePackage": "ddddocr",
+  "sourceVersion": "1.6.1",
+  "modelVariant": "beta",
+  "model": {
+    "file": "common.onnx",
+    "sha256": "33b5cd351ee94e73a6bf8fa18c415ed8b819b3ffd342e267c30d8ad8334e34e8",
+    "bytes": 54088400
+  },
+  "charset": {
+    "file": "charset-beta.json",
+    "sha256": "60534d1fcde1536d0914f5de56b5ae183dcfd437564bc23acb9620e27eb66112",
+    "entries": 8210
+  }
+}

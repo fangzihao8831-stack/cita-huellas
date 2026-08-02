@@ -9,6 +9,8 @@ import {
   createAuthorizationRecord,
   createBookingCase,
   markBookingCaseCommitUnknown,
+  recordAppointmentCancellation,
+  recordAppointmentCancellationPending,
   recordAppointmentConfirmation,
   reserveFinalSubmission,
   updateReceipt,
@@ -187,6 +189,39 @@ describe("BookingCase", () => {
     expect(saved.status).toBe(BookingCaseStatus.CONFIRMED);
     expect(saved.confirmation).toEqual(confirmed.confirmation);
     expect(saved.receipt.status).toBe(ReceiptStatus.SAVED);
+  });
+
+  it("records a confirmed cancellation while preserving its appointment evidence", () => {
+    const confirmed = recordAppointmentConfirmation(
+      createBookingCase(bookingInput()),
+      {
+        confirmationId: "confirmation-1",
+        source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+        confirmedAt: "2026-07-20T10:03:00.000Z",
+        appointmentAt: "2026-08-04T09:30:00.000Z",
+      },
+    );
+
+    const pending = recordAppointmentCancellationPending(
+      confirmed,
+      "2026-07-20T10:05:00.000Z",
+    );
+    expect(pending.status).toBe(BookingCaseStatus.CANCELLATION_PENDING);
+
+    const cancelled = recordAppointmentCancellation(
+      pending,
+      "2026-07-20T10:06:00.000Z",
+    );
+
+    expect(cancelled.status).toBe(BookingCaseStatus.CANCELLED);
+    expect(cancelled.updatedAt).toBe("2026-07-20T10:06:00.000Z");
+    expect(cancelled.confirmation).toEqual(confirmed.confirmation);
+    expect(() =>
+      recordAppointmentCancellation(
+        confirmed,
+        "2026-07-20T10:06:00.000Z",
+      )
+    ).toThrow(/pending cancellation/i);
   });
 
   it("does not allow a receipt to prove an appointment by itself", () => {

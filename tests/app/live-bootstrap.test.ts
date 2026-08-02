@@ -187,6 +187,8 @@ describe("live bootstrap CLI", () => {
   it.each([
     "SITE_ACTION_REQUIRED",
     "ADAPTER_ACTION_REQUIRED",
+    "CONFIRMATION_PARSE_FAILED",
+    "RECEIPT_SAVE_FAILED",
   ] as const)(
     "keeps an action-required page open until the operator stops the official run (%s)",
     async (reason) => {

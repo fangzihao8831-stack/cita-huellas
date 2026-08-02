@@ -139,10 +139,6 @@ function dependencies(
     commitConfirmation: vi.fn(async () => {
       events.push("confirmation.commit");
     }),
-    prepareTakeover: vi.fn(async () => ({
-      action: "RESUME",
-      attemptId: null,
-    } as const)),
     commitRecoveredExisting: vi.fn(async (input) => {
       events.push("recovery.persist");
       const recovered = input.candidates[0]!;
@@ -210,10 +206,6 @@ function dependencies(
         lastMarker: null,
       })),
     })),
-    reconcilePendingCommit: vi.fn(async () => {
-      events.push("reconcile");
-      return { kind: "UNKNOWN" } as const;
-    }),
     receiptInputFor: vi.fn(async () => ({
       caseId: record.caseId,
       locator: "PRIVATE-LOCATOR",
@@ -516,6 +508,33 @@ describe("ProductionRunCoordinator", () => {
     expect(deps.events).not.toContain("context.close");
   });
 
+  it("preserves a reached run-until stop so the batch does not confuse it with a retryable failure", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const deps = dependencies(record);
+    Object.assign(deps, {
+      createAdapter: vi.fn(() => ({
+        run: vi.fn(async () => ({
+          outcome: RunOutcome.ACTION_REQUIRED,
+          finalState: PageState.REVIEW,
+          transitions: 4,
+          lastMarker: "review",
+          reason: "RUN_UNTIL_CHECKPOINT_REACHED",
+        })),
+      })),
+      retainSiteActionSession: vi.fn(async () => undefined),
+    });
+
+    const result = await new ProductionRunCoordinator(deps).run({});
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "RUN_UNTIL_STOP",
+      finalSubmitCount: 0,
+      submitted: false,
+      cleanup: { contextClosed: false },
+    });
+  });
+
   it("never records a fabricated empty baseline when the authoritative result is non-empty", async () => {
     const record = bookingCase(AppointmentIntent.CREATE_NEW);
     const unrelated = {
@@ -680,7 +699,94 @@ describe("ProductionRunCoordinator", () => {
     }
   });
 
-  it("a takeover reconciles the previously dispatched attempt before baseline or adapter work and never submits again", async () => {
+  it("keeps the current success page when receipt persistence still fails after submit", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const retainSiteActionSession = vi.fn(async () => undefined);
+    const transitionSiteActionRequired = vi.fn(async () => undefined);
+    const deps = dependencies(record, {
+      retainSiteActionSession,
+      transitionSiteActionRequired,
+      receiptRecoveryTask: {
+        run: vi.fn(async () => ({
+          status: ReceiptStatus.RETRY_REQUIRED,
+          alreadyComplete: false,
+        })),
+      },
+    });
+    Object.assign(deps, { createAdapter: vi.fn(({ finalSubmitDispatcher }) => ({
+      run: vi.fn(async () => {
+        const checkpoint = {
+          state: PageState.REVIEW,
+          handlerId: "review",
+          marker: "review-verified",
+          fingerprint: `sha256:${"d".repeat(64)}`,
+          transition: 8,
+        };
+        const reviewSummary = {
+          applicantHash: appointmentApplicantHash(record),
+          procedure: record.procedure,
+          office: "OVIEDO",
+          date: "2026-08-01",
+          time: "09:30",
+        };
+        await finalSubmitDispatcher.prepareReview!({
+          checkpoint,
+          reviewSummary,
+          reviewSummaryHash: reviewSummaryEvidenceHash(reviewSummary),
+        });
+        await finalSubmitDispatcher.dispatch({
+          bookingCaseId: record.caseId,
+          operation: AppointmentIntent.CREATE_NEW,
+          perform: deps.externalSubmit,
+        });
+        await finalSubmitDispatcher.commitConfirmation!({
+          confirmation: {
+            locator: "PRIVATE-CREATED-LOCATOR",
+            procedure: record.procedure,
+            office: "OVIEDO",
+            date: "2026-08-01",
+            time: "09:30",
+            source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+            confirmedAt: "2026-07-20T12:00:03.000Z",
+          },
+          proof: {
+            baselineHash: BASELINE_HASH,
+            decision: {
+              kind: "CONFIRMED",
+              locator: "PRIVATE-CREATED-LOCATOR",
+              candidate: candidate("PRIVATE-CREATED-LOCATOR"),
+              finalSubmitCount: 0,
+            },
+          },
+        });
+        return {
+          outcome: RunOutcome.CONFIRMED,
+          finalState: PageState.RECEIPT,
+          transitions: 10,
+          lastMarker: "confirmation",
+        };
+      }),
+    })) });
+
+    const result = await new ProductionRunCoordinator(deps).run({});
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "RECEIPT_SAVE_FAILED",
+      finalSubmitCount: 1,
+      submitted: true,
+      cleanup: { contextClosed: false, leaseReleased: true },
+    });
+    expect(deps.externalSubmit).toHaveBeenCalledOnce();
+    expect(deps.coordination.commitConfirmation).toHaveBeenCalledOnce();
+    expect(deps.receiptRecoveryTask.run).toHaveBeenCalledOnce();
+    expect(deps.authoritativeLookup).toHaveBeenCalledOnce();
+    expect(deps.retryScheduler.scheduleNoSlots).not.toHaveBeenCalled();
+    expect(transitionSiteActionRequired).not.toHaveBeenCalled();
+    expect(retainSiteActionSession).toHaveBeenCalledOnce();
+  });
+
+  it("a non-confirmed case with one prior submit stops before opening the browser or consulting appointments", async () => {
     const record = bookingCase(AppointmentIntent.CREATE_NEW);
     record.status = BookingCaseStatus.RECONCILIATION_REQUIRED;
     record.submission = {
@@ -689,23 +795,18 @@ describe("ProductionRunCoordinator", () => {
       dispatchedByRunId: "run-previous",
     };
     const deps = dependencies(record);
-    deps.coordination.prepareTakeover = vi.fn(async () => {
-      deps.events.push("takeover.prepare");
-      return { action: "RECONCILE", attemptId: "attempt-previous" } as const;
-    });
-
     const result = await new ProductionRunCoordinator(deps).run({});
 
     expect(result).toMatchObject({
-      outcome: RunOutcome.UNKNOWN_COMMIT_RESULT,
-      reason: "RECONCILIATION_INCONCLUSIVE",
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "CONFIRMATION_PARSE_FAILED",
       finalSubmitCount: 0,
       submitted: false,
-      cleanup: { contextClosed: true, leaseReleased: true },
+      browserStarted: false,
+      cleanup: { contextClosed: false, leaseReleased: false },
     });
-    expect(deps.events.indexOf("takeover.prepare")).toBeLessThan(
-      deps.events.indexOf("reconcile"),
-    );
+    expect(deps.leases.acquire).not.toHaveBeenCalled();
+    expect(deps.createFreshContext).not.toHaveBeenCalled();
     expect(deps.authoritativeLookup).not.toHaveBeenCalled();
     expect(deps.coordination.recordAuthoritativeEmptyBaseline).not.toHaveBeenCalled();
     expect(deps.coordination.issueSubmitPermit).not.toHaveBeenCalled();
@@ -713,62 +814,68 @@ describe("ProductionRunCoordinator", () => {
     expect(deps.externalSubmit).not.toHaveBeenCalled();
   });
 
-  it("an unknown current submit reconciles exactly once and does not create a second adapter or submit", async () => {
+  it("a submit that returns without a persisted confirmation stops on the current page without consulting appointments", async () => {
     const record = bookingCase(AppointmentIntent.CREATE_NEW);
     const deps = dependencies(record);
     let adapterCreations = 0;
-    Object.assign(deps, { createAdapter: vi.fn(({ finalSubmitDispatcher }) => {
-      adapterCreations += 1;
-      return {
-        run: vi.fn(async () => {
-          const checkpoint = {
-            state: PageState.REVIEW,
-            handlerId: "review",
-            marker: "review-verified",
-            fingerprint: `sha256:${"b".repeat(64)}`,
-            transition: 8,
-          };
-          const reviewSummary = {
-            applicantHash: appointmentApplicantHash(record),
-            procedure: record.procedure,
-            office: "OVIEDO",
-            date: "2026-08-01",
-            time: "09:30",
-          };
-          await finalSubmitDispatcher.prepareReview!({
-            checkpoint,
-            reviewSummary,
-            reviewSummaryHash: reviewSummaryEvidenceHash(reviewSummary),
-          });
-          await finalSubmitDispatcher.dispatch({
-            bookingCaseId: record.caseId,
-            operation: AppointmentIntent.CREATE_NEW,
-            perform: deps.externalSubmit,
-          });
-          return {
-            outcome: RunOutcome.UNKNOWN_COMMIT_RESULT,
-            finalState: PageState.SUBMITTING,
-            transitions: 9,
-            lastMarker: "submit-returned",
-          };
-        }),
-      };
-    }) });
+    const retainSiteActionSession = vi.fn(async () => undefined);
+    Object.assign(deps, {
+      createAdapter: vi.fn(({ finalSubmitDispatcher }) => {
+        adapterCreations += 1;
+        return {
+          run: vi.fn(async () => {
+            const checkpoint = {
+              state: PageState.REVIEW,
+              handlerId: "review",
+              marker: "review-verified",
+              fingerprint: `sha256:${"b".repeat(64)}`,
+              transition: 8,
+            };
+            const reviewSummary = {
+              applicantHash: appointmentApplicantHash(record),
+              procedure: record.procedure,
+              office: "OVIEDO",
+              date: "2026-08-01",
+              time: "09:30",
+            };
+            await finalSubmitDispatcher.prepareReview!({
+              checkpoint,
+              reviewSummary,
+              reviewSummaryHash: reviewSummaryEvidenceHash(reviewSummary),
+            });
+            await finalSubmitDispatcher.dispatch({
+              bookingCaseId: record.caseId,
+              operation: AppointmentIntent.CREATE_NEW,
+              perform: deps.externalSubmit,
+            });
+            return {
+              outcome: RunOutcome.UNKNOWN_COMMIT_RESULT,
+              finalState: PageState.SUBMITTING,
+              transitions: 9,
+              lastMarker: "submit-returned",
+            };
+          }),
+        };
+      }),
+      retainSiteActionSession,
+    });
 
     const result = await new ProductionRunCoordinator(deps).run({});
 
     expect(result).toMatchObject({
-      outcome: RunOutcome.UNKNOWN_COMMIT_RESULT,
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "CONFIRMATION_PARSE_FAILED",
       finalSubmitCount: 1,
       submitted: true,
+      cleanup: { contextClosed: false, leaseReleased: true },
     });
     expect(adapterCreations).toBe(1);
     expect(deps.externalSubmit).toHaveBeenCalledOnce();
-    expect(deps.reconcilePendingCommit).toHaveBeenCalledOnce();
     expect(deps.coordination.issueSubmitPermit).toHaveBeenCalledOnce();
+    expect(retainSiteActionSession).toHaveBeenCalledOnce();
   });
 
-  it("reconciles a thrown unknown submit with the original durable attempt id", async () => {
+  it("reports confirmation parsing failure in place when the success page cannot be read after submit", async () => {
     const record = bookingCase(AppointmentIntent.CREATE_NEW);
     let generatedAttempts = 0;
     const deps = dependencies(record, {
@@ -777,7 +884,7 @@ describe("ProductionRunCoordinator", () => {
         return `attempt-${generatedAttempts}`;
       },
     });
-    deps.externalSubmit.mockRejectedValueOnce(new Error("transport ended"));
+    const retainSiteActionSession = vi.fn(async () => undefined);
     Object.assign(deps, {
       createAdapter: vi.fn(({ finalSubmitDispatcher }) => ({
         run: vi.fn(async () => {
@@ -805,23 +912,24 @@ describe("ProductionRunCoordinator", () => {
             operation: AppointmentIntent.CREATE_NEW,
             perform: deps.externalSubmit,
           });
-          throw new Error("unreachable");
+          throw new Error("confirmation locator was not found in the success page");
         }),
       })),
+      retainSiteActionSession,
     });
 
     const result = await new ProductionRunCoordinator(deps).run({});
 
     expect(result).toMatchObject({
-      outcome: RunOutcome.UNKNOWN_COMMIT_RESULT,
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "CONFIRMATION_PARSE_FAILED",
       finalSubmitCount: 1,
       submitted: true,
+      cleanup: { contextClosed: false, leaseReleased: true },
     });
     expect(generatedAttempts).toBe(1);
-    expect(deps.reconcilePendingCommit).toHaveBeenCalledWith(
-      expect.objectContaining({ attemptId: "attempt-1" }),
-    );
     expect(deps.externalSubmit).toHaveBeenCalledOnce();
+    expect(retainSiteActionSession).toHaveBeenCalledOnce();
   });
 
   it("after an already-persisted confirmation it runs only the independent ReceiptRecoveryTask", async () => {
@@ -859,6 +967,50 @@ describe("ProductionRunCoordinator", () => {
     expect(deps.createFreshContext).not.toHaveBeenCalled();
     expect(deps.authoritativeLookup).not.toHaveBeenCalled();
     expect(deps.createAdapter).not.toHaveBeenCalled();
+  });
+
+  it("reports receipt persistence failure for an already-confirmed case without opening or retaining a browser", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    record.status = BookingCaseStatus.CONFIRMED;
+    record.confirmation = {
+      confirmationId: "PRIVATE-CONFIRMATION",
+      source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+      confirmedAt: "2026-07-20T11:59:00.000Z",
+      appointmentAt: null,
+    };
+    record.receipt = {
+      status: ReceiptStatus.RETRY_REQUIRED,
+      receiptRef: null,
+      updatedAt: "2026-07-20T11:59:00.000Z",
+    };
+    const retainSiteActionSession = vi.fn(async () => undefined);
+    const deps = dependencies(record, {
+      retainSiteActionSession,
+      receiptRecoveryTask: {
+        run: vi.fn(async () => ({
+          status: ReceiptStatus.RETRY_REQUIRED,
+          alreadyComplete: false,
+        })),
+      },
+    });
+
+    const result = await new ProductionRunCoordinator(deps).run({});
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      reason: "RECEIPT_SAVE_FAILED",
+      browserStarted: false,
+      finalSubmitCount: 0,
+      submitted: false,
+      cleanup: { contextClosed: false, leaseReleased: false },
+    });
+    expect(deps.receiptRecoveryTask.run).toHaveBeenCalledOnce();
+    expect(deps.leases.acquire).not.toHaveBeenCalled();
+    expect(deps.createFreshContext).not.toHaveBeenCalled();
+    expect(deps.authoritativeLookup).not.toHaveBeenCalled();
+    expect(deps.createAdapter).not.toHaveBeenCalled();
+    expect(deps.externalSubmit).not.toHaveBeenCalled();
+    expect(retainSiteActionSession).not.toHaveBeenCalled();
   });
 
   it("attempts lease release even when context close fails and reports only a redacted failure", async () => {

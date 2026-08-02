@@ -13,6 +13,23 @@ export interface RunContextBinding {
   readonly runId: string;
 }
 
+/**
+ * Lifecycle behavior intentionally kept separate from the case/run identity.
+ * Live callers use the close delay so a headed Chrome window remains visible
+ * briefly before its context is torn down; tests keep the default of zero.
+ */
+export interface RunContextCloseOptions {
+  readonly closeDelayMs?: number;
+}
+
+/**
+ * Give the operator a moment to inspect the last visible page before a live
+ * context or browser is torn down.  This applies only to headed live flows;
+ * unit-test contexts still default to no delay unless they opt in.
+ */
+export const LIVE_BROWSER_CLOSE_DELAY_MS = 1_500;
+const MAX_BROWSER_CLOSE_DELAY_MS = 60_000;
+
 export class BrowserContextBindingError extends Error {
   public constructor(message: string) {
     super(message);
@@ -30,6 +47,31 @@ function requireIdentity(value: string, field: string): string {
   return normalized;
 }
 
+function resolveCloseDelayMs(options: RunContextCloseOptions): number {
+  const delayMs = options.closeDelayMs ?? 0;
+  if (
+    !Number.isInteger(delayMs) ||
+    delayMs < 0 ||
+    delayMs > MAX_BROWSER_CLOSE_DELAY_MS
+  ) {
+    throw new BrowserContextBindingError(
+      `closeDelayMs must be an integer from 0 to ${MAX_BROWSER_CLOSE_DELAY_MS}`,
+    );
+  }
+  return delayMs;
+}
+
+export function waitBeforeLiveBrowserClose(
+  delayMs = LIVE_BROWSER_CLOSE_DELAY_MS,
+): Promise<void> {
+  if (!Number.isInteger(delayMs) || delayMs < 0) {
+    throw new BrowserContextBindingError(
+      "browser close delay must be a non-negative integer",
+    );
+  }
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
+}
+
 /**
  * Owns all browser state for one booking case run. The context is deliberately
  * never rebound, so cookies, local/session storage and selected slots cannot be
@@ -38,6 +80,7 @@ function requireIdentity(value: string, field: string): string {
 export class RunBoundBrowserContext {
   readonly #context: BrowserContext;
   readonly #binding: RunContextBinding;
+  readonly #closeDelayMs: number;
   #pagePromise: Promise<Page> | null = null;
   #selectedSlot: string | null = null;
   #closed = false;
@@ -46,6 +89,7 @@ export class RunBoundBrowserContext {
     context: BrowserContext,
     binding: RunContextBinding,
     initialPage?: Page,
+    closeOptions: RunContextCloseOptions = {},
   ) {
     const normalized = {
       caseId: requireIdentity(binding.caseId, "caseId"),
@@ -54,6 +98,7 @@ export class RunBoundBrowserContext {
     bindings.set(context, normalized);
     this.#context = context;
     this.#binding = normalized;
+    this.#closeDelayMs = resolveCloseDelayMs(closeOptions);
     this.#pagePromise = initialPage === undefined
       ? null
       : Promise.resolve(initialPage);
@@ -62,6 +107,7 @@ export class RunBoundBrowserContext {
   public static async bindFresh(
     context: BrowserContext,
     binding: RunContextBinding,
+    closeOptions: RunContextCloseOptions = {},
   ): Promise<RunBoundBrowserContext> {
     if (context.pages().length !== 0) {
       throw new BrowserContextBindingError(
@@ -80,13 +126,14 @@ export class RunBoundBrowserContext {
         "a run must start from a fresh BrowserContext without cookies or origin storage",
       );
     }
-    return new RunBoundBrowserContext(context, binding);
+    return new RunBoundBrowserContext(context, binding, undefined, closeOptions);
   }
 
   public static async bindFreshBlankPage(
     context: BrowserContext,
     binding: RunContextBinding,
     page: Page,
+    closeOptions: RunContextCloseOptions = {},
   ): Promise<RunBoundBrowserContext> {
     const pages = context.pages();
     if (
@@ -110,7 +157,7 @@ export class RunBoundBrowserContext {
         "a run must start from a fresh BrowserContext without cookies or origin storage",
       );
     }
-    return new RunBoundBrowserContext(context, binding, page);
+    return new RunBoundBrowserContext(context, binding, page, closeOptions);
   }
 
   public static async bindPreloadedEntry(
@@ -118,6 +165,7 @@ export class RunBoundBrowserContext {
     binding: RunContextBinding,
     page: Page,
     expectedEntryUrl: string,
+    closeOptions: RunContextCloseOptions = {},
   ): Promise<RunBoundBrowserContext> {
     const expected = strictEntryUrl(expectedEntryUrl);
     const pages = context.pages();
@@ -145,7 +193,7 @@ export class RunBoundBrowserContext {
         "a preloaded run may contain state only for its expected public entry",
       );
     }
-    return new RunBoundBrowserContext(context, binding, page);
+    return new RunBoundBrowserContext(context, binding, page, closeOptions);
   }
 
   public get binding(): RunContextBinding {
@@ -193,6 +241,9 @@ export class RunBoundBrowserContext {
     if (this.#closed) return;
     this.#closed = true;
     this.#selectedSlot = null;
+    if (this.#closeDelayMs > 0) {
+      await waitBeforeLiveBrowserClose(this.#closeDelayMs);
+    }
     try {
       await this.#context.clearCookies();
     } finally {
@@ -204,16 +255,23 @@ export class RunBoundBrowserContext {
 export function bindFreshRunContext(
   context: BrowserContext,
   binding: RunContextBinding,
+  closeOptions?: RunContextCloseOptions,
 ): Promise<RunBoundBrowserContext> {
-  return RunBoundBrowserContext.bindFresh(context, binding);
+  return RunBoundBrowserContext.bindFresh(context, binding, closeOptions);
 }
 
 export function bindFreshRunContextWithBlankPage(
   context: BrowserContext,
   binding: RunContextBinding,
   page: Page,
+  closeOptions?: RunContextCloseOptions,
 ): Promise<RunBoundBrowserContext> {
-  return RunBoundBrowserContext.bindFreshBlankPage(context, binding, page);
+  return RunBoundBrowserContext.bindFreshBlankPage(
+    context,
+    binding,
+    page,
+    closeOptions,
+  );
 }
 
 export function bindPreloadedRunContext(
@@ -221,19 +279,26 @@ export function bindPreloadedRunContext(
   binding: RunContextBinding,
   page: Page,
   expectedEntryUrl: string,
+  closeOptions?: RunContextCloseOptions,
 ): Promise<RunBoundBrowserContext> {
   return RunBoundBrowserContext.bindPreloadedEntry(
     context,
     binding,
     page,
     expectedEntryUrl,
+    closeOptions,
   );
 }
 
-export async function createFreshRunContext(
+/**
+ * The only live entrypoint for a new run context. It always generates and
+ * injects a fresh browser fingerprint before binding the case/run identity.
+ */
+export async function createFingerprintedRunContext(
   browser: Browser,
   binding: RunContextBinding,
   options: BrowserContextOptions = {},
+  closeOptions: RunContextCloseOptions = {},
 ): Promise<RunBoundBrowserContext> {
   if (options.storageState !== undefined) {
     throw new BrowserContextBindingError(
@@ -242,11 +307,26 @@ export async function createFreshRunContext(
   }
   const context = await createRandomizedLiveBrowserContext(browser, options);
   try {
-    return await bindFreshRunContext(context, binding);
+    return await bindFreshRunContext(context, binding, closeOptions);
   } catch (error) {
     await context.close();
     throw error;
   }
+}
+
+/** @deprecated Live callers must use createFingerprintedRunContext explicitly. */
+export function createFreshRunContext(
+  browser: Browser,
+  binding: RunContextBinding,
+  options: BrowserContextOptions = {},
+  closeOptions: RunContextCloseOptions = {},
+): Promise<RunBoundBrowserContext> {
+  return createFingerprintedRunContext(
+    browser,
+    binding,
+    options,
+    closeOptions,
+  );
 }
 
 function strictEntryUrl(value: string): URL {

@@ -5,6 +5,7 @@ import {
   bindPreloadedRunContext,
   bindFreshRunContext,
   bindFreshRunContextWithBlankPage,
+  LIVE_BROWSER_CLOSE_DELAY_MS,
 } from "../../src/runtime/index.js";
 
 function fakeContext() {
@@ -127,5 +128,27 @@ describe("run-bound BrowserContext", () => {
         runId: "run-1",
       }),
     ).rejects.toThrow(/without cookies or origin storage/i);
+  });
+
+  it("keeps a configured live context open for 500ms before closing it", async () => {
+    vi.useFakeTimers();
+    try {
+      const context = fakeContext();
+      const session = await bindFreshRunContext(
+        context as never,
+        { caseId: "case-delay", runId: "run-delay" },
+        { closeDelayMs: LIVE_BROWSER_CLOSE_DELAY_MS },
+      );
+
+      const closing = session.close();
+      await vi.advanceTimersByTimeAsync(LIVE_BROWSER_CLOSE_DELAY_MS - 1);
+      expect(context.close).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      await closing;
+      expect(context.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -105,6 +105,25 @@ describe("Toma de Huellas handler matching", () => {
     ).toThrowError(HandlerResolutionError);
   });
 
+  it("matches a procedure page that exposes only a dependent procedure group", () => {
+    const registry = new HandlerRegistry(
+      createTomaDeHuellasHandlers(dependencies()),
+    );
+    const capabilities = markCapability(
+      emptyCapabilities(),
+      "procedureGroup",
+      "control:procedure-group-select",
+    );
+
+    expect(
+      registry.resolve(
+        PageState.PROCEDURE,
+        capabilities,
+        "POLICÍA – TOMA DE HUELLAS",
+      ).id,
+    ).toBe("toma-de-huellas:procedure");
+  });
+
   it("keeps one entry handler when province, office and procedure controls share a page", () => {
     const registry = new HandlerRegistry(
       createTomaDeHuellasHandlers(dependencies()),

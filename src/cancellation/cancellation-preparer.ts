@@ -1,4 +1,4 @@
-import type { Locator, Page } from "playwright";
+import type { Dialog, Locator, Page } from "playwright";
 
 import {
   LiveNavigationError,
@@ -340,6 +340,20 @@ export class CancellationPreparer {
     input: CancellationPreparationInput,
   ): Promise<CancellationExecutionProof> {
     const prepared = await this.prepare(input);
+    return this.confirmPrepared(input, prepared);
+  }
+
+  public async confirmPrepared(
+    input: CancellationPreparationInput,
+    prepared: CancellationPreparationProof,
+  ): Promise<CancellationExecutionProof> {
+    if (
+      prepared?.kind !== "CANCELLATION_PREPARED" ||
+      prepared.finalCancellationClicked !== false
+    ) {
+      throw new CancellationPreparationError("INVALID_INPUT");
+    }
+    input.session.assertBinding(input.bookingCase.caseId, input.runId);
     const page = await input.session.page();
     const pagePath = new URL(page.url()).pathname;
     if (!/\/acVerAnularCita\/?$/i.test(pagePath) && pagePath !== "/cancel/review") {
@@ -348,6 +362,25 @@ export class CancellationPreparer {
     const finalControl = await findRequiredControl(
       page, [FINAL_CANCELLATION], this.#controlTimeoutMs, "FINAL_CANCELLATION_NOT_FOUND",
     );
+    let unexpectedDialog = false;
+    let cancellationDialogAccepted = false;
+    let dialogResolution: Promise<void> | null = null;
+    const onDialog = (dialog: Dialog): void => {
+      if (
+        !cancellationDialogAccepted &&
+        dialog.type() === "confirm" &&
+        isNativeCancellationConfirmation(dialog.message())
+      ) {
+        cancellationDialogAccepted = true;
+        dialogResolution = dialog.accept().catch(() => {
+          unexpectedDialog = true;
+        });
+        return;
+      }
+      unexpectedDialog = true;
+      dialogResolution = dialog.dismiss().catch(() => undefined);
+    };
+    page.on("dialog", onDialog);
     try {
       await this.#actions.performAt(
         page, finalControl,
@@ -355,6 +388,8 @@ export class CancellationPreparer {
         "click",
       );
       await page.waitForTimeout(this.#verificationDelayMs);
+      if (dialogResolution !== null) await dialogResolution;
+      if (unexpectedDialog) throw new Error("unexpected cancellation dialog");
       const dialogConfirm = await findOptionalControl(
         page,
         [CONFIRM_CANCELLATION],
@@ -370,6 +405,8 @@ export class CancellationPreparer {
       }
     } catch {
       throw new CancellationPreparationError("CANCELLATION_NOT_CONFIRMED");
+    } finally {
+      page.off("dialog", onDialog);
     }
     const confirmedPath = new URL(page.url()).pathname;
     const pageText = await page.locator("body").innerText().catch(() => "");
@@ -481,6 +518,17 @@ function requiredValue(value: unknown, field: string): string {
     throw new CancellationPreparationError("INVALID_INPUT");
   }
   return normalized;
+}
+
+function isNativeCancellationConfirmation(message: string): boolean {
+  const normalized = message
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLocaleLowerCase("es");
+  return /\b(cancel|anul)\w*/.test(normalized) &&
+    /\b(cita|reserv|seleccion)\w*/.test(normalized);
 }
 
 function positiveInteger(value: number, field: string): number {

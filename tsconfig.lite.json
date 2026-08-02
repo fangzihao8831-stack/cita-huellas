@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "tmp/lite-build",
+    "rootDir": ".",
+    "declaration": false,
+    "sourceMap": false,
+    "types": ["node"]
+  },
+  "include": [
+    "src/**/*.ts",
+    "scripts/cita.ts",
+    "scripts/complete-interaction.ts",
+    "scripts/configure-network-mode.ts",
+    "scripts/configure-verification-storage.ts",
+    "scripts/execute-cancellation.ts",
+    "scripts/inspect-live-status.ts",
+    "scripts/prepare-live-case.ts",
+    "scripts/run-live-batch.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "reports",
+    "tests"
+  ]
+}

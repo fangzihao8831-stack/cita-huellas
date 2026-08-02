@@ -287,6 +287,27 @@ describe("SqliteScheduleStore atomic NO_SLOTS transition", () => {
     restarted.close();
   });
 
+  it("supports status reads through a database-enforced read-only connection", async () => {
+    const path = await databasePath();
+    const key = randomBytes(32);
+    const writer = new SqliteScheduleStore(path, { encryptionKey: key });
+    await writer.put(run());
+    writer.close();
+    const before = await readFile(path);
+
+    const reader = new SqliteScheduleStore(path, {
+      encryptionKey: key,
+      readOnly: true,
+    });
+    await expect(reader.list()).resolves.toEqual([run()]);
+    await expect(
+      reader.put(run({ runId: "read-only-new-run" })),
+    ).rejects.toThrow(/read.?only/i);
+    reader.close();
+
+    expect(await readFile(path)).toEqual(before);
+  });
+
   it("upserts the same queued run idempotently", async () => {
     const path = await databasePath();
     const key = randomBytes(32);

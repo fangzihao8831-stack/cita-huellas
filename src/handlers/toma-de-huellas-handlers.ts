@@ -25,7 +25,7 @@ import {
   bookingProcedureTargets,
   findUniqueSelectByContext,
   findUniqueSelectContainingTarget,
-  waitForUniqueSelectContainingTarget,
+  resolveDependentProcedureSelection,
 } from "./adaptive-control-resolution.js";
 import { identityNameInput } from "./identity-input.js";
 import type {
@@ -52,13 +52,6 @@ const PROCEDURE_GROUP: SemanticControlSpec = {
   labels: ["Grupo de trámites", "Grupo", "Familia"],
   names: ["procedureGroup", "grupo", "familia"],
   ids: ["procedureGroup", "grupo", "familia"],
-};
-const PROCEDURE: SemanticControlSpec = {
-  role: "combobox",
-  roleNames: ["Trámite", "Seleccione trámite"],
-  labels: ["Trámite", "Seleccione trámite"],
-  names: ["tramite", "procedure"],
-  ids: ["tramite", "procedure"],
 };
 const OFFICE: SemanticControlSpec = {
   role: "combobox",
@@ -199,7 +192,9 @@ const ACCESS_WITHOUT_CLAVE: SemanticControlSpec = {
 
 type HandlerDefinition = {
   readonly state: PageState;
-  readonly capability: Parameters<typeof hasCapability>[1];
+  readonly capability:
+    | Parameters<typeof hasCapability>[1]
+    | readonly Parameters<typeof hasCapability>[1][];
   readonly execute: (context: HandlerContext) => Promise<HandlerResult>;
   readonly precondition: (context: HandlerContext) => Promise<boolean>;
   readonly postStates: readonly PageState[];
@@ -229,9 +224,14 @@ class TomaActionHandler implements VerifiedPageHandler {
   }
 
   public supports(context: HandlerContext): boolean {
+    const requiredCapabilities = Array.isArray(this.definition.capability)
+      ? this.definition.capability
+      : [this.definition.capability];
     return (
       context.state === this.definition.state &&
-      hasCapability(context.capabilities, this.definition.capability) &&
+      requiredCapabilities.some((capability) =>
+        hasCapability(context.capabilities, capability)
+      ) &&
       procedureMatchesConfigured(context.procedure, this.configuredProcedure)
     );
   }
@@ -275,23 +275,6 @@ async function click(
     locator,
   );
   return { changed: true, marker };
-}
-
-async function optionalSelect(
-  dependencies: TomaDeHuellasHandlerDependencies,
-  spec: SemanticControlSpec,
-  targets: readonly string[],
-  allowFirst: boolean,
-  perform: PerformBrowserAction,
-): Promise<boolean> {
-  const select = await findSemanticControl(dependencies.page, spec);
-  if (!select) return false;
-  await perform(
-    () => selectOptionBySemanticTarget(select, targets, allowFirst),
-    "select",
-    select,
-  );
-  return true;
 }
 
 async function visibleEmailControlCount(page: Page): Promise<number> {
@@ -340,11 +323,28 @@ async function selectProcedureOfficeIfPresent(
   page: Page,
   bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
   perform: PerformBrowserAction,
+  randomOfficeIndex: TomaDeHuellasHandlerDependencies["randomOfficeIndex"],
 ): Promise<boolean> {
   const office = await findProcedureOffice(page);
   if (!office) return false;
-  await selectOffice(office, bookingCase, perform);
+  await selectOffice(office, bookingCase, perform, true, randomOfficeIndex);
   return true;
+}
+
+async function selectDependentProcedure(
+  page: Page,
+  bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
+  waitMs: number,
+  perform: PerformBrowserAction,
+): Promise<Locator | null> {
+  return resolveDependentProcedureSelection(page, bookingCase, {
+    waitMs,
+    selectOption: (select, targets) => perform(
+      () => selectOptionBySemanticTarget(select, targets),
+      "select",
+      select,
+    ),
+  });
 }
 
 async function selectOffice(
@@ -421,31 +421,16 @@ export function createTomaDeHuellasHandlers(
           page,
           bookingCase,
           perform,
+          dependencies.randomOfficeIndex,
         );
-        await optionalSelect(
-          dependencies,
-          PROCEDURE_GROUP,
-          ["POLICÍA", bookingCase.procedure],
-          true,
+        const hasProcedureGroup =
+          (await findSemanticControl(page, PROCEDURE_GROUP)) !== null;
+        const procedure = await selectDependentProcedure(
+          page,
+          bookingCase,
+          officeSelected || hasProcedureGroup ? 3_000 : 0,
           perform,
         );
-        const procedure =
-          await waitForUniqueSelectContainingTarget(
-            page,
-            bookingProcedureTargets(bookingCase),
-            officeSelected ? 3_000 : 0,
-          ) ??
-          await findSemanticControl(page, PROCEDURE);
-        if (procedure) {
-          await perform(
-            () => selectOptionBySemanticTarget(
-                procedure,
-                bookingProcedureTargets(bookingCase),
-              ),
-            "select",
-            procedure,
-          );
-        }
         return click(
           perform,
           await requireSemanticControl(page, ACCEPT, "entry submit"),
@@ -456,33 +441,31 @@ export function createTomaDeHuellasHandlers(
     },
     {
       state: PageState.PROCEDURE,
-      capability: "subProcedure",
+      capability: ["procedureGroup", "subProcedure"],
       precondition: async () =>
         await canResolveControls(page, [ACCEPT]) &&
         ((await findUniqueSelectContainingTarget(
           page,
           bookingProcedureTargets(bookingCase),
-        )) !== null || (await findProcedureOffice(page)) !== null),
+        )) !== null ||
+          (await findProcedureOffice(page)) !== null ||
+          (await findSemanticControl(page, PROCEDURE_GROUP)) !== null),
       execute: async () => {
         const officeSelected = await selectProcedureOfficeIfPresent(
           page,
           bookingCase,
           perform,
+          dependencies.randomOfficeIndex,
         );
-        const procedure = await waitForUniqueSelectContainingTarget(
+        const hasProcedureGroup =
+          (await findSemanticControl(page, PROCEDURE_GROUP)) !== null;
+        const procedure = await selectDependentProcedure(
           page,
-          bookingProcedureTargets(bookingCase),
-          officeSelected ? 3_000 : 0,
+          bookingCase,
+          officeSelected || hasProcedureGroup ? 3_000 : 0,
+          perform,
         );
         if (!procedure) throw new Error("required control not found: procedure");
-        await perform(
-          () => selectOptionBySemanticTarget(
-              procedure,
-              bookingProcedureTargets(bookingCase),
-            ),
-          "select",
-          procedure,
-        );
         return click(
           perform,
           await requireSemanticControl(page, ACCEPT, "procedure submit"),
@@ -710,13 +693,7 @@ export function createTomaDeHuellasHandlers(
         if (bookingCase.appointmentIntent === AppointmentIntent.RECOVER_EXISTING) {
           throw new Error("RECOVER_EXISTING must never execute review submit");
         }
-        const agreement = page.locator(
-          '#chkTotal, input[name="chkTotal"]',
-        ).first();
-        if (
-          await agreement.count() > 0 &&
-          await agreement.isVisible().catch(() => false)
-        ) {
+        for (const agreement of await requiredReviewAgreements(page)) {
           await perform(
             async () => {
               if (!(await agreement.isChecked())) {
@@ -778,6 +755,64 @@ async function hasSelectableSlot(page: Page): Promise<boolean> {
     if ((await radio.isVisible()) && (await radio.isEnabled())) return true;
   }
   return false;
+}
+
+async function requiredReviewAgreements(page: Page): Promise<Locator[]> {
+  const checkboxes = page.locator('input[type="checkbox"]');
+  const agreements: Locator[] = [];
+  for (let index = 0; index < await checkboxes.count(); index += 1) {
+    const checkbox = checkboxes.nth(index);
+    if (
+      !(await checkbox.isVisible().catch(() => false)) ||
+      !(await checkbox.isEnabled().catch(() => false))
+    ) continue;
+    if (await reviewAgreementIsRequired(checkbox)) agreements.push(checkbox);
+  }
+  return agreements;
+}
+
+async function reviewAgreementIsRequired(checkbox: Locator): Promise<boolean> {
+  return checkbox.evaluate((element) => {
+    if (!(element instanceof HTMLInputElement)) return false;
+    if (element.required || element.getAttribute("aria-required") === "true") {
+      return true;
+    }
+    if (element.matches('#chkTotal, input[name="chkTotal"]')) return true;
+
+    const labelledBy = element.getAttribute("aria-labelledby");
+    const labelledText = labelledBy === null
+      ? ""
+      : labelledBy
+        .split(/\s+/)
+        .map((id) => document.getElementById(id)?.textContent ?? "")
+        .join(" ");
+    const forLabel = element.id.length === 0
+      ? null
+      : document.querySelector(`label[for="${CSS.escape(element.id)}"]`);
+    const requiredContainer = element.closest(
+      ".required, [aria-required=\"true\"], [data-required=\"true\"]",
+    );
+    const description = [
+      element.name,
+      element.id,
+      element.getAttribute("aria-label") ?? "",
+      labelledText,
+      forLabel?.textContent ?? "",
+      element.closest("label")?.textContent ?? "",
+    ].join(" ")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLocaleLowerCase("es");
+    if (
+      requiredContainer !== null ||
+      /\brequired\b|\bobligatori[oa]\b/.test(description)
+    ) return true;
+    if (/\b(recibir|newsletter|publicidad|marketing|comunicaciones?)\b/.test(description)) {
+      return false;
+    }
+    return /\b(estoy\s+conforme|confirmo|declaro)\b/.test(description) &&
+      /\b(datos?|informacion|cita|pantalla|correct[oa]s?)\b/.test(description);
+  });
 }
 
 async function waitForSlotConfirmation(

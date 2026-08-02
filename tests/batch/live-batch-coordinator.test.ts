@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   FatalBatchAttemptError,
@@ -49,6 +49,105 @@ describe("LiveBatchCoordinator", () => {
     expect(attempts).toBe(1);
     expect(result.confirmedApplicantIds).toEqual(["A"]);
   });
+
+  it("treats a selected checkpoint stop as healthy and never disables the applicant", async () => {
+    const controller = new AbortController();
+    let disabled = 0;
+    const routePool = pool(1);
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool,
+      runAttempt: async () => {
+        controller.abort();
+        return { outcome: "STOPPED_AT_CHECKPOINT" };
+      },
+      disableApplicant: async () => {
+        disabled += 1;
+      },
+    }).run([{ id: "A" }], controller.signal);
+
+    expect(disabled).toBe(0);
+    expect(result.remainingApplicantIds).toEqual(["A"]);
+    expect(routePool.snapshot()[0]).toMatchObject({
+      state: "AVAILABLE",
+      failureCount: 0,
+    });
+  });
+
+  it("requeues ACTION_REQUIRED after the cycle delay instead of stopping the batch", async () => {
+    const routePool = pool(1);
+    let now = 0;
+    const attemptTimes: number[] = [];
+    const runAttempt = vi.fn(async () => {
+      attemptTimes.push(now);
+      return {
+        outcome: attemptTimes.length === 1
+          ? "ACTION_REQUIRED" as const
+          : "CONFIRMED" as const,
+      };
+    });
+    const disableApplicant = vi.fn(async () => undefined);
+    const sleep = vi.fn(async (milliseconds: number) => {
+      now += milliseconds;
+    });
+
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 1_000,
+      routePool,
+      runAttempt,
+      disableApplicant,
+      sleep,
+      clock: () => new Date(now),
+    }).run([{ id: "A" }]);
+
+    expect(result).toMatchObject({
+      stopped: false,
+      confirmedApplicantIds: ["A"],
+      remainingApplicantIds: [],
+    });
+    expect(attemptTimes).toEqual([0, 1_000]);
+    expect(disableApplicant).toHaveBeenCalledOnce();
+    expect(routePool.snapshot()[0]).toMatchObject({
+      state: "AVAILABLE",
+      failureCount: 0,
+    });
+  });
+
+  it("lets sibling workers finish when one applicant returns ACTION_REQUIRED", async () => {
+    const routePool = pool(2);
+    const attempts = new Map<string, number>();
+    const disabled: string[] = [];
+
+    const result = await new LiveBatchCoordinator({
+      threads: 2,
+      cycleDelayMs: 0,
+      routePool,
+      runAttempt: async ({ id }) => {
+        const count = (attempts.get(id) ?? 0) + 1;
+        attempts.set(id, count);
+        return {
+          outcome: id === "A" && count === 1
+            ? "ACTION_REQUIRED" as const
+            : "CONFIRMED" as const,
+        };
+      },
+      disableApplicant: async ({ id }) => {
+        disabled.push(id);
+      },
+    }).run([{ id: "A" }, { id: "B" }]);
+
+    expect(result).toMatchObject({
+      stopped: false,
+      confirmedApplicantIds: expect.arrayContaining(["A", "B"]),
+      remainingApplicantIds: [],
+    });
+    expect(attempts.get("A")).toBe(2);
+    expect(attempts.get("B")).toBe(1);
+    expect(disabled.sort()).toEqual(["A", "B"]);
+  });
+
 
   it("disables only the confirmed applicant and continues the remaining queue", async () => {
     const disabled: string[] = [];

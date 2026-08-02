@@ -53,7 +53,7 @@ describe("BrowserActionSequence", () => {
     ]);
   });
 
-  it("uses one destination dwell instead of stacking the prior click delay", async () => {
+  it("pauses after navigation before continuing on the destination", async () => {
     const events: string[] = [];
     const timing: BrowserActionTimingEvent[] = [];
     let documentTimeOrigin = 1;
@@ -96,6 +96,7 @@ describe("BrowserActionSequence", () => {
     expect(events).toEqual([
       "click-that-navigates",
       "sleep:1000",
+      "sleep:1000",
       "move-to-target",
       "first-action-on-destination",
       "sleep:1000",
@@ -105,7 +106,7 @@ describe("BrowserActionSequence", () => {
         .filter(({ phase }) => phase === "DELAY_COMPLETED")
         .map(({ pauseReason, pauseMs }) => ({ pauseReason, pauseMs })),
     ).toEqual([
-      { pauseReason: "DESTINATION_HANDOFF", pauseMs: 0 },
+      { pauseReason: "DESTINATION_HANDOFF", pauseMs: 1_000 },
       { pauseReason: "AFTER_SUCCESS", pauseMs: 1_000 },
     ]);
   });

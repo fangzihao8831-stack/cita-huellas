@@ -36,8 +36,10 @@ import {
   waitForPreferredSemanticControl,
 } from "../../src/handlers/index.js";
 import {
+  BrowserActionSequence,
   ReservedSingleSubmitDispatcher,
   createFreshRunContext,
+  type BrowserActionKind,
   type FinalSubmitCommand,
   type FinalSubmitDispatcher,
 } from "../../src/runtime/index.js";
@@ -507,7 +509,20 @@ test("handler workflow randomly selects a concrete second-layer office, fills co
 
   const randomBounds: number[] = [];
   const actionDelays: number[] = [];
+  const completedActions: BrowserActionKind[] = [];
   let finalSubmitCalls = 0;
+  const actionSequence = new BrowserActionSequence({
+    delayMs: 1_000,
+    initialDwellMs: 1_000,
+    sleep: async (_page, milliseconds) => {
+      actionDelays.push(milliseconds);
+    },
+    onTimingEvent: (event) => {
+      if (event.phase === "ACTION_COMPLETED" && event.outcome === "SUCCEEDED") {
+        completedActions.push(event.kind);
+      }
+    },
+  });
   const adapter = new TomaDeHuellasAdapter({
     session,
     bookingCase: record,
@@ -522,10 +537,7 @@ test("handler workflow randomly selects a concrete second-layer office, fills co
       randomBounds.push(upperExclusive);
       return 1;
     },
-    actionDelayMs: 1_000,
-    actionSleep: async (_page, milliseconds) => {
-      actionDelays.push(milliseconds);
-    },
+    actionSequence,
     stopAtAvailableSlot: true,
   });
 
@@ -546,8 +558,16 @@ test("handler workflow randomly selects a concrete second-layer office, fills co
   expect(contactRequest?.searchParams.get("txtTelefonoCitado")).toBe(record.phone);
   expect(contactRequest?.searchParams.get("emailUNO")).toBe(record.email);
   expect(contactRequest?.searchParams.get("emailDOS")).toBe(record.email);
-  expect(actionDelays).toHaveLength(7);
-  expect(new Set(actionDelays)).toEqual(new Set([1_000]));
+  expect(completedActions).toEqual([
+    "click",
+    "select",
+    "click",
+    "fill",
+    "fill",
+    "fill",
+    "click",
+  ]);
+  expect(actionDelays).toEqual(Array(10).fill(1_000));
   expect(finalSubmitCalls).toBe(0);
 
   await session.close();
@@ -799,11 +819,12 @@ test("procedure handler resolves an unlabeled office before its dependent proced
       body: `<!doctype html><html><body><main>
         <h1>Cita previa extranjeria</h1>
         <p>Selecciona Oficina:</p>
-        <select id="opaque-a" name="opaque-a" onchange="document.querySelector('#opaque-b').innerHTML='<option value=\"\">Seleccione</option><option value=\"HUELLAS\">POLICIA - TOMA DE HUELLAS</option>'">
+        <select id="opaque-a" name="opaque-a" onchange="loadProcedure()">
           <option value="">Seleccione</option><option value="TEST-OFFICE">TEST-OFFICE</option>
         </select>
         <p>Selecciona tramite</p>
         <select id="opaque-b" name="opaque-b"><option value="">Seleccione</option></select>
+        <script>function loadProcedure() { document.querySelector('#opaque-b').innerHTML = '<option value="">Seleccione</option><option value="HUELLAS">POLICIA - TOMA DE HUELLAS</option>'; }</script>
         <button onclick="location.href='/asturias/03-information.html'">Aceptar</button>
       </main></body></html>`,
     });
@@ -819,6 +840,82 @@ test("procedure handler resolves an unlabeled office before its dependent proced
         throw new Error("submit must not be reached");
       },
     },
+  });
+
+  await expect(adapter.run({ maxTransitions: 1 })).resolves.toMatchObject({
+    outcome: RunOutcome.FLOW_STALLED,
+    finalState: PageState.INFORMATION,
+    lastMarker: "procedure-selected",
+  });
+  expect(new URL(page.url()).pathname).toBe("/asturias/03-information.html");
+  await session.close();
+});
+
+test("procedure handler resolves an unlabeled chained procedure group without a province branch", async ({
+  browser,
+}) => {
+  const record = bookingCase("case-chained-procedure-groups");
+  record.procedure = "POLICIA - TOMA DE HUELLAS";
+  record.acceptableOffices = [];
+  const session = await createFreshRunContext(browser, {
+    caseId: record.caseId,
+    runId: "run-chained-procedure-groups",
+  });
+  await serveFixtures(session.browserContext);
+  await session.browserContext.route("http://fixture.local/chained-procedure-groups", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<!doctype html><html><body><main>
+        <h1>Selección de trámite</h1>
+        <label for="office">Oficina</label>
+        <select id="office" name="office">
+          <option value="ONE">Oficina Uno</option><option value="TWO">Oficina Dos</option>
+        </select>
+        <label for="group0">Grupo de trámites</label>
+        <select id="opaqueGroup0" name="opaqueGroup0" onchange="loadGroup()">
+          <option value="">Seleccione</option><option value="POLICIA">Policia Nacional</option>
+        </select>
+        <label for="group1">Trámites disponibles</label>
+        <select id="group1" name="tramiteGrupo[1]" onchange="loadSubprocedure()"><option value="">Seleccione</option></select>
+        <label for="subprocedure">Subtrámite</label>
+        <select id="subprocedure" name="subtramite">
+          <option value="">Seleccione</option><option value="HUELLAS">Toma de Huellas</option>
+        </select>
+        <button onclick="continueFlow()">Aceptar</button>
+        <script>
+          function loadGroup() {
+            document.querySelector('#group1').innerHTML =
+              '<option value="">Seleccione</option><option value="HUELLAS">Policía - Toma de Huellas</option>';
+          }
+          function loadSubprocedure() {
+            document.querySelector('#subprocedure').innerHTML =
+              '<option value="">Seleccione</option><option value="HUELLAS">Toma de Huellas</option>';
+          }
+          function continueFlow() {
+            if (document.querySelector('#office').value === 'TWO' &&
+                document.querySelector('#opaqueGroup0').value === 'POLICIA' &&
+                document.querySelector('#group1').value === 'HUELLAS' &&
+                document.querySelector('#subprocedure').value === 'HUELLAS') {
+              location.href = '/asturias/03-information.html';
+            }
+          }
+        </script>
+      </main></body></html>`,
+    });
+  });
+  const page = await session.page();
+  await page.goto("http://fixture.local/chained-procedure-groups");
+  const adapter = new TomaDeHuellasAdapter({
+    session,
+    bookingCase: record,
+    finalSubmitDispatcher: {
+      binding: { caseId: record.caseId, runId: "run-chained-procedure-groups" },
+      dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
+        throw new Error("submit must not be reached");
+      },
+    },
+    randomOfficeIndex: (upperExclusive) => upperExclusive - 1,
   });
 
   await expect(adapter.run({ maxTransitions: 1 })).resolves.toMatchObject({
@@ -934,6 +1031,29 @@ test("semantic controls prefer role and labels before name/id/text fallbacks", a
   const office = page.locator("#office");
   await selectOptionBySemanticTarget(office, [], true);
   expect(await office.inputValue()).toBe("A");
+});
+
+test("semantic option selection prioritizes a unique procedure label over shared values", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <select id="procedure" onchange="document.body.dataset.selected = this.selectedOptions[0].textContent">
+      <option value="">Seleccione</option>
+      <option value="POLICIA">POLICIA - CARTA DE INVITACIÓN</option>
+      <option value="POLICIA">POLICIA - CERTIFICADOS</option>
+      <option value="POLICIA">POLICÍA-TOMA DE HUELLAS (EXPEDICIÓN DE TARJETA)</option>
+    </select>
+  `);
+
+  await selectOptionBySemanticTarget(page.locator("#procedure"), [
+    "POLICÍA-TOMA DE HUELLAS (EXPEDICIÓN DE TARJETA)",
+    "POLICIA TOMA DE HUELLAS",
+    "TOMA DE HUELLAS",
+    "HUELLAS",
+  ]);
+
+  expect(await page.locator("body").getAttribute("data-selected"))
+    .toContain("TOMA DE HUELLAS");
 });
 
 test("second-layer office preference chooses the generic entry without using random fallback", async ({ page }) => {
@@ -1244,6 +1364,47 @@ test("a slot page selects the earliest appointment before verification capture",
   await session.close();
 });
 
+test("dry availability checks stop at an interaction gate without selecting a slot", async ({
+  browser,
+}) => {
+  const record = bookingCase("case-dry-interaction-gate");
+  const runId = "run-dry-interaction-gate";
+  const session = await createFreshRunContext(browser, {
+    caseId: record.caseId,
+    runId,
+  });
+  const page = await session.page();
+  await page.setContent(`
+    <main>
+      <h1>Elija una de las siguientes citas</h1>
+      <p>Complete el CAPTCHA</p>
+      <input id="cita-1" name="rdbCita" type="radio" value="SLOT-1">
+      <input id="captcha" name="txtCaptcha">
+      <input id="btnSiguiente" type="button" value="Siguiente">
+    </main>
+  `);
+  const adapter = new TomaDeHuellasAdapter({
+    session,
+    bookingCase: record,
+    stopAtAvailableSlot: true,
+    finalSubmitDispatcher: {
+      binding: { caseId: record.caseId, runId },
+      dispatch: async <T>(_command: FinalSubmitCommand<T>) => {
+        throw new Error("submit must not be reached");
+      },
+    },
+  });
+
+  await expect(adapter.run({ maxTransitions: 2 })).resolves.toMatchObject({
+    outcome: RunOutcome.ACTION_REQUIRED,
+    finalState: PageState.INTERACTION_GATE,
+    reason: "INTERACTION_GATE_DRY_RUN_STOP",
+  });
+  expect(await page.locator("#cita-1").isChecked()).toBe(false);
+  expect(session.selectedSlot).toBeNull();
+  await session.close();
+});
+
 test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and RECEIPT on the same page", async ({
   browser,
 }) => {
@@ -1322,23 +1483,36 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
         </dl>
         <form action="/post-captcha/confirmed">
           <label>
-            <input id="chkTotal" name="chkTotal" type="checkbox" value="1" required>
+            <input name="confirmData" type="checkbox" value="1">
             Estoy conforme con la información mostrada en pantalla.
+          </label>
+          <label>
+            <input name="emailNotice" type="checkbox" value="1">
+            Acepto recibir información sobre mi cita.
+          </label>
+          <label>
+            <input name="terms" type="checkbox" value="1" required>
+            Confirmo que los datos de la cita son correctos.
           </label>
           <input id="btnConfirmar" name="btnConfirmar" type="submit" value="Confirmar">
         </form>
       </main>`,
     "/post-captcha/confirmed": `
-      <main><h1>Cita confirmada</h1>
-        <dl>
-          <dt>Estado</dt><dd>Confirmada</dd>
-          <dt>Localizador</dt><dd>POST-GATE-LOCATOR</dd>
-          <dt>Tramite</dt><dd>POLICIA - TOMA DE HUELLAS</dd>
-          <dt>Oficina</dt><dd>TEST-OFFICE</dd>
-          <dt>Fecha</dt><dd>01/08/2026</dd>
-          <dt>Hora</dt><dd>09:30</dd>
-        </dl>
-        <a role="button" href="/post-captcha/receipt">Imprimir justificante</a>
+      <main>
+        <h2>POLICIA - TOMA DE HUELLAS</h2>
+        <h3>CITA CONFIRMADA</h3>
+        <a id="descargarCodigo"></a>
+        <table class="fld mf-nocompl--container"><tbody><tr>
+          <td class="tituloTabla">
+            Nº de Justificante de cita: POST-GATE-LOCATOR<br>
+            DATOS DE LA CITA<br>
+            Dirección TEST-OFFICE<br>
+            Día de la cita 01/08/2026<br>
+            Hora cita 09:30
+          </td>
+        </tr></tbody></table>
+        <input id="btnImprimir" type="button" value="Imprimir">
+        <input id="btnSalir" type="button" value="Salir">
       </main>`,
     "/post-captcha/receipt": `
       <main><h1>Justificante de cita</h1><p>Documento sintetico.</p></main>`,
@@ -1454,7 +1628,9 @@ test("CONTACT interaction checkpoint resumes through SLOT, REVIEW, CONFIRMED and
   expect(slotRequests).toHaveLength(1);
   expect(slotRequests[0]!.searchParams.get("rdbCita")).toBe("SLOT-1");
   expect(reviewRequests).toHaveLength(1);
-  expect(reviewRequests[0]!.searchParams.get("chkTotal")).toBe("1");
+  expect(reviewRequests[0]!.searchParams.get("confirmData")).toBe("1");
+  expect(reviewRequests[0]!.searchParams.get("emailNotice")).toBeNull();
+  expect(reviewRequests[0]!.searchParams.get("terms")).toBe("1");
   expect(session.selectedSlot).toBe("selected-in-this-run");
   expect(session.browserContext.pages()).toEqual([page]);
   await session.close();

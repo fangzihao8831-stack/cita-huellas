@@ -1,4 +1,4 @@
-import { hkdfSync, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -15,6 +15,7 @@ import type {
   AdapterDurabilityRuntime,
   AdapterRunLimits,
 } from "../adapters/index.js";
+import { parseRunUntilCheckpoint } from "../adapters/index.js";
 import {
   createStableLiveBrowserContextOptions,
   createStableLiveBrowserLaunchOptions,
@@ -46,8 +47,10 @@ import { proxyResponds } from "../network/index.js";
 import { SqliteReceiptTaskStore } from "../receipt/index.js";
 import {
   RunBoundBrowserContext,
-  createFreshRunContext,
+  createFingerprintedRunContext,
   type BrowserActionSleep,
+  LIVE_BROWSER_CLOSE_DELAY_MS,
+  waitBeforeLiveBrowserClose,
 } from "../runtime/index.js";
 import { SqliteScheduleStore } from "../scheduler/index.js";
 import { KeyReferenceResolver } from "../security/encrypted-json-store.js";
@@ -74,10 +77,18 @@ import {
   launchInteractiveChrome,
   type InteractiveChromeOptions,
 } from "./interactive-chrome.js";
+import {
+  deriveProductionSubkeys,
+  type ProductionSubkeys,
+} from "./production-subkeys.js";
+
+export {
+  deriveProductionSubkeys,
+  type ProductionSubkeys,
+} from "./production-subkeys.js";
 
 export const PRODUCTION_DEPENDENCY_CATEGORIES = [
   "ADAPTER_FACTORY",
-  "COMMIT_RECONCILER",
   "INTERACTION_EVENT_SOURCE",
   "RECEIPT_INPUT",
   "RECEIPT_RECOVERY",
@@ -130,7 +141,6 @@ export interface ProductionRuntimeSiteDependencies {
   readonly adapterFactory: (
     input: ProductionRuntimeAdapterFactoryInput,
   ) => ReturnType<ProductionRunCoordinatorDependencies["createAdapter"]>;
-  readonly reconcilePendingCommit: ProductionRunCoordinatorDependencies["reconcilePendingCommit"];
   readonly receiptInputFor: ProductionRunCoordinatorDependencies["receiptInputFor"];
   readonly receiptRecoveryTask: ProductionRunCoordinatorDependencies["receiptRecoveryTask"];
   readonly captureErrorEvidence?: (input: {
@@ -158,6 +168,8 @@ export interface DefaultProductionRuntimeOptions {
   readonly adapterLimits?: AdapterRunLimits;
   readonly browserActionDelayMs?: number;
   readonly browserActionSleep?: BrowserActionSleep;
+  /** Keep the visible browser open before cleanup; fixtures may explicitly disable it. */
+  readonly browserCloseDelayMs?: number;
   readonly pageChangeObserver?: PageChangeObserver;
 }
 
@@ -168,13 +180,6 @@ export interface ResolveProductionDataPathOptions {
   readonly homeDirectory?: string;
 }
 
-export interface ProductionSubkeys {
-  /** Shared by stores that cross-decrypt BookingCase and BookingRun rows. */
-  readonly state: Buffer;
-  readonly receipt: Buffer;
-}
-
-const KEY_SALT = Buffer.from("cita-huellas:production-runtime:v1", "utf8");
 const DEFAULT_LEASE_TTL_MS = 5 * 60_000;
 const DEFAULT_ADAPTER_LIMITS: AdapterRunLimits = Object.freeze({
   maxTransitions: 40,
@@ -234,23 +239,6 @@ export function resolveLiveBrowserLaunchOptions(
   } catch {
     throw new Error("LIVE_PROXY_CONFIGURATION_INVALID");
   }
-}
-
-export function deriveProductionSubkeys(masterKey: Buffer): ProductionSubkeys {
-  if (!Buffer.isBuffer(masterKey) || masterKey.length !== 32) {
-    throw new TypeError("production master key must be 32 bytes");
-  }
-  const derive = (domain: string) =>
-    Buffer.from(
-      hkdfSync(
-        "sha256",
-        masterKey,
-        KEY_SALT,
-        Buffer.from(`cita-huellas:${domain}:v1`, "utf8"),
-        32,
-      ),
-    );
-  return { state: derive("state"), receipt: derive("receipt") };
 }
 
 export function resolveDefaultProductionDataPath(
@@ -313,6 +301,7 @@ class ComposedProductionRuntime implements ProductionRuntime {
     private readonly attemptIdFactory: () => string,
     private readonly leaseTtlMs: number,
     private readonly adapterLimits: AdapterRunLimits,
+    private readonly browserCloseDelayMs: number,
   ) {}
 
   public async run(
@@ -381,10 +370,11 @@ class ComposedProductionRuntime implements ProductionRuntime {
       },
       createFreshContext: async (binding) => {
         const browser = await this.getBrowser();
-        const session = await createFreshRunContext(
+        const session = await createFingerprintedRunContext(
           browser,
           binding,
           DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
+          { closeDelayMs: this.browserCloseDelayMs },
         );
         try {
           await this.site.navigate({
@@ -455,7 +445,6 @@ class ComposedProductionRuntime implements ProductionRuntime {
         });
         return this.site.adapterFactory({ ...input, session, durability });
       },
-      reconcilePendingCommit: this.site.reconcilePendingCommit,
       receiptInputFor: this.site.receiptInputFor,
       receiptRecoveryTask: this.site.receiptRecoveryTask,
       retryScheduler: this.scheduler,
@@ -526,6 +515,9 @@ class ComposedProductionRuntime implements ProductionRuntime {
     }
     if (this.browser !== null) {
       try {
+        if (this.browserCloseDelayMs > 0) {
+          await waitBeforeLiveBrowserClose(this.browserCloseDelayMs);
+        }
         await this.browser.close();
       } catch (error) {
         failures.push(error);
@@ -569,6 +561,15 @@ export async function createDefaultProductionRuntime(
   options: DefaultProductionRuntimeOptions = {},
 ): Promise<ProductionRuntime> {
   const environment = options.environment ?? process.env;
+  let runUntil;
+  try {
+    runUntil = parseRunUntilCheckpoint(environment.CITA_RUN_UNTIL);
+  } catch {
+    return new StaticProductionRuntime({
+      kind: "GATE_OUTCOME",
+      outcome: RunOutcome.LIVE_INPUT_INVALID,
+    });
+  }
   const workspaceRoot = resolve(options.workspaceRoot ?? process.cwd());
   let source: InteractionEventSource;
   try {
@@ -691,6 +692,7 @@ export async function createDefaultProductionRuntime(
         ...(options.browserActionSleep
           ? { actionSleep: options.browserActionSleep }
           : {}),
+        ...(runUntil === null ? {} : { runUntil }),
       }),
       ...omitUndefined(options.site),
     } as ProductionRuntimeSiteDependencies;
@@ -707,6 +709,10 @@ export async function createDefaultProductionRuntime(
     const leaseTtlMs = positiveDuration(
       options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
       "leaseTtlMs",
+    );
+    const browserCloseDelayMs = nonNegativeDuration(
+      options.browserCloseDelayMs ?? LIVE_BROWSER_CLOSE_DELAY_MS,
+      "browserCloseDelayMs",
     );
     return new ComposedProductionRuntime(
       completeSite,
@@ -729,6 +735,7 @@ export async function createDefaultProductionRuntime(
       options.attemptIdFactory ?? randomUUID,
       leaseTtlMs,
       options.adapterLimits ?? DEFAULT_ADAPTER_LIMITS,
+      browserCloseDelayMs,
     );
   } catch {
     closeHandles(opened);
@@ -775,7 +782,6 @@ function missingDependencies(
 ): ProductionDependencyCategory[] {
   const missing: ProductionDependencyCategory[] = [];
   if (!site?.adapterFactory) missing.push("ADAPTER_FACTORY");
-  if (!site?.reconcilePendingCommit) missing.push("COMMIT_RECONCILER");
   if (!site?.receiptInputFor) missing.push("RECEIPT_INPUT");
   if (!site?.receiptRecoveryTask) missing.push("RECEIPT_RECOVERY");
   if (!site?.navigate || !site.authoritativeLookup) missing.push("SITE_NAVIGATOR");
@@ -793,6 +799,13 @@ function push<T extends { close(): void }>(
 function positiveDuration(value: number, field: string): number {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(`${field} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function nonNegativeDuration(value: number, field: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`${field} must be a non-negative safe integer`);
   }
   return value;
 }

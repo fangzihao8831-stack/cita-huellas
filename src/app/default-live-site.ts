@@ -7,11 +7,9 @@ import type { Page } from "playwright";
 import {
   TomaDeHuellasAdapter,
   createDomConfirmationProvider,
+  type RunUntilCheckpoint,
 } from "../adapters/index.js";
-import {
-  CommitReconciler,
-  sanitizeBaseline,
-} from "../booking/index.js";
+import { CommitReconciler } from "../booking/index.js";
 import {
   LiveAppointmentNavigator,
   LiveNavigationError,
@@ -86,6 +84,7 @@ export interface DefaultLiveSiteOptions {
   readonly pageChangeObserver?: PageChangeObserver;
   readonly actionDelayMs?: number;
   readonly actionSleep?: BrowserActionSleep;
+  readonly runUntil?: RunUntilCheckpoint;
 }
 
 interface ActiveReceiptPage {
@@ -93,6 +92,8 @@ interface ActiveReceiptPage {
   readonly bookingCase: BookingCase;
   readonly runId: string;
 }
+
+const ACTIVE_RECEIPT_RECOVERY_ATTEMPTS = 2;
 
 function clockReading(clock: () => Date): { readonly now: number; readonly iso: string } {
   const value = clock();
@@ -194,7 +195,7 @@ export function createDefaultLiveSiteDependencies(
   const pdfExporter = new VerifiedPdfExporter(
     options.publicReceiptDirectory ?? resolve(options.workspaceRoot, "output", "pdf"),
   );
-  const receiptRecoveryTask = new ReceiptRecoveryTask({
+  const receiptRecovery = new ReceiptRecoveryTask({
     store: options.receipts,
     // The task always prefers downloaderFor. Keep this narrow fallback so the
     // receipt task can retain its stable dependency contract.
@@ -205,16 +206,12 @@ export function createDefaultLiveSiteDependencies(
       const key = activeReceiptKey(caseId, locator);
       const active = activeReceiptPages.get(key);
       if (!active) throw new ProductionSiteActionRequiredError();
-      try {
-        return await navigator.fetchReceipt({
-          session: active.session,
-          bookingCase: active.bookingCase,
-          runId: active.runId,
-          locator,
-        });
-      } finally {
-        activeReceiptPages.delete(key);
-      }
+      return navigator.fetchReceipt({
+        session: active.session,
+        bookingCase: active.bookingCase,
+        runId: active.runId,
+        locator,
+      });
     },
     encryptedStore: receiptStore,
     destinationFor: (caseId, locator) => resolveOpaqueReceiptDestination(
@@ -283,6 +280,24 @@ export function createDefaultLiveSiteDependencies(
     },
     clock: options.clock,
   });
+  const receiptRecoveryTask: Pick<ReceiptRecoveryTask, "run"> = {
+    run: async (input) => {
+      const key = activeReceiptKey(input.caseId, input.locator);
+      const attempts = activeReceiptPages.has(key)
+        ? ACTIVE_RECEIPT_RECOVERY_ATTEMPTS
+        : 1;
+      let result = await receiptRecovery.run(input);
+      for (
+        let attempt = 1;
+        attempt < attempts && result.status !== ReceiptStatus.SAVED;
+        attempt += 1
+      ) {
+        result = await receiptRecovery.run(input);
+      }
+      if (result.status === ReceiptStatus.SAVED) activeReceiptPages.delete(key);
+      return result;
+    },
+  };
 
   const adapterFactory = (
     input: ProductionRuntimeAdapterFactoryInput,
@@ -326,7 +341,7 @@ export function createDefaultLiveSiteDependencies(
       actionSequence,
       durability: input.durability,
       interactionProvider: input.interactionProvider,
-      verification: async (page) => {
+      verification: async (page, recovery) => {
         let result: Awaited<ReturnType<typeof verification>> = null;
         try {
           for (let attempt = 1; attempt <= 4; attempt += 1) {
@@ -372,10 +387,17 @@ export function createDefaultLiveSiteDependencies(
               );
               discardVerification(result);
               result = null;
-              await reloadVerificationChallenge(page);
+              let remainsOnVerificationPage = true;
+              await reloadVerificationChallenge(page, {
+                afterReload: async () => {
+                  remainsOnVerificationPage =
+                    await recovery.restoreAppointmentSelection();
+                },
+              });
               options.verificationLog?.(
                 "[verification] Recargar Captcha 已点击，验证码图片已更新",
               );
+              if (!remainsOnVerificationPage) return;
               continue;
             }
 
@@ -405,7 +427,7 @@ export function createDefaultLiveSiteDependencies(
             );
           }
           throw error;
-        } finally {
+      } finally {
           discardVerification(result);
         }
       },
@@ -421,6 +443,7 @@ export function createDefaultLiveSiteDependencies(
       ...(options.proxyResponsivenessCheck === undefined
         ? {}
         : { proxyResponsivenessCheck: options.proxyResponsivenessCheck }),
+      ...(options.runUntil === undefined ? {} : { runUntil: options.runUntil }),
     });
   };
 
@@ -483,71 +506,6 @@ export function createDefaultLiveSiteDependencies(
       )).capture();
       if (actionableErrorEvidence(captured)) return captured;
       return stablePageErrorEvidence(page);
-    },
-    reconcilePendingCommit: async (input) => {
-      const durableCase = await options.cases.get(input.bookingCase.caseId);
-      if (
-        durableCase === null ||
-        durableCase.submission.count !== 1 ||
-        durableCase.submission.dispatchedByRunId !== input.previousRunId
-      ) {
-        throw new ProductionSiteActionRequiredError();
-      }
-      const attempt = await options.runs.getAttempt(input.attemptId);
-      if (
-        attempt === null ||
-        attempt.caseId !== durableCase.caseId ||
-        attempt.runId !== input.previousRunId
-      ) {
-        throw new ProductionSiteActionRequiredError();
-      }
-      let postSubmit;
-      try {
-        postSubmit = await navigator.reconcilePostSubmit({
-          session: input.session as ProductionRuntimeAdapterFactoryInput["session"],
-          bookingCase: durableCase,
-          runId: input.currentRunId,
-          baseline: sanitizeBaseline([], durableCase.updatedAt),
-        });
-      } catch {
-        throw new ProductionSiteActionRequiredError();
-      }
-      if (postSubmit.decision.kind === "SLOT_LOST") {
-        return { kind: "SLOT_LOST" as const };
-      }
-      if (postSubmit.decision.kind !== "CONFIRMED") {
-        return { kind: "UNKNOWN" as const };
-      }
-      const confirmedAt = postSubmit.proof.checkedAt;
-      await options.runs.commitReconciledConfirmation({
-        fence: input.fence,
-        previousRunId: input.previousRunId,
-        attemptId: input.attemptId,
-        result: {
-          confirmation: {
-            locator: postSubmit.decision.candidate.locator,
-            procedure: postSubmit.decision.candidate.procedure,
-            office: postSubmit.decision.candidate.office,
-            date: postSubmit.decision.candidate.date,
-            time: postSubmit.decision.candidate.time,
-            source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
-            confirmedAt,
-          },
-          proof: {
-            baselineHash: attempt.baselineHash,
-            decision: postSubmit.decision,
-          },
-        },
-        now: input.now,
-      });
-      return {
-        kind: "CONFIRMED" as const,
-        receipt: {
-          caseId: durableCase.caseId,
-          locator: postSubmit.decision.locator,
-          receiptStatus: ReceiptStatus.PENDING,
-        },
-      };
     },
     receiptInputFor: async ({ bookingCaseId, fence, runId, session }) => {
       if (

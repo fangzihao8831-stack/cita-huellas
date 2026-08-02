@@ -9,7 +9,12 @@ export interface VerificationRecognitionPass {
   readonly confidence: number;
 }
 
-export type VerificationRecognitionSelectedPass = "raw" | "stretch_1.15";
+export type VerificationRecognitionSelectedPass =
+  | "raw"
+  | "stretch_0.95"
+  | "stretch_1.15"
+  | "invert"
+  | "content_x1.45";
 
 export interface VerificationTextRecognition {
   readonly answer: string;
@@ -22,6 +27,7 @@ export interface VerificationTextRecognition {
 }
 
 export type VerificationTextRecognizerErrorCode =
+  | "MODEL_INPUT_INVALID"
   | "MODEL_DIR_NOT_CONFIGURED"
   | "MODEL_DIR_INVALID"
   | "MODEL_PYTHON_NOT_FOUND"
@@ -80,42 +86,66 @@ interface ModelOutput {
   readonly selected_pass: VerificationRecognitionSelectedPass;
   readonly raw: VerificationRecognitionPass;
   readonly "stretch_1.15": VerificationRecognitionPass;
+  readonly passes: Readonly<
+    Record<VerificationRecognitionSelectedPass, VerificationRecognitionPass>
+  >;
+  readonly consensus_support: number;
+  readonly consensus_family_count: number;
+  readonly valid_pass_count: number;
   readonly accepted: boolean;
   readonly review: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-const SCRIPT_PATH = resolve(
+const MAX_MODEL_INPUT_BYTES = 8 * 1024 * 1024;
+const MAX_MODEL_IMAGE_WIDTH = 2_048;
+const MAX_MODEL_IMAGE_HEIGHT = 2_048;
+const MAX_MODEL_IMAGE_PIXELS = 2_000_000;
+const PNG_SIGNATURE = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
+const REPOSITORY_ROOT = resolve(
   dirname(fileURLToPath(import.meta.url)),
-  "../../scripts/recognize-verification.py",
+  "../..",
+);
+const DEFAULT_MODEL_DIR = resolve(
+  REPOSITORY_ROOT,
+  "tools",
+  "captcha-model",
+);
+const SCRIPT_PATH = resolve(
+  REPOSITORY_ROOT,
+  "scripts",
+  "recognize-verification.py",
 );
 
 export async function recognizeVerificationText(
   image: Buffer,
   options: VerificationTextRecognizerOptions = {},
 ): Promise<VerificationTextRecognition> {
-  const configuredDir =
-    options.modelEvalDir ?? process.env.CAPTCHA_MODEL_EVAL_DIR;
-  if (configuredDir === undefined || configuredDir.trim() === "") {
-    throw new VerificationTextRecognizerError(
-      "MODEL_DIR_NOT_CONFIGURED",
-      "CAPTCHA_MODEL_EVAL_DIR is not configured",
-    );
-  }
-  const modelEvalDir = isAbsolute(configuredDir)
-    ? resolve(configuredDir)
-    : resolve(process.cwd(), configuredDir);
+  validateModelInput(image);
+  const configuredDir = [
+    options.modelEvalDir,
+    process.env.CAPTCHA_MODEL_EVAL_DIR,
+  ].find((value) => value !== undefined && value.trim() !== "");
+  const modelDir =
+    configuredDir === undefined
+      ? DEFAULT_MODEL_DIR
+      : isAbsolute(configuredDir)
+        ? resolve(configuredDir)
+        : resolve(process.cwd(), configuredDir);
   const pythonPath = join(
-    modelEvalDir,
+    modelDir,
     ".venv",
-    "Scripts",
-    "python.exe",
+    ...(process.platform === "win32"
+      ? ["Scripts", "python.exe"]
+      : ["bin", "python"]),
   );
   const fileExists = options.fileExists ?? existsSync;
-  if (!fileExists(modelEvalDir)) {
+  if (!fileExists(modelDir)) {
     throw new VerificationTextRecognizerError(
       "MODEL_DIR_INVALID",
-      `CAPTCHA_MODEL_EVAL_DIR does not exist: ${modelEvalDir}`,
+      `verification model directory does not exist: ${modelDir}`,
     );
   }
   if (!fileExists(pythonPath)) {
@@ -137,7 +167,7 @@ export async function recognizeVerificationText(
   }
 
   const log = options.log ?? console.info;
-  log(`[verification-model] CAPTCHA_MODEL_EVAL_DIR=${modelEvalDir}`);
+  log(`[verification-model] model_dir=${modelDir}`);
   log(`[verification-model] python=${pythonPath}`);
   log(`[verification-model] input_png_bytes=${image.length}`);
 
@@ -145,7 +175,7 @@ export async function recognizeVerificationText(
   const processResult = await runModelProcess(
     spawn,
     pythonPath,
-    modelEvalDir,
+    modelDir,
     image,
     timeoutMs,
   );
@@ -159,8 +189,14 @@ export async function recognizeVerificationText(
   log(
     `[verification-model] stretch_1.15=${parsed["stretch_1.15"].text} confidence=${parsed["stretch_1.15"].confidence}`,
   );
+  for (const [name, pass] of Object.entries(parsed.passes)) {
+    if (name === "raw" || name === "stretch_1.15") continue;
+    log(
+      `[verification-model] ${name}=${pass.text} confidence=${pass.confidence}`,
+    );
+  }
   log(
-    `[verification-model] selected=${parsed.selected.text} confidence=${parsed.selected.confidence} accepted=${parsed.accepted} review=${parsed.review}`,
+    `[verification-model] selected=${parsed.selected.text} confidence=${parsed.selected.confidence} accepted=${parsed.accepted} review=${parsed.review} consensus=${parsed.consensus_support}/${parsed.valid_pass_count} families=${parsed.consensus_family_count}`,
   );
 
   return {
@@ -174,10 +210,54 @@ export async function recognizeVerificationText(
   };
 }
 
+function validateModelInput(image: Buffer): void {
+  const invalid = (reason: string): never => {
+    throw new VerificationTextRecognizerError(
+      "MODEL_INPUT_INVALID",
+      `verification model input is invalid: ${reason}`,
+    );
+  };
+  if (!Buffer.isBuffer(image)) {
+    invalid("input must be a Buffer");
+  }
+  if (image.length > MAX_MODEL_INPUT_BYTES) {
+    invalid(`input exceeds ${MAX_MODEL_INPUT_BYTES} bytes`);
+  }
+  if (
+    image.length < 33 ||
+    !image.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+  ) {
+    invalid("input is not a complete PNG");
+  }
+  if (
+    image.readUInt32BE(8) !== 13 ||
+    image.toString("ascii", 12, 16) !== "IHDR"
+  ) {
+    invalid("PNG does not start with a valid IHDR chunk");
+  }
+
+  const width = image.readUInt32BE(16);
+  const height = image.readUInt32BE(20);
+  if (width === 0 || height === 0) {
+    invalid("PNG width and height must be positive");
+  }
+  if (width > MAX_MODEL_IMAGE_WIDTH) {
+    invalid(`PNG width ${width} exceeds ${MAX_MODEL_IMAGE_WIDTH}`);
+  }
+  if (height > MAX_MODEL_IMAGE_HEIGHT) {
+    invalid(`PNG height ${height} exceeds ${MAX_MODEL_IMAGE_HEIGHT}`);
+  }
+  if (width * height > MAX_MODEL_IMAGE_PIXELS) {
+    invalid(
+      `PNG pixel count ${width * height} exceeds ${MAX_MODEL_IMAGE_PIXELS}`,
+    );
+  }
+}
+
 function runModelProcess(
   spawn: VerificationModelSpawn,
   pythonPath: string,
-  modelEvalDir: string,
+  modelDir: string,
   image: Buffer,
   timeoutMs: number,
 ): Promise<{ readonly stdout: string; readonly stderr: string }> {
@@ -185,11 +265,13 @@ function runModelProcess(
     let settled = false;
     let child: VerificationModelProcess;
     try {
-      child = spawn(pythonPath, [SCRIPT_PATH], {
-        cwd: modelEvalDir,
+      child = spawn(pythonPath, ["-I", "-B", SCRIPT_PATH], {
+        cwd: modelDir,
         env: {
           ...process.env,
-          CAPTCHA_MODEL_EVAL_DIR: modelEvalDir,
+          CAPTCHA_MODEL_EVAL_DIR: modelDir,
+          PYTHONDONTWRITEBYTECODE: "1",
+          PYTHONNOUSERSITE: "1",
         },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
@@ -239,6 +321,19 @@ function runModelProcess(
         ),
       );
     });
+    child.stdin.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      rejectPromise(
+        new VerificationTextRecognizerError(
+          "MODEL_FAILED",
+          `model input could not be written: ${error.message}`,
+          { cause: error },
+        ),
+      );
+    });
     child.once("close", (code, signal) => {
       if (settled) return;
       settled = true;
@@ -260,7 +355,21 @@ function runModelProcess(
         stderr: errorOutput,
       });
     });
-    child.stdin.end(image);
+    try {
+      child.stdin.end(image);
+    } catch (error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      rejectPromise(
+        new VerificationTextRecognizerError(
+          "MODEL_FAILED",
+          `model input could not be written: ${errorMessage(error)}`,
+          { cause: error },
+        ),
+      );
+    }
   });
 }
 
@@ -281,16 +390,119 @@ function parseModelOutput(output: string): ModelOutput {
 function isModelOutput(value: unknown): value is ModelOutput {
   if (typeof value !== "object" || value === null) return false;
   const result = value as Record<string, unknown>;
-  return (
+  if (
+    !(
     isPass(result.selected) &&
-    (result.selected_pass === "raw" ||
-      result.selected_pass === "stretch_1.15") &&
+    isSelectedPass(result.selected_pass) &&
     isPass(result.raw) &&
     isPass(result["stretch_1.15"]) &&
     typeof result.accepted === "boolean" &&
     typeof result.review === "boolean" &&
     result.accepted === !result.review
+    )
+  ) {
+    return false;
+  }
+
+  const selectedPass = result.selected_pass;
+  if (
+    !isPassMap(result.passes) ||
+    !Number.isSafeInteger(result.consensus_support) ||
+    !Number.isSafeInteger(result.consensus_family_count) ||
+    !Number.isSafeInteger(result.valid_pass_count)
+  ) {
+    return false;
+  }
+  const consensusSupport = result.consensus_support as number;
+  const consensusFamilyCount = result.consensus_family_count as number;
+  const validPassCount = result.valid_pass_count as number;
+  const passes = result.passes as Readonly<
+    Record<VerificationRecognitionSelectedPass, VerificationRecognitionPass>
+  >;
+  const selected = result.selected as VerificationRecognitionPass;
+  const validPassNames = VERIFICATION_PASS_NAMES.filter(
+    (name) => passes[name].text.length === 5,
   );
+  const selectedPassNames = validPassNames.filter(
+    (name) => passes[name].text === selected.text,
+  );
+  const actualFamilyCount = new Set(
+    selectedPassNames.map((name) => VERIFICATION_PASS_FAMILIES[name]),
+  ).size;
+  const competingSupport = new Map<string, number>();
+  for (const name of validPassNames) {
+    const text = passes[name].text;
+    if (text === selected.text) continue;
+    competingSupport.set(text, (competingSupport.get(text) ?? 0) + 1);
+  }
+  const runnerUpSupport = Math.max(0, ...competingSupport.values());
+  if (
+    consensusSupport < 0 ||
+    consensusFamilyCount < 0 ||
+    validPassCount < 0 ||
+    consensusSupport !== selectedPassNames.length ||
+    consensusFamilyCount !== actualFamilyCount ||
+    validPassCount !== validPassNames.length ||
+    consensusSupport < runnerUpSupport ||
+    !samePass(result.raw, passes.raw) ||
+    !samePass(result["stretch_1.15"], passes["stretch_1.15"]) ||
+    !samePass(selected, passes[selectedPass])
+  ) {
+    return false;
+  }
+  const recomputedAccepted =
+    selected.text.length === 5 &&
+    consensusSupport >= 3 &&
+    consensusFamilyCount >= 3 &&
+    consensusSupport > runnerUpSupport &&
+    consensusSupport * 2 > validPassCount;
+  return result.accepted === recomputedAccepted;
+}
+
+const VERIFICATION_PASS_NAMES = [
+  "raw",
+  "stretch_0.95",
+  "stretch_1.15",
+  "invert",
+  "content_x1.45",
+] as const satisfies readonly VerificationRecognitionSelectedPass[];
+const VERIFICATION_PASS_FAMILIES = {
+  raw: "baseline",
+  "stretch_0.95": "geometry",
+  "stretch_1.15": "geometry",
+  invert: "polarity",
+  "content_x1.45": "content",
+} as const satisfies Readonly<
+  Record<
+    VerificationRecognitionSelectedPass,
+    "baseline" | "geometry" | "polarity" | "content"
+  >
+>;
+
+function isSelectedPass(
+  value: unknown,
+): value is VerificationRecognitionSelectedPass {
+  return (
+    typeof value === "string" &&
+    (VERIFICATION_PASS_NAMES as readonly string[]).includes(value)
+  );
+}
+
+function isPassMap(
+  value: unknown,
+): value is Readonly<
+  Record<VerificationRecognitionSelectedPass, VerificationRecognitionPass>
+> {
+  if (typeof value !== "object" || value === null) return false;
+  const passes = value as Record<string, unknown>;
+  return VERIFICATION_PASS_NAMES.every((name) => isPass(passes[name]));
+}
+
+function samePass(
+  left: VerificationRecognitionPass,
+  right: VerificationRecognitionPass,
+): boolean {
+  return left.text === right.text && left.confidence === right.confidence;
 }
 
 function isPass(value: unknown): value is VerificationRecognitionPass {

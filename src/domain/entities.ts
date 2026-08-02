@@ -292,6 +292,42 @@ export function recordAppointmentConfirmation(
   };
 }
 
+export function recordAppointmentCancellationPending(
+  bookingCase: BookingCase,
+  preparedAt: string,
+): BookingCase {
+  if (
+    bookingCase.status !== BookingCaseStatus.CONFIRMED ||
+    bookingCase.confirmation === null
+  ) {
+    throw new Error("cancellation requires a confirmed appointment");
+  }
+  const updatedAt = requireIsoTimestamp(preparedAt, "preparedAt");
+  return {
+    ...structuredClone(bookingCase),
+    status: BookingCaseStatus.CANCELLATION_PENDING,
+    updatedAt,
+  };
+}
+
+export function recordAppointmentCancellation(
+  bookingCase: BookingCase,
+  cancelledAt: string,
+): BookingCase {
+  if (
+    bookingCase.status !== BookingCaseStatus.CANCELLATION_PENDING ||
+    bookingCase.confirmation === null
+  ) {
+    throw new Error("cancellation requires a pending cancellation");
+  }
+  const updatedAt = requireIsoTimestamp(cancelledAt, "cancelledAt");
+  return {
+    ...structuredClone(bookingCase),
+    status: BookingCaseStatus.CANCELLED,
+    updatedAt,
+  };
+}
+
 export function updateReceipt(
   bookingCase: BookingCase,
   update: ReceiptUpdate,

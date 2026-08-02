@@ -107,7 +107,6 @@ function completeSiteDependencies(
         lastMarker: null,
       }),
     })),
-    reconcilePendingCommit: vi.fn(async () => ({ kind: "UNKNOWN" as const })),
     receiptInputFor: vi.fn(async () => ({
       caseId: "persistent-case",
       locator: "locator",
@@ -683,6 +682,7 @@ describe("default production runtime", () => {
         browserActionSleep: async (_page, milliseconds) => {
           actionDelays.push(milliseconds);
         },
+        browserCloseDelayMs: 0,
       });
 
       const execution = await runtime.run(

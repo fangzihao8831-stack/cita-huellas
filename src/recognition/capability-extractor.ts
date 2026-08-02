@@ -14,6 +14,7 @@ interface SurfaceControl {
   readonly label?: string | undefined;
   readonly name?: string | undefined;
   readonly id?: string | undefined;
+  readonly visible?: boolean | undefined;
 }
 
 export interface PageSurface {
@@ -133,6 +134,20 @@ function controlCorpus(control: SurfaceControl): string {
   );
 }
 
+function isContactEntryControl(control: SurfaceControl): boolean {
+  if (control.tag === "textarea") return true;
+  if (control.tag !== "input") return false;
+  return ![
+    "button",
+    "checkbox",
+    "hidden",
+    "image",
+    "radio",
+    "reset",
+    "submit",
+  ].includes((control.type ?? "text").toLowerCase());
+}
+
 function add(
   current: PageCapabilities,
   name: Parameters<typeof markCapability>[1],
@@ -183,7 +198,10 @@ export function inferCapabilities(surface: PageSurface): PageCapabilities {
     if (/\boficina\b/.test(text) && control.tag === "select") {
       result = add(result, "officeSelection", "control:office-select");
     }
-    if (/\b(email|correo|telefono|movil)\b/.test(text)) {
+    if (
+      isContactEntryControl(control) &&
+      /\b(email|correo|telefono|movil)\b/.test(text)
+    ) {
       result = add(result, "contactFields", "control:contact-field");
     }
     if (/\b(fecha|hora|horario|cita disponible)\b/.test(text)) {
@@ -258,12 +276,22 @@ export function inferCapabilities(surface: PageSurface): PageCapabilities {
   if (pageIdentity.includes("cita confirmada") || pageIdentity.includes("localizador")) {
     result = add(result, "successNumber", "text:confirmation");
   }
+  const hasReceiptControl = surface.controls.some((control) => {
+    const id = normalizeText(control.id ?? "").replace(/\s+/g, "");
+    return control.visible !== false &&
+      (id === "descargarcodigo" || id === "btnimprimir");
+  });
   if (
     ["justificante", "resguardo"].some((text) =>
       pageIdentity.includes(text),
-    )
+    ) ||
+    (hasCapability(result, "successNumber") && hasReceiptControl)
   ) {
-    result = add(result, "receiptEntry", "text:receipt");
+    result = add(
+      result,
+      "receiptEntry",
+      hasReceiptControl ? "control:receipt-entry" : "text:receipt",
+    );
   }
   if (visibleStatus.includes("no hay citas disponibles")) {
     result = add(result, "noSlotsBody", "text:no-slots");
@@ -309,7 +337,9 @@ export class CapabilityExtractor {
           .filter(([key]) => key.length > 0),
       );
       const controls = Array.from(
-        document.querySelectorAll("input:not([type=hidden]), select, button, textarea"),
+        document.querySelectorAll(
+          "input:not([type=hidden]), select, button, textarea, a#descargarCodigo",
+        ),
       ).map((element) => ({
         tag: element.tagName.toLowerCase(),
         type: element.getAttribute("type") ?? undefined,
@@ -325,6 +355,14 @@ export class CapabilityExtractor {
           undefined,
         name: element.getAttribute("name") ?? undefined,
         id: element.id || undefined,
+        visible: (() => {
+          const html = element as HTMLElement;
+          const style = getComputedStyle(html);
+          return html.getClientRects().length > 0 &&
+            style.display !== "none" &&
+            style.visibility !== "hidden" &&
+            style.opacity !== "0";
+        })(),
       }));
 
       return {

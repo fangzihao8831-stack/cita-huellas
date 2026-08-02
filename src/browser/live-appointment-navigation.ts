@@ -9,12 +9,7 @@ import type {
   Response,
 } from "playwright";
 
-import {
-  CommitReconciler,
-  type AppointmentCandidate,
-  type BaselineSnapshot,
-  type ReconciliationDecision,
-} from "../booking/index.js";
+import type { AppointmentCandidate } from "../booking/index.js";
 import {
   AppointmentIntent,
   BookingCaseStatus,
@@ -24,16 +19,15 @@ import {
 import type { ErrorEvidence } from "../errors/index.js";
 import { ExistingAppointmentExtractor } from "../extraction/index.js";
 import {
-  bookingProcedureTargets,
   findSemanticControl,
   identityNameInput,
   findUniqueSelectByContext,
   requireSemanticControl,
+  resolveDependentProcedureSelection,
   selectAnyOfficeOrRandomUsableOption,
   selectAnyOfficeOption,
   selectOptionBySemanticTarget,
   waitForPreferredSemanticControl,
-  waitForUniqueSelectContainingTarget,
   waitForSemanticControl,
   type RandomIndex,
   type SemanticControlSpec,
@@ -120,7 +114,6 @@ export interface LiveAppointmentNavigatorOptions {
   readonly capabilityExtractor?: Pick<CapabilityExtractor, "extract">;
   readonly pageRecognizer?: Pick<PageRecognizer, "recognize">;
   readonly appointmentExtractor?: Pick<ExistingAppointmentExtractor, "extract">;
-  readonly commitReconciler?: Pick<CommitReconciler, "reconcile">;
   readonly pageChangeObserver?: PageChangeObserver;
   readonly randomOfficeIndex?: RandomIndex;
   readonly beforeProcedureSubmit?: (page: Page, procedure: Locator) => Promise<void>;
@@ -167,11 +160,6 @@ export type AuthoritativeBaselineOutcome =
     }
   | { readonly kind: "ACTION_REQUIRED"; readonly reason: "RESET_UNPROVEN" };
 
-export interface PostSubmitReconciliationResult {
-  readonly proof: AuthoritativeLookupProof;
-  readonly decision: ReconciliationDecision;
-}
-
 export interface ReceiptFetchInput extends BoundNavigationInput {
   readonly locator: string;
   readonly maxBytes?: number;
@@ -200,22 +188,6 @@ const PROVINCE: SemanticControlSpec = {
   labels: ["Seleccione provincia", "Provincia"],
   names: ["province", "provincia", "form"],
   ids: ["province", "provincia", "form"],
-};
-
-const PROCEDURE_GROUP: SemanticControlSpec = {
-  role: "combobox",
-  roleNames: ["Grupo de trámites", "Grupo de tramites", "Grupo", "Familia"],
-  labels: ["Grupo de trámites", "Grupo de tramites", "Grupo", "Familia"],
-  names: ["procedureGroup", "grupo", "familia"],
-  ids: ["procedureGroup", "grupo", "familia"],
-};
-
-const PROCEDURE: SemanticControlSpec = {
-  role: "combobox",
-  roleNames: ["Trámite", "Tramite", "Seleccione trámite", "Seleccione tramite"],
-  labels: ["Trámite", "Tramite", "Seleccione trámite", "Seleccione tramite"],
-  names: ["tramite", "procedure"],
-  ids: ["tramite", "procedure"],
 };
 
 const OFFICE: SemanticControlSpec = {
@@ -486,20 +458,26 @@ async function prepareProcedureSelection(
   bookingCase: BookingCase,
   waitMs: number,
   perform: PerformBrowserAction,
+  randomOfficeIndex: RandomIndex | undefined,
 ): Promise<Locator | null> {
-  const targets = bookingProcedureTargets(bookingCase);
   const office = await findProcedureOffice(page);
-  if (!office) {
-    return waitForUniqueSelectContainingTarget(page, targets, 0);
+  if (office) {
+    await perform(
+      () => bookingCase.acceptableOffices.length === 0
+        ? selectAnyOfficeOrRandomUsableOption(office, randomOfficeIndex)
+        : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
+      "select",
+      office,
+    );
   }
-  await perform(
-    () => bookingCase.acceptableOffices.length === 0
-      ? selectAnyOfficeOption(office)
-      : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
-    "select",
-    office,
-  );
-  return waitForUniqueSelectContainingTarget(page, targets, waitMs);
+  return resolveDependentProcedureSelection(page, bookingCase, {
+    waitMs,
+    selectOption: (select, targets) => perform(
+      () => selectOptionBySemanticTarget(select, targets),
+      "select",
+      select,
+    ),
+  });
 }
 
 export class LiveAppointmentNavigator {
@@ -517,7 +495,6 @@ export class LiveAppointmentNavigator {
   readonly #capabilityExtractor: Pick<CapabilityExtractor, "extract">;
   readonly #pageRecognizer: Pick<PageRecognizer, "recognize">;
   readonly #appointmentExtractor: Pick<ExistingAppointmentExtractor, "extract">;
-  readonly #commitReconciler: Pick<CommitReconciler, "reconcile">;
   readonly #pageChangeObserver: PageChangeObserver | undefined;
   readonly #beforeProcedureSubmit:
     | ((page: Page, procedure: Locator) => Promise<void>)
@@ -564,7 +541,6 @@ export class LiveAppointmentNavigator {
     this.#capabilityExtractor = options.capabilityExtractor ?? new CapabilityExtractor();
     this.#pageRecognizer = options.pageRecognizer ?? new PageRecognizer();
     this.#appointmentExtractor = options.appointmentExtractor ?? new ExistingAppointmentExtractor();
-    this.#commitReconciler = options.commitReconciler ?? new CommitReconciler();
     this.#pageChangeObserver = options.pageChangeObserver;
     this.#beforeProcedureSubmit = options.beforeProcedureSubmit;
     this.#randomOfficeIndex = options.randomOfficeIndex;
@@ -653,28 +629,6 @@ export class LiveAppointmentNavigator {
     }
   }
 
-  public async reconcilePostSubmit(input: BoundNavigationInput & {
-    readonly baseline: BaselineSnapshot;
-  }): Promise<PostSubmitReconciliationResult> {
-    this.#assertBinding(input);
-    const page = await input.session.page();
-    const budget = this.#budget();
-    await this.#navigateToOptions(page, input.bookingCase, budget);
-    const proof = await this.#queryExisting(page, budget);
-    return {
-      proof,
-      decision: this.#commitReconciler.reconcile({
-        bookingCase: input.bookingCase,
-        baseline: input.baseline,
-        current: proof.candidates,
-        queryAuthoritative: true,
-        // Slot-loss is never inferred from an appointment-query page. Without
-        // a separate DOM proof, UNKNOWN is the only safe zero-candidate result.
-        originalSlotStillValid: true,
-      }),
-    };
-  }
-
   public async fetchReceipt(input: ReceiptFetchInput): Promise<Buffer> {
     this.#assertBinding(input);
     if (
@@ -688,15 +642,28 @@ export class LiveAppointmentNavigator {
     }
     const page = await input.session.page();
     const observation = await this.#observe(page);
-    if (observation.state !== PageState.RECEIPT) {
+    const target = await this.#uniqueReceiptTarget(page);
+    const hasPrintEntry = await this.#hasVisibleReceiptPrintEntry(page);
+    if (
+      observation.state !== PageState.RECEIPT &&
+      !(
+        observation.state === PageState.CONFIRMED &&
+        (target !== null || hasPrintEntry)
+      )
+    ) {
       throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
     }
-    const target = await this.#uniqueReceiptTarget(page);
+    const maxBytes = positiveInteger(input.maxBytes ?? this.#maxReceiptBytes, "maxBytes");
+    if (target === null) {
+      if (!hasPrintEntry) {
+        throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
+      }
+      return this.#printReceiptPage(page, maxBytes, input.locator);
+    }
     const pageOrigin = new URL(page.url()).origin;
     if (target.origin !== pageOrigin) {
       throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
     }
-    const maxBytes = positiveInteger(input.maxBytes ?? this.#maxReceiptBytes, "maxBytes");
     return this.#fetchReceiptTarget(
       page,
       target,
@@ -887,39 +854,33 @@ export class LiveAppointmentNavigator {
         if (office) {
           await perform(
             () => bookingCase.acceptableOffices.length === 0
-              ? selectAnyOfficeOption(office)
+              ? selectAnyOfficeOrRandomUsableOption(
+                  office,
+                  this.#randomOfficeIndex,
+                )
               : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
             "select",
             office,
           );
         }
-        const group = await findSemanticControl(page, PROCEDURE_GROUP);
-        if (group) {
-          await perform(
-            () => selectOptionBySemanticTarget(
-                group,
-                ["POLICIA", bookingCase.procedure],
-                true,
-              ),
-            "select",
-            group,
-          );
-        }
-        const procedure =
-          await waitForUniqueSelectContainingTarget(
-            page,
-            bookingProcedureTargets(bookingCase),
-            office ? Math.min(3_000, requireRemaining(budget)) : 0,
-          ) ?? await findSemanticControl(page, PROCEDURE);
+        const procedure = await resolveDependentProcedureSelection(
+          page,
+          bookingCase,
+          {
+            waitMs:
+              office ||
+              hasCapability(observation.capabilities, "procedureGroup") ||
+              hasCapability(observation.capabilities, "subProcedure")
+                ? Math.min(3_000, requireRemaining(budget))
+                : 0,
+            selectOption: (select, targets) => perform(
+              () => selectOptionBySemanticTarget(select, targets),
+              "select",
+              select,
+            ),
+          },
+        );
         if (procedure) {
-          await perform(
-            () => selectOptionBySemanticTarget(
-                procedure,
-                bookingProcedureTargets(bookingCase),
-              ),
-            "select",
-            procedure,
-          );
           await this.#beforeProcedureSubmit?.(page, procedure);
         }
         const accept = await requireSemanticControl(page, ACCEPT, "province continue");
@@ -937,16 +898,9 @@ export class LiveAppointmentNavigator {
           bookingCase,
           Math.min(3_000, requireRemaining(budget)),
           perform,
+          this.#randomOfficeIndex,
         );
         if (!procedure) throw new LiveNavigationError("PROCEDURE_UNAVAILABLE");
-        await perform(
-          () => selectOptionBySemanticTarget(
-              procedure,
-              bookingProcedureTargets(bookingCase),
-            ),
-          "select",
-          procedure,
-        );
         await this.#beforeProcedureSubmit?.(page, procedure);
         const accept = await requireSemanticControl(page, ACCEPT, "procedure continue");
         await perform(
@@ -976,20 +930,19 @@ export class LiveAppointmentNavigator {
           "select",
           office,
         );
-        const procedure = await waitForUniqueSelectContainingTarget(
+        const procedure = await resolveDependentProcedureSelection(
           page,
-          bookingProcedureTargets(bookingCase),
-          Math.min(3_000, requireRemaining(budget)),
+          bookingCase,
+          {
+            waitMs: Math.min(3_000, requireRemaining(budget)),
+            selectOption: (select, targets) => perform(
+              () => selectOptionBySemanticTarget(select, targets),
+              "select",
+              select,
+            ),
+          },
         );
         if (procedure) {
-          await perform(
-            () => selectOptionBySemanticTarget(
-                procedure,
-                bookingProcedureTargets(bookingCase),
-              ),
-            "select",
-            procedure,
-          );
           await this.#beforeProcedureSubmit?.(page, procedure);
         }
         const accept = await requireSemanticControl(page, ACCEPT, "office continue");
@@ -1383,7 +1336,7 @@ export class LiveAppointmentNavigator {
     });
   }
 
-  async #uniqueReceiptTarget(page: Page): Promise<URL> {
+  async #uniqueReceiptTarget(page: Page): Promise<URL | null> {
     const controls = page.locator(
       "a, button, input[type=button], input[type=submit]",
     );
@@ -1413,14 +1366,49 @@ export class LiveAppointmentNavigator {
         candidates.push(target);
       }
     }
-    if (candidates.length !== 1) {
+    if (candidates.length > 1) {
       throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
     }
+    if (candidates.length === 0) return null;
     const target = new URL(candidates[0]!, page.url());
     if (!/^https?:$/.test(target.protocol) || target.username !== "" || target.password !== "") {
       throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
     }
     return target;
+  }
+
+  async #hasVisibleReceiptPrintEntry(page: Page): Promise<boolean> {
+    const controls = page.locator("#btnImprimir, #descargarCodigo");
+    for (let index = 0; index < await controls.count(); index += 1) {
+      if (await controls.nth(index).isVisible()) return true;
+    }
+    return false;
+  }
+
+  async #printReceiptPage(
+    page: Page,
+    maxBytes: number,
+    locator: string,
+  ): Promise<Buffer> {
+    try {
+      const body = await page.pdf({
+        printBackground: true,
+        preferCSSPageSize: true,
+      });
+      if (body.length > maxBytes) {
+        throw new LiveNavigationError("RECEIPT_OVERSIZE");
+      }
+      if (
+        !validPdf(body) ||
+        !(await receiptHasExpectedLocator(body, "application/pdf", locator))
+      ) {
+        throw new LiveNavigationError("RECEIPT_FORMAT_INVALID");
+      }
+      return Buffer.from(body);
+    } catch (error) {
+      if (error instanceof LiveNavigationError) throw error;
+      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+    }
   }
 
   async #fetchReceiptTarget(

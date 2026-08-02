@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "samples": [
+    {
+      "file": "3rp8n.png",
+      "sha256": "e080ef2c8a6ca4494a70cc2d0b7ce6167a9223e07e68b1a1333dde3d12844967",
+      "expected": {
+        "selected": {
+          "text": "3rp8n",
+          "confidence": 0.989787
+        },
+        "selected_pass": "content_x1.45",
+        "raw": {
+          "text": "3p8n",
+          "confidence": 0.974353
+        },
+        "stretch_1.15": {
+          "text": "3rp8n",
+          "confidence": 0.969682
+        },
+        "passes": {
+          "raw": {
+            "text": "3p8n",
+            "confidence": 0.974353
+          },
+          "stretch_0.95": {
+            "text": "3rp8n",
+            "confidence": 0.977567
+          },
+          "stretch_1.15": {
+            "text": "3rp8n",
+            "confidence": 0.969682
+          },
+          "invert": {
+            "text": "3rp8n",
+            "confidence": 0.976215
+          },
+          "content_x1.45": {
+            "text": "3rp8n",
+            "confidence": 0.989787
+          }
+        },
+        "consensus_support": 4,
+        "consensus_family_count": 3,
+        "valid_pass_count": 4,
+        "accepted": true,
+        "review": false
+      }
+    }
+  ]
+}

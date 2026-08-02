@@ -38,6 +38,7 @@ describe("stable orchestration enum contract", () => {
     "ACTION_REQUIRED",
     "PAUSED_BLOCKED",
     "CONFIRMED",
+    "CANCELLATION_PENDING",
     "CANCELLED",
   ])("BookingCaseStatus includes %s", (value) => {
     expect(Object.values(BookingCaseStatus)).toContain(value);

@@ -9,6 +9,7 @@ import {
   type BrowserFingerprintSource,
 } from "../../src/browser/randomized-live-context.js";
 import { createMaximizedPage } from "../../src/browser/maximized-page.js";
+import { createFingerprintedRunContext } from "../../src/runtime/index.js";
 
 describe("randomized live browser context", () => {
   it("keeps the generated browser identity compatible with the host OS", () => {
@@ -126,5 +127,35 @@ describe("randomized live browser context integration", () => {
     await secondContext.close();
 
     expect(source.getFingerprint).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens every run through an explicitly fingerprinted context", async () => {
+    const expectedPlatform = process.platform === "win32"
+      ? "Win32"
+      : process.platform === "darwin"
+        ? "MacIntel"
+        : "Linux x86_64";
+    for (const runId of ["run-first", "run-second"]) {
+      const session = await createFingerprintedRunContext(
+        browser,
+        { caseId: "case-fingerprint", runId },
+        {
+          locale: "es-ES",
+          timezoneId: "Europe/Madrid",
+        },
+      );
+      try {
+        const identity = await (await session.page()).evaluate(() => ({
+          userAgent: navigator.userAgent,
+          language: navigator.language,
+          platform: navigator.platform,
+        }));
+        expect(identity.userAgent).toContain("Chrome/");
+        expect(identity.language).toBe("es-ES");
+        expect(identity.platform).toBe(expectedPlatform);
+      } finally {
+        await session.close();
+      }
+    }
   });
 });

@@ -80,6 +80,7 @@ export interface ActiveWindows {
 
 export interface SqliteScheduleStoreOptions {
   readonly encryptionKey: Buffer;
+  readonly readOnly?: boolean;
   readonly clock?: () => Date;
   readonly idFactory?: () => string;
   readonly claimIdFactory?: () => string;
@@ -171,6 +172,13 @@ export class SqliteScheduleStore implements ScheduleStore {
     this.idFactory = options.idFactory ?? randomUUID;
     this.claimIdFactory = options.claimIdFactory ?? randomUUID;
     this.backoff = options.backoff ?? new BackoffPolicy();
+    if (options.readOnly) {
+      this.database = new DatabaseSync(path, {
+        readOnly: true,
+        timeout: 5_000,
+      });
+      return;
+    }
     this.database = new DatabaseSync(path);
     this.database.exec(
       "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;",

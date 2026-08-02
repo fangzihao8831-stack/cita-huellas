@@ -1,4 +1,4 @@
-import type { Locator, Page } from "playwright";
+import type { Dialog, Locator, Page } from "playwright";
 
 type VerificationSource =
   | "IMAGE"
@@ -57,6 +57,20 @@ export interface VerificationFillOptions {
 
 export interface VerificationReloadOptions {
   readonly timeoutMs?: number;
+  /** Invoked after the refreshed page has had its booking controls restored. */
+  readonly afterReload?: () => Promise<void> | void;
+}
+
+type AppointmentSelectionKind = "SELECT" | "RADIO" | "VALUE";
+
+interface AppointmentSelectionSnapshot {
+  readonly kind: AppointmentSelectionKind;
+  readonly tag: "input" | "select" | "textarea";
+  readonly type: string | null;
+  readonly id: string | null;
+  readonly name: string | null;
+  readonly value: string;
+  readonly label: string;
 }
 
 export interface VerificationAdvanceOptions {
@@ -206,6 +220,8 @@ export async function reloadVerificationChallenge(
   options: VerificationReloadOptions = {},
 ): Promise<void> {
   const timeoutMs = nonNegativeInteger(options.timeoutMs ?? 5_000, "timeoutMs");
+  const appointmentSelections = await captureAppointmentSelections(page)
+    .catch(() => []);
   const imageSelector = 'img[alt="captcha" i]';
   const image = page.locator(imageSelector).first();
   const previousSource = await image.getAttribute("src").catch(() => null);
@@ -233,9 +249,188 @@ export async function reloadVerificationChallenge(
       { selector: imageSelector, previous: previousSource },
       { timeout: timeoutMs },
     );
+    await restoreAppointmentSelections(page, appointmentSelections, timeoutMs);
+    await options.afterReload?.();
   } catch {
     throw new VerificationWorkflowError("VERIFICATION_RELOAD_FAILED");
   }
+}
+
+async function captureAppointmentSelections(
+  page: Page,
+): Promise<readonly AppointmentSelectionSnapshot[]> {
+  const snapshots = await page
+    .locator('input:not([type="hidden"]), select, textarea')
+    .evaluateAll((controls) => {
+      const normalize = (value: string): string => value
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLocaleLowerCase("es");
+      const isAppointmentControl = (control: Element): boolean => {
+        const labelled = control instanceof HTMLInputElement ||
+            control instanceof HTMLSelectElement ||
+            control instanceof HTMLTextAreaElement
+          ? Array.from(control.labels ?? []).map((label) => label.textContent ?? "")
+          : [];
+        const surrounding = [control.closest("label")?.textContent ?? ""];
+        let parent = control.parentElement;
+        for (let level = 0; parent !== null && level < 2; level += 1) {
+          surrounding.push(parent.textContent ?? "");
+          parent = parent.parentElement;
+        }
+        const description = normalize([
+          control.id,
+          control.getAttribute("name") ?? "",
+          control.getAttribute("aria-label") ?? "",
+          control.getAttribute("placeholder") ?? "",
+          ...labelled,
+          ...surrounding,
+        ].join(" "));
+        return /\b(?:fecha|dia|hora|horario|cita|slot|turno|appointment|calendari)\w*/.test(
+          description,
+        );
+      };
+      const output: Array<{
+        kind: AppointmentSelectionKind;
+        tag: "input" | "select" | "textarea";
+        type: string | null;
+        id: string | null;
+        name: string | null;
+        value: string;
+        label: string;
+      }> = [];
+      for (const control of controls) {
+        if (
+          !(control instanceof HTMLInputElement) &&
+          !(control instanceof HTMLSelectElement) &&
+          !(control instanceof HTMLTextAreaElement)
+        ) continue;
+        if (control.disabled || !isAppointmentControl(control)) continue;
+        const tag = control.tagName.toLocaleLowerCase("en") as
+          | "input"
+          | "select"
+          | "textarea";
+        const type = control instanceof HTMLInputElement
+          ? control.type.toLocaleLowerCase("en")
+          : null;
+        if (control instanceof HTMLSelectElement && control.value !== "") {
+          const selected = control.selectedOptions.item(0);
+          output.push({
+            kind: "SELECT",
+            tag,
+            type,
+            id: control.id || null,
+            name: control.getAttribute("name"),
+            value: control.value,
+            label: selected?.textContent?.replace(/\s+/g, " ").trim() ?? "",
+          });
+          continue;
+        }
+        if (control instanceof HTMLInputElement && type === "radio" && control.checked) {
+          output.push({
+            kind: "RADIO",
+            tag,
+            type,
+            id: control.id || null,
+            name: control.getAttribute("name"),
+            value: control.value,
+            label: "",
+          });
+          continue;
+        }
+        if (
+          control instanceof HTMLInputElement &&
+          ["date", "time", "text"].includes(type ?? "") &&
+          control.value !== ""
+        ) {
+          output.push({
+            kind: "VALUE",
+            tag,
+            type,
+            id: control.id || null,
+            name: control.getAttribute("name"),
+            value: control.value,
+            label: "",
+          });
+        }
+      }
+      return output;
+    });
+  return snapshots as AppointmentSelectionSnapshot[];
+}
+
+async function restoreAppointmentSelections(
+  page: Page,
+  snapshots: readonly AppointmentSelectionSnapshot[],
+  timeoutMs: number,
+): Promise<void> {
+  if (snapshots.length === 0) return;
+  const deadlineAt = Date.now() + timeoutMs;
+  for (const snapshot of snapshots) {
+    const control = await findRestorableAppointmentControl(
+      page,
+      snapshot,
+      deadlineAt,
+    );
+    if (control === null) continue;
+    try {
+      if (snapshot.kind === "SELECT") {
+        const hasValue = await control.evaluate((element, value) =>
+          element instanceof HTMLSelectElement &&
+          Array.from(element.options).some((option) =>
+            !option.disabled && option.value === value
+          ), snapshot.value);
+        if (hasValue) await control.selectOption(snapshot.value);
+        else if (snapshot.label !== "") {
+          await control.selectOption({ label: snapshot.label });
+        }
+      } else if (snapshot.kind === "RADIO") {
+        if (!(await control.isChecked())) await control.check();
+      } else if (await control.isEditable()) {
+        await control.fill(snapshot.value);
+      }
+      await page.waitForTimeout(25);
+    } catch {
+      // A refresh can replace an expired option. Leave it for the normal
+      // appointment-state handler to choose a current valid option.
+    }
+  }
+}
+
+async function findRestorableAppointmentControl(
+  page: Page,
+  snapshot: AppointmentSelectionSnapshot,
+  deadlineAt: number,
+): Promise<Locator | null> {
+  const controls = page.locator('input:not([type="hidden"]), select, textarea');
+  do {
+    for (let index = 0; index < await controls.count(); index += 1) {
+      const control = controls.nth(index);
+      const matches = await control.evaluate((element, candidate) => {
+        const tag = element.tagName.toLocaleLowerCase("en");
+        if (tag !== candidate.tag) return false;
+        const type = element instanceof HTMLInputElement
+          ? element.type.toLocaleLowerCase("en")
+          : null;
+        if (type !== candidate.type) return false;
+        if (candidate.id !== null && element.id !== candidate.id) return false;
+        if (
+          candidate.id === null &&
+          candidate.name !== null &&
+          element.getAttribute("name") !== candidate.name
+        ) return false;
+        if (candidate.id === null && candidate.name === null) return false;
+        return candidate.kind !== "RADIO" ||
+          element instanceof HTMLInputElement && element.value === candidate.value;
+      }, snapshot).catch(() => false);
+      if (matches) return control;
+    }
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return null;
+    await page.waitForTimeout(Math.min(25, remainingMs));
+  } while (true);
 }
 
 export async function advanceAfterVerification(
@@ -257,17 +452,38 @@ export async function advanceAfterVerification(
     throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
   }
 
+  const initialUrl = page.url();
+  let unexpectedDialog = false;
+  let dialogResolution: Promise<void> | null = null;
+  let domConfirmationClicked = false;
+  const onDialog = (dialog: Dialog): void => {
+    if (
+      dialog.type() === "confirm" &&
+      isReservationConfirmation(dialog.message())
+    ) {
+      dialogResolution = dialog.accept().catch(() => {
+        unexpectedDialog = true;
+      });
+      return;
+    }
+    unexpectedDialog = true;
+    dialogResolution = dialog.dismiss().catch(() => undefined);
+  };
+  page.on("dialog", onDialog);
   try {
     await next.click();
     const deadlineAt = Date.now() + timeoutMs;
     do {
-      const yes = await findVisibleSlotConfirmation(page);
-      if (yes !== null) {
-        await yes.click();
-        await waitUntilControlLeaves(page, next, deadlineAt);
-        return;
+      if (dialogResolution !== null) await dialogResolution;
+      if (unexpectedDialog) break;
+      if (!domConfirmationClicked) {
+        const yes = await findVisibleSlotConfirmation(page);
+        if (yes !== null) {
+          await yes.click();
+          domConfirmationClicked = true;
+        }
       }
-      if (!(await next.isVisible().catch(() => false))) return;
+      if (await verificationAdvanceObserved(page, next, initialUrl)) return;
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) break;
       await page.waitForTimeout(Math.min(50, remainingMs));
@@ -280,22 +496,26 @@ export async function advanceAfterVerification(
       throw error;
     }
     throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+  } finally {
+    page.off("dialog", onDialog);
   }
 
   throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
 }
 
 async function findVisibleSlotConfirmation(page: Page): Promise<Locator | null> {
-  const buttons = page.locator("button:visible");
+  const buttons = page.locator([
+    "button:visible",
+    'input[type="button"]:visible',
+    'input[type="submit"]:visible',
+    '[role="button"]:visible',
+  ].join(","));
   let match: Locator | null = null;
   for (let index = 0; index < await buttons.count(); index += 1) {
     const button = buttons.nth(index);
-    const label = (await button.innerText())
-      .normalize("NFD")
-      .replace(/\p{M}+/gu, "")
-      .trim()
-      .toLocaleLowerCase("es");
+    const label = await controlLabel(button);
     if (label !== "si") continue;
+    if (!(await isReservationConfirmationControl(button))) continue;
     if (match !== null) {
       throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
     }
@@ -304,19 +524,63 @@ async function findVisibleSlotConfirmation(page: Page): Promise<Locator | null> 
   return match;
 }
 
-async function waitUntilControlLeaves(
-  page: Page,
-  control: Locator,
-  deadlineAt: number,
-): Promise<void> {
-  do {
-    if (!(await control.isVisible().catch(() => false))) return;
-    const remainingMs = deadlineAt - Date.now();
-    if (remainingMs <= 0) {
-      throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+async function isReservationConfirmationControl(control: Locator): Promise<boolean> {
+  const context = await control.evaluate((element) => {
+    const values: string[] = [];
+    let current: Element | null = element;
+    for (
+      let level = 0;
+      current !== null && current !== document.body && level < 6;
+      level += 1
+    ) {
+      values.push((current as HTMLElement).innerText ?? current.textContent ?? "");
+      current = current.parentElement;
     }
-    await page.waitForTimeout(Math.min(50, remainingMs));
-  } while (true);
+    return values.join(" ");
+  });
+  return isReservationConfirmation(context);
+}
+
+async function verificationAdvanceObserved(
+  page: Page,
+  next: Locator,
+  initialUrl: string,
+): Promise<boolean> {
+  if (page.url() !== initialUrl) return true;
+  if (!(await next.isVisible().catch(() => false))) return true;
+
+  const captcha = page.locator("input#captcha, textarea#captcha, input[name=\"txtCaptcha\"]");
+  for (let index = 0; index < await captcha.count(); index += 1) {
+    if (await captcha.nth(index).isVisible().catch(() => false)) return false;
+  }
+  return true;
+}
+
+function isReservationConfirmation(message: string): boolean {
+  const normalized = message
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLocaleLowerCase("es");
+  if (/\b(cancel|anul|elimin|borr)\w*/.test(normalized)) return false;
+  return /\b(reserv\w*|solicitud\w*|seleccionad[oa]s?)\b/.test(normalized) ||
+    /\bconfirm\w*\b[^.]{0,80}\bcita\b|\bcita\b[^.]{0,80}\bconfirm\w*\b/.test(
+      normalized,
+    );
+}
+
+async function controlLabel(control: Locator): Promise<string> {
+  const text = await control.evaluate((element) => {
+    if (element instanceof HTMLInputElement) return element.value;
+    return element.textContent ?? "";
+  });
+  return text
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLocaleLowerCase("es");
 }
 
 async function findVerificationInput(

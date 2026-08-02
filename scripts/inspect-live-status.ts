@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { deriveProductionSubkeys } from "../src/app/index.js";
-import { SqliteScheduleStore } from "../src/scheduler/index.js";
-import { SqliteBookingCaseRepository } from "../src/storage/index.js";
+import { deriveProductionSubkeys } from "../src/app/production-subkeys.js";
+import { SqliteScheduleStore } from "../src/scheduler/sqlite-schedule-store.js";
+import { SqliteBookingCaseRepository } from "../src/storage/sqlite-booking-case-repository.js";
 
 interface LiveRunConfig {
   readonly schemaVersion: 1 | 2;
@@ -27,9 +27,14 @@ const masterKey = Buffer.from(
 const keys = deriveProductionSubkeys(masterKey);
 masterKey.fill(0);
 const databasePath = join(localAppData, "cita-huellas-assistant", "state.sqlite");
-const cases = new SqliteBookingCaseRepository(databasePath, keys.state);
+const cases = new SqliteBookingCaseRepository(
+  databasePath,
+  keys.state,
+  { readOnly: true },
+);
 const schedules = new SqliteScheduleStore(databasePath, {
   encryptionKey: keys.state,
+  readOnly: true,
 });
 try {
   const configured = config.cases ?? (

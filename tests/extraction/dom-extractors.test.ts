@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Browser, Page } from "playwright";
 
@@ -247,9 +249,125 @@ describe("ReviewSummaryExtractor", () => {
     );
     await partial.close();
   });
+
+  it("extracts an ICP review screen from headings and labelled readonly fields", async () => {
+    const page = await fixturePage(`
+      <main>
+        <h1>CITA PREVIA EXTRANJERIA</h1>
+        <h2>POLICIA - TOMA DE HUELLAS (EXPEDICION DE TARJETA)</h2>
+        <p>Debes confirmar los datos de la cita asignada</p>
+        <label for="holder">Titular</label>
+        <input id="holder" value="SYNTHETIC APPLICANT - X1234567A" readonly>
+        <label for="office">Direccion</label>
+        <input id="office" value="CNP SYNTHETIC OFFICE" readonly>
+        <label for="date">Dia de la cita</label>
+        <input id="date" value="31/08/2026" readonly>
+        <label for="time">Hora cita</label>
+        <input id="time" value="13:24" readonly>
+        <input type="button" value="CONFIRMAR">
+      </main>
+    `);
+
+    await expect(new ReviewSummaryExtractor().extract(page)).resolves.toEqual({
+      applicantHash: appointmentApplicantHash({
+        documentType: "NIE",
+        documentNumber: "X1234567A",
+      }),
+      procedure: "POLICIA - TOMA DE HUELLAS (EXPEDICION DE TARJETA)",
+      office: "CNP SYNTHETIC OFFICE",
+      date: "2026-08-31",
+      time: "13:24",
+    });
+    await page.close();
+  });
+
+  it("extracts an ICP review screen from its display-only field rows", async () => {
+    const page = await fixturePage(`
+      <main>
+        <p class="mf-app-subtitle">
+          POLICIA-TOMA DE HUELLAS (EXPEDICION DE TARJETA) INICIAL, RENOVACION, DUPLICADO Y LEY 14/2013
+        </p>
+        <div class="fld">
+          <span class="label">Titular</span>
+          <span class="mf-psdinput">SYNTHETIC APPLICANT - X1234567A</span>
+        </div>
+        <div class="fld">
+          <span class="label">Direccion</span>
+          <span class="mf-psdinput">SYNTHETIC OFFICE</span>
+        </div>
+        <div class="fld">
+          <span class="label">Dia de la cita</span>
+          <span class="mf-psdinput">31/07/2026</span>
+        </div>
+        <div class="fld">
+          <span class="label">Hora cita</span>
+          <span class="mf-psdinput">10:45</span>
+        </div>
+        <input id="btnConfirmar" type="button" value="Confirmar">
+      </main>
+    `);
+
+    await expect(new ReviewSummaryExtractor().extract(page)).resolves.toEqual({
+      applicantHash: appointmentApplicantHash({
+        documentType: "NIE",
+        documentNumber: "X1234567A",
+      }),
+      procedure:
+        "POLICIA-TOMA DE HUELLAS (EXPEDICION DE TARJETA) INICIAL, RENOVACION, DUPLICADO Y LEY 14/2013",
+      office: "SYNTHETIC OFFICE",
+      date: "2026-07-31",
+      time: "10:45",
+    });
+    await page.close();
+  });
 });
 
 describe("ConfirmationExtractor", () => {
+  it("extracts the durable confirmation from the real ICP receipt DOM shape", async () => {
+    const html = await readFile(
+      new URL("../fixtures/confirmation/icp-receipt.html", import.meta.url),
+      "utf8",
+    );
+    const page = await fixturePage(html);
+
+    expect(await page.locator("[data-field]").count()).toBe(0);
+    expect(await page.locator("table.fld").count()).toBe(1);
+    expect(await page.locator("#descargarCodigo").count()).toBe(1);
+    await expect(new ConfirmationExtractor().extract(page, {
+      source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+      confirmedAt: "2026-07-20T12:00:00.000Z",
+    })).resolves.toEqual({
+      locator: "SYNTHETIC-LOCATOR-7421",
+      procedure:
+        "POLICÍA-TOMA DE HUELLAS (EXPEDICIÓN DE TARJETA) INICIAL, RENOVACIÓN, DUPLICADO Y LEY 14/2013",
+      office: "CNP SYNTHETIC OFFICE 42",
+      date: "2026-08-31",
+      time: "13:24",
+      source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+      confirmedAt: "2026-07-20T12:00:00.000Z",
+    });
+    await page.close();
+  });
+
+  it("reports the exact missing field for an incomplete ICP receipt", async () => {
+    const html = await readFile(
+      new URL("../fixtures/confirmation/icp-receipt.html", import.meta.url),
+      "utf8",
+    );
+    const page = await fixturePage(
+      html.replace("Dirección CNP SYNTHETIC OFFICE 42<br>", ""),
+    );
+
+    await expect(new ConfirmationExtractor().extract(page, {
+      source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+      confirmedAt: "2026-07-20T12:00:00.000Z",
+    })).rejects.toMatchObject({
+      code: "MISSING_FIELD",
+      field: "office",
+    });
+    await page.close();
+  });
+
   it("extracts a durable confirmation from one visible semantic record", async () => {
     const page = await fixturePage(`
       <main data-confirmation-record>
@@ -325,6 +443,39 @@ describe("ConfirmationExtractor", () => {
       source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
       confirmedAt: "2026-07-20T12:00:00.000Z",
     })).rejects.toMatchObject({ code: "INVALID_FIELD", field: "date" });
+    await page.close();
+  });
+
+  it("extracts an ICP confirmed screen from headings and labelled readonly fields", async () => {
+    const page = await fixturePage(`
+      <main>
+        <h1>CITA CONFIRMADA</h1>
+        <h2>POLICIA - TOMA DE HUELLAS (EXPEDICION DE TARJETA)</h2>
+        <label for="locator">Nº de Justificante de cita</label>
+        <input id="locator" value="SYNTHETIC-LOCATOR" readonly>
+        <label for="holder">Titular</label>
+        <input id="holder" value="SYNTHETIC APPLICANT - X1234567A" readonly>
+        <label for="office">Direccion</label>
+        <input id="office" value="CNP SYNTHETIC OFFICE" readonly>
+        <label for="date">Dia de la cita</label>
+        <input id="date" value="31/08/2026" readonly>
+        <label for="time">Hora cita</label>
+        <input id="time" value="13:24" readonly>
+      </main>
+    `);
+
+    await expect(new ConfirmationExtractor().extract(page, {
+      source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+      confirmedAt: "2026-07-20T12:00:00.000Z",
+    })).resolves.toEqual({
+      locator: "SYNTHETIC-LOCATOR",
+      procedure: "POLICIA - TOMA DE HUELLAS (EXPEDICION DE TARJETA)",
+      office: "CNP SYNTHETIC OFFICE",
+      date: "2026-08-31",
+      time: "13:24",
+      source: ConfirmationSource.CREATED_BY_THIS_ATTEMPT,
+      confirmedAt: "2026-07-20T12:00:00.000Z",
+    });
     await page.close();
   });
 });

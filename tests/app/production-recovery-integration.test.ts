@@ -108,7 +108,6 @@ describe("ProductionRunCoordinator durable recovery integration", () => {
       createAdapter: () => {
         throw new Error("RECOVER_EXISTING must not create the submit adapter");
       },
-      reconcilePendingCommit: async () => ({ kind: "UNKNOWN" }),
       receiptInputFor: async () => {
         throw new Error("recovery must use its committed confirmation");
       },

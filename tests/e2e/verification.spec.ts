@@ -331,6 +331,58 @@ test("reloads a rejected captcha and waits for the image to change", async ({
   )).toBe(0);
 });
 
+test("restores the appointment date, time, and slot after a CAPTCHA refresh redraws them", async ({
+  page,
+}) => {
+  const reloadedCaptcha =
+    "data:image/svg+xml," +
+    encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text y="30">NEW12</text></svg>');
+  await page.setContent(`
+    <form>
+      <section id="booking">
+        <label for="fecha">Fecha de la cita</label>
+        <select id="fecha" name="fecha">
+          <option value="">Seleccione una fecha</option>
+          <option value="2026-09-16" selected>16/09/2026</option>
+        </select>
+        <label for="hora">Hora de la cita</label>
+        <select id="hora" name="hora">
+          <option value="">Seleccione una hora</option>
+          <option value="10:45" selected>10:45</option>
+        </select>
+        <label><input id="slot" name="rdbCita" type="radio" value="SLOT-1" checked> 16/09/2026 10:45</label>
+      </section>
+      <img alt="captcha" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <a href="#" title="Recargar Captcha">Recargar Captcha</a>
+      <input id="captcha">
+    </form>
+    <script>
+      document.querySelector('a[title="Recargar Captcha"]').addEventListener("click", (event) => {
+        event.preventDefault();
+        document.querySelector("#booking").innerHTML =
+          '<label for="fecha">Fecha de la cita</label>' +
+          '<select id="fecha" name="fecha">' +
+          '<option value="">Seleccione una fecha</option>' +
+          '<option value="2026-09-16">16/09/2026</option>' +
+          '</select>' +
+          '<label for="hora">Hora de la cita</label>' +
+          '<select id="hora" name="hora">' +
+          '<option value="">Seleccione una hora</option>' +
+          '<option value="10:45">10:45</option>' +
+          '</select>' +
+          '<label><input id="slot" name="rdbCita" type="radio" value="SLOT-1"> 16/09/2026 10:45</label>';
+        document.querySelector('img[alt="captcha"]').src = ${JSON.stringify(reloadedCaptcha)};
+      });
+    </script>
+  `);
+
+  await reloadVerificationChallenge(page);
+
+  await expect(page.locator("#fecha")).toHaveValue("2026-09-16");
+  await expect(page.locator("#hora")).toHaveValue("10:45");
+  await expect(page.locator("#slot")).toBeChecked();
+});
+
 test("reports when Recargar Captcha does not produce a new image", async ({
   page,
 }) => {
@@ -386,6 +438,60 @@ test("clicks Siguiente and confirms the selected slot with Sí", async ({
     () => (window as unknown as { yesCount: number }).yesCount,
   )).toBe(1);
   await expect(page.locator("#review")).toBeVisible();
+});
+
+test("accepts a native reservation confirmation and reaches a generic review page", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <input id="btnSiguiente" type="button" value="Siguiente">
+      <section id="review" hidden>
+        <h1>Debes confirmar los datos de la cita asignada</h1>
+        <label><input type="checkbox" name="confirmData"> Estoy conforme.</label>
+        <label><input type="checkbox" name="emailNotice"> Acepto recibir información.</label>
+        <input type="button" value="CONFIRMAR">
+      </section>
+    </main>
+    <script>
+      document.querySelector("#btnSiguiente").addEventListener("click", () => {
+        if (!window.confirm("¿Desea reservar la cita seleccionada?")) return;
+        document.querySelector("#btnSiguiente").hidden = true;
+        document.querySelector("#review").hidden = false;
+      });
+    </script>
+  `);
+
+  await advanceAfterVerification(page, { timeoutMs: 500 });
+
+  await expect(page.getByText("Debes confirmar los datos de la cita asignada"))
+    .toBeVisible();
+});
+
+test("does not accept a native cancellation confirmation as a reservation", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <input id="btnSiguiente" type="button" value="Siguiente">
+      <section id="cancelled" hidden>La cita fue cancelada.</section>
+    </main>
+    <script>
+      document.querySelector("#btnSiguiente").addEventListener("click", () => {
+        if (!window.confirm("¿Desea cancelar la cita seleccionada?")) return;
+        document.querySelector("#btnSiguiente").hidden = true;
+        document.querySelector("#cancelled").hidden = false;
+      });
+    </script>
+  `);
+
+  await expect(
+    advanceAfterVerification(page, { timeoutMs: 100 }),
+  ).rejects.toMatchObject({
+    name: "VerificationWorkflowError",
+    code: "VERIFICATION_ADVANCE_FAILED",
+  });
+  await expect(page.locator("#cancelled")).toBeHidden();
 });
 
 test("reports when the verification input is missing", async ({ page }) => {

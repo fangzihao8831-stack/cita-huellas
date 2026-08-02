@@ -332,6 +332,32 @@ describe("run-live-batch receipt repair", () => {
     })).resolves.toMatchObject({
       uri: pathToFileURL(publicPdfPath).href,
     });
+    const verificationMasterKey = Buffer.from(
+      (await readFile(bookingCaseKeyPath, "utf8")).trim(),
+      "base64",
+    );
+    const verificationKeys = deriveProductionSubkeys(verificationMasterKey);
+    const verificationCases = new SqliteBookingCaseRepository(
+      stateDatabase,
+      verificationKeys.state,
+    );
+    try {
+      await expect(verificationCases.get(caseId)).resolves.toMatchObject({
+        status: BookingCaseStatus.CONFIRMED,
+        submission: {
+          count: 1,
+          dispatchedByRunId: "seed-run",
+        },
+        confirmation: {
+          confirmationId: locator,
+        },
+      });
+    } finally {
+      verificationCases.close();
+      verificationKeys.state.fill(0);
+      verificationKeys.receipt.fill(0);
+      verificationMasterKey.fill(0);
+    }
     const updatedApplicants = JSON.parse(
       await readFile(join(workspace, "applicant.local.json"), "utf8"),
     ) as { applicants: LocalApplicant[] };
