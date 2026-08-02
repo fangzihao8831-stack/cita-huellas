@@ -1,18 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { resolve } from "node:path";
 
-import { DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS, deriveProductionSubkeys, launchHeadedChrome } from "../src/app/index.js";
+import { DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS, launchHeadedChrome } from "../src/app/index.js";
+import { resolveProcedureChoice } from "../src/config/procedure-options.js";
 import {
   CancellationPreparationError,
   CancellationPreparer,
-  CancellationStateCoordinator,
-  type CancellationExecutionProof,
-  type CancellationStateTarget,
 } from "../src/cancellation/index.js";
 import { LiveAppointmentNavigator, PUBLIC_ENTRY_URL } from "../src/browser/index.js";
-import { BookingCaseStatus, type BookingCase } from "../src/domain/index.js";
-import { SqliteLeaseRepository } from "../src/lease/index.js";
+import {
+  AppointmentIntent,
+  BookingCaseStatus,
+  createBookingCase,
+  type BookingCase,
+} from "../src/domain/index.js";
 import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,
@@ -24,49 +25,46 @@ import {
   createFingerprintedRunContext,
   waitBeforeLiveBrowserClose,
 } from "../src/runtime/index.js";
-import { SqliteBookingCaseRepository } from "../src/storage/index.js";
+import { applicantTargets, readLocalApplicants } from "../src/security/index.js";
 
-interface LiveRunConfig {
-  readonly schemaVersion: 1 | 2;
-  readonly caseId: string | null;
-  readonly cases?: readonly { readonly caseId: string }[];
-  readonly bookingCaseUri: string;
-  readonly bookingCaseKeyPath: string;
-}
-
-const localAppData = requiredEnvironment("LOCALAPPDATA");
-const config = JSON.parse(await readFile(join(localAppData, "cita-huellas-assistant", "live", "run-config.json"), "utf8")) as LiveRunConfig;
-if (![1, 2].includes(config.schemaVersion)) throw new Error("live run config is invalid");
-const configuredCaseIds = [...new Set([
-  config.caseId,
-  ...(config.cases ?? []).map(({ caseId }) => caseId),
-].filter((caseId): caseId is string =>
-  typeof caseId === "string" && caseId.trim() !== ""
-))];
-if (configuredCaseIds.length === 0) throw new Error("live case is missing");
-const runId = `cancel-execute-${randomUUID()}`;
-const masterKey = Buffer.from((await readFile(config.bookingCaseKeyPath, "utf8")).trim(), "base64");
-const keys = deriveProductionSubkeys(masterKey);
-masterKey.fill(0);
-const stateDatabase = join(
-  localAppData,
-  "cita-huellas-assistant",
-  "state.sqlite",
+const appointmentLocator = requiredAppointmentLocator(
+  process.env.CITA_CANCELLATION_LOCATOR,
 );
-const cases = new SqliteBookingCaseRepository(stateDatabase, keys.state);
-const leases = new SqliteLeaseRepository(stateDatabase);
-const cancellationState = new CancellationStateCoordinator({ cases, leases });
-let target: CancellationStateTarget | null = null;
-let bookingCase: BookingCase | null = null;
-let appointmentLocator = "";
+const enabledApplicants = (await readLocalApplicants(
+  resolve(process.cwd(), "applicant.local.json"),
+)).applicants.filter(({ enabled }) => enabled);
+if (enabledApplicants.length !== 1) {
+  throw new Error("cancellation requires exactly one enabled applicant");
+}
+const applicant = enabledApplicants[0]!;
+const target = applicantTargets(applicant)[0];
+if (target === undefined) throw new Error("cancellation target is missing");
+const runId = `cancel-execute-${randomUUID()}`;
+const bookingCase: BookingCase = createBookingCase({
+  caseId: `cancel-${randomUUID()}`,
+  documentType: applicant.documentType,
+  documentNumber: applicant.documentNumber,
+  fullName: applicant.fullName,
+  nationality: applicant.nationality,
+  phone: applicant.phone,
+  email: applicant.email,
+  provincePreference: target.province,
+  procedure: resolveProcedureChoice(applicant.procedure),
+  acceptableOffices: target.acceptableOffices,
+  acceptableDates: [],
+  acceptableTimeRanges: [],
+  appointmentIntent: AppointmentIntent.CREATE_NEW,
+  existingAppointmentLocator: null,
+  authorizationRecord: null,
+  status: BookingCaseStatus.READY,
+  nextRunAt: null,
+  now: new Date().toISOString(),
+});
 let browser: Awaited<ReturnType<typeof launchHeadedChrome>> | null = null;
 let session: Awaited<ReturnType<typeof createFingerprintedRunContext>> | null = null;
-let confirmedProof: CancellationExecutionProof | null = null;
+let finalCancellationClicked = false;
 let exitCode = 0;
 try {
-  target = await cancellationState.acquire(configuredCaseIds, runId);
-  bookingCase = target.bookingCase;
-  appointmentLocator = bookingCase.confirmation!.confirmationId;
   browser = await launchHeadedChrome();
   session = await createFingerprintedRunContext(
     browser,
@@ -79,6 +77,9 @@ try {
   const cancellation = new CancellationPreparer({
     navigator,
     actionSequence: actions,
+    onFinalCancellationClicked: () => {
+      finalCancellationClicked = true;
+    },
   });
   const cancellationInput = {
     session,
@@ -87,14 +88,11 @@ try {
     appointmentLocator,
   };
   const preparedProof = await cancellation.prepare(cancellationInput);
-  if (bookingCase.status === BookingCaseStatus.CONFIRMED) {
-    target = await cancellationState.prepare(target, preparedProof.observedAt);
-  }
-  confirmedProof = await cancellation.confirmPrepared(
+  const confirmedProof = await cancellation.confirmPrepared(
     cancellationInput,
     preparedProof,
   );
-  await cancellationState.confirm(target, confirmedProof.observedAt);
+  finalCancellationClicked = confirmedProof.finalCancellationClicked;
   console.log(JSON.stringify({
     schemaVersion: 1,
     phase: "CANCELLATION_EXECUTION",
@@ -112,7 +110,7 @@ try {
     reason: error instanceof CancellationPreparationError
       ? error.code
       : "INTERNAL_ERROR",
-    finalCancellationClicked: confirmedProof?.finalCancellationClicked ?? false,
+    finalCancellationClicked,
     ...(diagnostics === undefined ? {} : { diagnostics }),
   }));
 } finally {
@@ -121,20 +119,15 @@ try {
     await waitBeforeLiveBrowserClose();
     await browser.close().catch(() => undefined);
   }
-  if (target !== null) {
-    await cancellationState.release(target).catch(() => undefined);
-  }
-  cases.close();
-  leases.close();
-  keys.state.fill(0);
-  keys.receipt.fill(0);
 }
 process.exitCode = exitCode;
 
-function requiredEnvironment(name: string): string {
-  const value = process.env[name];
-  if (!value) throw new Error(`${name} is required`);
-  return value;
+function requiredAppointmentLocator(value: string | undefined): string {
+  const normalized = value?.trim() ?? "";
+  if (!/^[A-Za-z0-9-]{4,64}$/.test(normalized)) {
+    throw new Error("appointment locator input is required");
+  }
+  return normalized;
 }
 
 async function safeCancellationDiagnostics(

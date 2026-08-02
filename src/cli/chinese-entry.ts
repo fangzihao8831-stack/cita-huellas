@@ -200,14 +200,23 @@ async function runNetworkSettingsMenu(
 async function confirmFinalCancellation(
   dependencies: ChineseCliDependencies,
 ): Promise<void> {
+  const appointmentLocator = (await dependencies.ask(
+    "请输入要取消的预约号：",
+  )).trim();
+  if (!/^[A-Za-z0-9-]{4,64}$/.test(appointmentLocator)) {
+    dependencies.write("预约号格式不正确，已返回主菜单。");
+    return;
+  }
   const confirmation = (await dependencies.ask(
-    "此操作会取消最新已确认的预约。输入“确认取消”继续：",
+    "此操作会取消这个预约。输入“确认取消”继续：",
   )).trim();
   if (confirmation !== "确认取消") {
     dependencies.write("未确认，已返回主菜单。");
     return;
   }
-  await runCommand(dependencies, "cancel:execute");
+  await runCommand(dependencies, "cancel:execute", undefined, {
+    CITA_CANCELLATION_LOCATOR: appointmentLocator,
+  });
 }
 
 async function runCommand(

@@ -94,42 +94,26 @@ const LOOKUP_CANCELLATION: SemanticControlSpec = {
 };
 
 const FINAL_CANCELLATION: SemanticControlSpec = {
-  role: "button",
-  roleNames: [
-    "Aceptar",
-    "Anular Cita",
-    "Anular cita",
-    "Anular",
-    "Confirmar anulación",
-    "Confirmar anulacion",
-  ],
-  names: [
-    "btnSubmit",
-    "btnAnular",
-    "anularCita",
-    "btnConfirmarAnulacion",
-  ],
-  ids: [
-    "btnSubmit",
-    "btnAnular",
-    "anularCita",
-    "btnConfirmarAnulacion",
-  ],
-  texts: [
-    "Aceptar",
-    "Anular Cita",
-    "Anular",
-    "Confirmar anulación",
-    "Confirmar anulacion",
-  ],
+  names: ["btnAnular"],
+  ids: ["btnAnular"],
+};
+
+const CANCELLATION_CHECKBOX: SemanticControlSpec = {
+  names: ["chkTotal"],
+  ids: ["chkTotal"],
 };
 
 const CONFIRM_CANCELLATION: SemanticControlSpec = {
-  role: "button",
-  roleNames: ["Sí", "Si", "SI"],
-  names: ["btnSi", "btnConfirmar", "confirmar", "si"],
-  ids: ["btnSi", "btnConfirmar", "confirmar", "si"],
-  texts: ["Sí", "Si", "SI"],
+  texts: ["Sí", "Si", "SI", "Aceptar", "aceptar"],
+  textSelector: [
+    "#popup_panel button",
+    "#popup_panel input[type=button]",
+    "[role=dialog] button",
+    "[role=dialog] input[type=button]",
+    ".ui-dialog button",
+    ".ui-dialog input[type=button]",
+    "#confirmacion button",
+  ].join(", "),
 };
 
 export type CancellationPreparationErrorCode =
@@ -141,6 +125,7 @@ export type CancellationPreparationErrorCode =
   | "LOOKUP_CONTROL_NOT_FOUND"
   | "CANCELLATION_RESULT_NOT_FOUND"
   | "FINAL_CANCELLATION_NOT_FOUND"
+  | "CANCELLATION_CHECKBOX_NOT_FOUND"
   | "CANCELLATION_NOT_CONFIRMED"
   | "FILL_FAILED"
   | "VALUE_CLEARED";
@@ -185,6 +170,7 @@ export interface CancellationPreparerOptions {
   readonly controlTimeoutMs?: number;
   readonly verificationDelayMs?: number;
   readonly clock?: () => Date;
+  readonly onFinalCancellationClicked?: () => void;
 }
 
 export class CancellationPreparer {
@@ -193,6 +179,7 @@ export class CancellationPreparer {
   readonly #controlTimeoutMs: number;
   readonly #verificationDelayMs: number;
   readonly #clock: () => Date;
+  readonly #onFinalCancellationClicked: () => void;
 
   public constructor(options: CancellationPreparerOptions) {
     this.#navigator = options.navigator;
@@ -212,6 +199,7 @@ export class CancellationPreparer {
       "verificationDelayMs",
     );
     this.#clock = options.clock ?? (() => new Date());
+    this.#onFinalCancellationClicked = options.onFinalCancellationClicked ?? (() => undefined);
   }
 
   public async prepare(
@@ -359,11 +347,38 @@ export class CancellationPreparer {
     if (!/\/acVerAnularCita\/?$/i.test(pagePath) && pagePath !== "/cancel/review") {
       throw new CancellationPreparationError("FINAL_CANCELLATION_NOT_FOUND");
     }
+    const confirmationCheckbox = await findRequiredControl(
+      page,
+      [CANCELLATION_CHECKBOX],
+      this.#controlTimeoutMs,
+      "CANCELLATION_CHECKBOX_NOT_FOUND",
+    );
+    if (!(await confirmationCheckbox.isChecked())) {
+      try {
+        await this.#actions.performAt(
+          page,
+          confirmationCheckbox,
+          () => confirmationCheckbox.check({ timeout: this.#controlTimeoutMs }),
+          "check",
+        );
+      } catch {
+        throw new CancellationPreparationError("CANCELLATION_NOT_CONFIRMED");
+      }
+    }
+    if (!(await confirmationCheckbox.isChecked())) {
+      throw new CancellationPreparationError("CANCELLATION_NOT_CONFIRMED");
+    }
     const finalControl = await findRequiredControl(
       page, [FINAL_CANCELLATION], this.#controlTimeoutMs, "FINAL_CANCELLATION_NOT_FOUND",
     );
     let unexpectedDialog = false;
     let cancellationDialogAccepted = false;
+    let finalCancellationRecorded = false;
+    const recordFinalCancellation = (): void => {
+      if (finalCancellationRecorded) return;
+      finalCancellationRecorded = true;
+      this.#onFinalCancellationClicked();
+    };
     let dialogResolution: Promise<void> | null = null;
     const onDialog = (dialog: Dialog): void => {
       if (
@@ -372,9 +387,11 @@ export class CancellationPreparer {
         isNativeCancellationConfirmation(dialog.message())
       ) {
         cancellationDialogAccepted = true;
-        dialogResolution = dialog.accept().catch(() => {
-          unexpectedDialog = true;
-        });
+        dialogResolution = dialog.accept()
+          .then(recordFinalCancellation)
+          .catch(() => {
+            unexpectedDialog = true;
+          });
         return;
       }
       unexpectedDialog = true;
@@ -390,18 +407,25 @@ export class CancellationPreparer {
       await page.waitForTimeout(this.#verificationDelayMs);
       if (dialogResolution !== null) await dialogResolution;
       if (unexpectedDialog) throw new Error("unexpected cancellation dialog");
-      const dialogConfirm = await findOptionalControl(
-        page,
-        [CONFIRM_CANCELLATION],
-        Math.min(this.#controlTimeoutMs, 2_000),
-      );
-      if (dialogConfirm) {
-        await this.#actions.performAt(
-          page, dialogConfirm,
-          () => dialogConfirm.click({ timeout: this.#controlTimeoutMs, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-          "click",
+      if (cancellationDialogAccepted) {
+        recordFinalCancellation();
+      } else {
+        const dialogConfirm = await findOptionalControl(
+          page,
+          [CONFIRM_CANCELLATION],
+          Math.min(this.#controlTimeoutMs, 2_000),
         );
-        await page.waitForTimeout(this.#verificationDelayMs);
+        if (dialogConfirm) {
+          await this.#actions.performAt(
+            page, dialogConfirm,
+            () => dialogConfirm.click({ timeout: this.#controlTimeoutMs, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+            "click",
+          );
+          recordFinalCancellation();
+          await page.waitForTimeout(this.#verificationDelayMs);
+        } else {
+          recordFinalCancellation();
+        }
       }
     } catch {
       throw new CancellationPreparationError("CANCELLATION_NOT_CONFIRMED");
@@ -455,6 +479,7 @@ async function findRequiredControl(
     | "LOOKUP_CONTROL_NOT_FOUND"
     | "CANCELLATION_RESULT_NOT_FOUND"
     | "FINAL_CANCELLATION_NOT_FOUND"
+    | "CANCELLATION_CHECKBOX_NOT_FOUND"
   >,
 ): Promise<Locator> {
   const deadline = Date.now() + timeoutMs;

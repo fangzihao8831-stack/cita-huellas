@@ -161,6 +161,98 @@ test("accepts a native cancellation confirmation before verifying cancellation",
   }
 });
 
+test("checks the real cancellation checkbox and accepts the HTML confirmation", async ({
+  browser,
+}) => {
+  const fixture = await cancellationFixture({ checkboxAndHtmlConfirmation: true });
+  const bookingCase = testBookingCase();
+  const runId = "cancel-confirm-real-page";
+  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  try {
+    const result = await preparer(fixture.origin).confirm({
+      session,
+      bookingCase,
+      runId,
+      appointmentLocator: "FIX-LOC-1",
+    });
+
+    expect(result.finalCancellationClicked).toBe(true);
+    expect(fixture.counts.finalCancellation).toBe(1);
+    await expect((await session.page()).locator("body")).toContainText("Cita anulada");
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
+test("does not mistake an unrelated Aceptar button for the cancellation button", async ({
+  browser,
+}) => {
+  const fixture = await cancellationFixture({ distractingAcceptButton: true });
+  const bookingCase = testBookingCase();
+  const runId = "cancel-ignore-unrelated-accept";
+  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  try {
+    const result = await preparer(fixture.origin).confirm({
+      session,
+      bookingCase,
+      runId,
+      appointmentLocator: "FIX-LOC-1",
+    });
+
+    expect(result.finalCancellationClicked).toBe(true);
+    expect(fixture.counts.finalCancellation).toBe(1);
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
+test("requires chkTotal before clicking the real cancellation button", async ({ browser }) => {
+  const fixture = await cancellationFixture({ missingCancellationCheckbox: true });
+  const bookingCase = testBookingCase();
+  const runId = "cancel-requires-checkbox";
+  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  try {
+    const cancellation = preparer(fixture.origin);
+    const input = { session, bookingCase, runId, appointmentLocator: "FIX-LOC-1" };
+    const prepared = await cancellation.prepare(input);
+
+    await expect(cancellation.confirmPrepared(input, prepared)).rejects.toMatchObject({
+      code: "CANCELLATION_CHECKBOX_NOT_FOUND",
+    });
+    expect(fixture.counts.finalCancellation).toBe(0);
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
+test("native confirmation does not click an HTML Aceptar afterward", async ({ browser }) => {
+  const fixture = await cancellationFixture({
+    nativeFinalConfirmation: true,
+    acceptButtonOnSuccessPage: true,
+  });
+  const bookingCase = testBookingCase();
+  const runId = "cancel-native-is-exclusive";
+  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  try {
+    const result = await preparer(fixture.origin).confirm({
+      session,
+      bookingCase,
+      runId,
+      appointmentLocator: "FIX-LOC-1",
+    });
+
+    expect(result.finalCancellationClicked).toBe(true);
+    expect(new URL((await session.page()).url()).pathname).toBe("/cancel/confirm");
+    expect(fixture.counts.finalCancellation).toBe(1);
+  } finally {
+    await session.close();
+    await closeServer(fixture.server);
+  }
+});
+
 function preparer(
   origin: string,
   overrides: {
@@ -219,6 +311,10 @@ async function cancellationFixture(
     readonly clearLocatorAfterFill?: boolean;
     readonly missingAppointmentField?: boolean;
     readonly nativeFinalConfirmation?: boolean;
+    readonly checkboxAndHtmlConfirmation?: boolean;
+    readonly distractingAcceptButton?: boolean;
+    readonly missingCancellationCheckbox?: boolean;
+    readonly acceptButtonOnSuccessPage?: boolean;
   } = {},
 ): Promise<CancellationFixture> {
   const counts = { lookup: 0, finalCancellation: 0 };
@@ -287,10 +383,31 @@ async function cancellationFixture(
     }
     if (url.pathname === "/acVerAnularCita") {
       counts.lookup += 1;
+      if (options.checkboxAndHtmlConfirmation) {
+        response.end(`
+          <main>
+            <h1>Información</h1>
+            <label><input id="chkTotal" name="chkTotal" type="checkbox"> Confirmar anulación</label>
+            <input id="btnAnular" type="button" value="Anular Cita"
+              onclick="if(document.querySelector('#chkTotal').checked) document.querySelector('#confirmacion').hidden=false">
+            <section id="confirmacion" hidden>
+              <button type="button"
+                onclick="location.href='/cancel/confirm?checked='+document.querySelector('#chkTotal').checked">aceptar</button>
+            </section>
+          </main>
+        `);
+        return;
+      }
       response.end(`
         <main>
           <h1>Información</h1>
-          <input id="btnSubmit" type="button" value="Aceptar"
+          ${options.distractingAcceptButton
+            ? `<button type="button" onclick="location.href='/unexpected'">Aceptar</button>`
+            : ""}
+          ${options.missingCancellationCheckbox
+            ? ""
+            : `<label><input id="chkTotal" name="chkTotal" type="checkbox"> Confirmar anulación</label>`}
+          <input id="btnAnular" type="button" value="Anular Cita"
             onclick="${options.nativeFinalConfirmation
               ? "if (!window.confirm('¿Desea anular la cita seleccionada?')) return; "
               : ""}location.href='/cancel/confirm'">
@@ -299,8 +416,20 @@ async function cancellationFixture(
       return;
     }
     if (url.pathname === "/cancel/confirm") {
+      if (options.checkboxAndHtmlConfirmation && url.searchParams.get("checked") !== "true") {
+        response.end("<h1>No cancellation</h1>");
+        return;
+      }
       counts.finalCancellation += 1;
-      response.end("<h1>Cita anulada</h1>");
+      response.end(`<h1>Cita anulada</h1>${
+        options.acceptButtonOnSuccessPage
+          ? `<button type="button" onclick="location.href='/unexpected'">Aceptar</button>`
+          : ""
+      }`);
+      return;
+    }
+    if (url.pathname === "/unexpected") {
+      response.end("<h1>Unexpected click</h1>");
       return;
     }
     response.statusCode = 404;
