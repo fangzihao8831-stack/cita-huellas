@@ -123,7 +123,9 @@ function appointmentRecord(locator: string): string {
 type ResultMode = "empty" | "unique" | "multiple";
 
 interface FlowCounts {
+  directory: number;
   entry: number;
+  entryPost: number;
   consult: number;
   solicitar: number;
   confirmar: number;
@@ -142,7 +144,9 @@ async function appointmentFlowServer(options: {
   close: () => Promise<void>;
 }> {
   const counts: FlowCounts = {
+    directory: 0,
     entry: 0,
+    entryPost: 0,
     consult: 0,
     solicitar: 0,
     confirmar: 0,
@@ -158,8 +162,22 @@ async function appointmentFlowServer(options: {
       response.end("must not be reached");
       return;
     }
+    if (url.pathname === "/pagina/index/directorio/icpplus") {
+      counts.directory += 1;
+      response.end(`
+        <main>
+          <h1>Cita previa de extranjerÃ­a</h1>
+          <form id="formulario" action="/icpplus/index.html" method="post">
+            <input id="submit" name="submit" type="submit"
+              value="Acceder al Procedimiento">
+          </form>
+        </main>
+      `);
+      return;
+    }
     if (url.pathname === "/icpplus/index.html") {
       counts.entry += 1;
+      if (request.method === "POST") counts.entryPost += 1;
       if (options.brokenReset && counts.entry > 1) {
         response.end("<main></main>");
         return;
@@ -335,6 +353,37 @@ function navigator(
 }
 
 describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, () => {
+  it("starts and resets through the Sede directory POST form", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-sede-entry");
+    try {
+      const liveNavigator = navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        { procedureEntryUrl: `${server.origin}/icpplus/index.html` },
+      );
+      const input = {
+        session,
+        bookingCase: record,
+        runId: "run-sede-entry",
+      };
+      const result = await liveNavigator.navigateToOptions(input);
+
+      expect(result.state).toBe(PageState.OPTIONS);
+      const lookup = await liveNavigator.queryAuthoritativeFromOptions(input);
+      expect(lookup.kind).toBe("AUTHORITATIVE");
+      expect(server.counts.directory).toBe(2);
+      expect(server.counts.entry).toBe(2);
+      expect(server.counts.entryPost).toBe(2);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
   it("marks a proxy that accepts connections but never responds as a transport failure", async () => {
     const sockets = new Set<Socket>();
     const silentProxy = createTcpServer((socket) => {

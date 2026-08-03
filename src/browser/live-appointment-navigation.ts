@@ -53,6 +53,7 @@ import {
   type RunBoundBrowserContext,
 } from "../runtime/index.js";
 import { receiptHasExpectedLocator } from "../receipt/verified-pdf-exporter.js";
+import { ICPPLUS_ENTRY_URL } from "./public-entry.js";
 
 export type LiveNavigationErrorCode =
   | "DEADLINE_EXCEEDED"
@@ -89,6 +90,8 @@ export class LiveNavigationError extends Error {
 
 export interface LiveAppointmentNavigatorOptions {
   readonly publicEntryUrl: string;
+  /** Exact action URL of the official POST form that opens ICPPlus. */
+  readonly procedureEntryUrl?: string;
   /**
    * The initial request is going through a configured proxy. If that request
    * never receives any response, the proxy itself is treated as unresponsive.
@@ -333,7 +336,7 @@ function positiveInteger(value: number, field: string): number {
   return value;
 }
 
-function httpUrl(value: string): URL {
+function httpUrl(value: string, field = "publicEntryUrl"): URL {
   const url = new URL(value);
   if (
     !/^https?:$/.test(url.protocol) ||
@@ -342,7 +345,7 @@ function httpUrl(value: string): URL {
     url.search !== "" ||
     url.hash !== ""
   ) {
-    throw new TypeError("publicEntryUrl must be an HTTP(S) URL without credentials or query data");
+    throw new TypeError(`${field} must be an HTTP(S) URL without credentials or query data`);
   }
   return url;
 }
@@ -492,6 +495,7 @@ async function prepareProcedureSelection(
 
 export class LiveAppointmentNavigator {
   readonly #publicEntryUrl: URL;
+  readonly #procedureEntryUrl: URL;
   readonly #deadlineMs: number;
   readonly #transitionDwellMs: number;
   readonly #pollIntervalMs: number;
@@ -516,6 +520,10 @@ export class LiveAppointmentNavigator {
 
   public constructor(options: LiveAppointmentNavigatorOptions) {
     this.#publicEntryUrl = httpUrl(options.publicEntryUrl);
+    this.#procedureEntryUrl = httpUrl(
+      options.procedureEntryUrl ?? ICPPLUS_ENTRY_URL,
+      "procedureEntryUrl",
+    );
     this.#actions = options.actionSequence ?? new BrowserActionSequence({
       delayMs: options.actionDelayMs ?? 0,
       initialDwellMs: options.actionDelayMs ?? 0,
@@ -776,6 +784,17 @@ export class LiveAppointmentNavigator {
     }
     if (entryHttpStatus === 403) throw new LiveNavigationError("BLOCKED");
     if (entryHttpStatus === 429) throw new LiveNavigationError("RATE_LIMITED");
+    try {
+      const procedureStatus = await this.#enterProcedureFromPublicPage(page, budget);
+      if (procedureStatus !== undefined) entryHttpStatus = procedureStatus;
+    } catch (error) {
+      if (error instanceof LiveNavigationError) throw error;
+      if (remainingMs(budget) <= 0) throw new LiveNavigationError("DEADLINE_EXCEEDED");
+      if (isBrowserTimeout(error)) throw new LiveNavigationError("NETWORK_TIMEOUT");
+      throw new LiveNavigationError("NAVIGATION_FAILED");
+    }
+    if (entryHttpStatus === 403) throw new LiveNavigationError("BLOCKED");
+    if (entryHttpStatus === 429) throw new LiveNavigationError("RATE_LIMITED");
     let observation = await this.#waitForState(
       page,
       budget,
@@ -797,6 +816,65 @@ export class LiveAppointmentNavigator {
       await this.#observePageChange(page, observation, "AFTER", budget.transitions);
     }
     return observation;
+  }
+
+  async #enterProcedureFromPublicPage(
+    page: Page,
+    budget: NavigationBudget,
+  ): Promise<number | undefined> {
+    const form = page.locator("form#formulario");
+    const formCount = await form.count();
+    if (formCount === 0) return undefined;
+    if (formCount !== 1) throw new LiveNavigationError("NAVIGATION_FAILED");
+
+    const valid = await form.evaluate((node, expectedHref) => {
+      if (!(node instanceof HTMLFormElement)) return false;
+      const submit = node.querySelector("#submit");
+      if (
+        !(submit instanceof HTMLInputElement) ||
+        submit.form !== node ||
+        submit.type.toLowerCase() !== "submit" ||
+        submit.name !== "submit"
+      ) return false;
+      const text = submit.value
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+      if (text !== "acceder al procedimiento") return false;
+      if (node.method.toUpperCase() !== "POST" || node.action !== expectedHref) return false;
+      return Array.from(node.elements).every((element) =>
+        element === submit ||
+        !(
+          element instanceof HTMLInputElement ||
+          element instanceof HTMLButtonElement ||
+          element instanceof HTMLSelectElement ||
+          element instanceof HTMLTextAreaElement
+        ) ||
+        element.disabled ||
+        element.getAttribute("name") === null
+      );
+    }, this.#procedureEntryUrl.href);
+    if (!valid) throw new LiveNavigationError("NAVIGATION_FAILED");
+
+    const submit = form.locator("#submit");
+    this.#consumeTransition(budget);
+    const timeout = boundTimeout(budget, this.#transitionDwellMs);
+    const [response] = await Promise.all([
+      page.waitForNavigation({ waitUntil: "domcontentloaded", timeout }),
+      budget.actions.performAt(
+        page,
+        submit,
+        () => submit.click({ timeout: boundTimeout(budget, this.#transitionDwellMs), delay: LIVE_BROWSER_CLICK_DELAY_MS }),
+        "click",
+      ),
+    ]);
+    const destination = new URL(page.url());
+    if (destination.origin !== this.#procedureEntryUrl.origin) {
+      throw new LiveNavigationError("NAVIGATION_FAILED");
+    }
+    return response?.status();
   }
 
   #allowedAfter(state: PageState): readonly PageState[] {
@@ -1196,6 +1274,9 @@ export class LiveAppointmentNavigator {
         }),
       "goto",
     );
+    const entryStatus = await this.#enterProcedureFromPublicPage(page, budget);
+    if (entryStatus === 403) throw new LiveNavigationError("BLOCKED");
+    if (entryStatus === 429) throw new LiveNavigationError("RATE_LIMITED");
     const observation = await this.#waitForState(
       page,
       budget,

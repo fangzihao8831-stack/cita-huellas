@@ -10,7 +10,11 @@ import {
   CancellationPreparationError,
   CancellationPreparer,
 } from "../src/cancellation/cancellation-preparer.js";
-import { LiveAppointmentNavigator, PUBLIC_ENTRY_URL } from "../src/browser/index.js";
+import {
+  ICPPLUS_ENTRY_URL,
+  LiveAppointmentNavigator,
+  PUBLIC_ENTRY_URL,
+} from "../src/browser/index.js";
 import {
   AppointmentIntent,
   BookingCaseStatus,
@@ -88,7 +92,7 @@ try {
     },
   );
   const actions = new BrowserActionSequence({ delayMs: LIVE_BROWSER_ACTION_DELAY_MS, jitterMs: LIVE_BROWSER_ACTION_JITTER_MS, initialDwellMs: LIVE_BROWSER_INITIAL_DWELL_MS, targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS, targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS });
-  const navigator = new LiveAppointmentNavigator({ publicEntryUrl: PUBLIC_ENTRY_URL, actionSequence: actions, deadlineMs: 90_000, transitionDwellMs: 15_000, maxTransitions: 12 });
+  const navigator = new LiveAppointmentNavigator({ publicEntryUrl: PUBLIC_ENTRY_URL, procedureEntryUrl: ICPPLUS_ENTRY_URL, actionSequence: actions, deadlineMs: 90_000, transitionDwellMs: 15_000, maxTransitions: 12 });
   const cancellation = new CancellationPreparer({
     navigator,
     actionSequence: actions,

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { LaunchOptions } from "playwright";
 
-import { PUBLIC_ENTRY_URL } from "../browser/public-entry.js";
+import { ICPPLUS_ENTRY_URL } from "../browser/public-entry.js";
 import {
   isFixtureSource,
   MAX_TIMER_DELAY_MS,
@@ -40,7 +40,7 @@ function numericArgument(
 export function parseScoutArguments(arguments_: string[]): ScoutCliConfiguration {
   const configuration: ScoutCliConfiguration = {
     headed: false,
-    sourceUrl: PUBLIC_ENTRY_URL,
+    sourceUrl: ICPPLUS_ENTRY_URL,
     outputDirectory: "reports/provinces",
     delayMs: 5_000,
     timeoutMs: 30_000,

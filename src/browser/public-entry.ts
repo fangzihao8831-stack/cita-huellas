@@ -17,6 +17,9 @@ import type {
 } from "../scout/types.js";
 
 export const PUBLIC_ENTRY_URL =
+  "https://sede.administracionespublicas.gob.es/pagina/index/directorio/icpplus";
+
+export const ICPPLUS_ENTRY_URL =
   "https://icp.administracionelectronica.gob.es/icpplus/index.html";
 
 const FINAL_ENDPOINT_PATTERN = /\/(?:ac(?:validarentrada|citar|verformulario|ofertarcita|entrada|info|grabar(?:cita)?|confirmar(?:cita)?|finalizar|guardar|solicitar))\/?$/i;
@@ -680,7 +683,7 @@ function documentStatus(response: Response | null): number | null {
  */
 export async function openPublicEntry(
   page: Page,
-  sourceUrl = PUBLIC_ENTRY_URL,
+  sourceUrl = ICPPLUS_ENTRY_URL,
   timeoutMs = 30_000,
 ): Promise<OpenEntryResult> {
   const guard = await ensureReadOnlyNetworkGuard(page, sourceUrl);

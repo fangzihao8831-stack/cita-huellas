@@ -14,6 +14,7 @@ import type { RunUntilCheckpoint } from "../adapters/run-until-policy.js";
 import {
   LiveAppointmentNavigator,
   LiveNavigationError,
+  ICPPLUS_ENTRY_URL,
   PUBLIC_ENTRY_URL,
   SanitizedErrorEvidenceCollector,
 } from "../browser/index.js";
@@ -107,6 +108,7 @@ export interface RunApplicantAttemptOptions {
   readonly workspaceRoot?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly publicEntryUrl?: string;
+  readonly procedureEntryUrl?: string;
   readonly verificationModelEvalDir?: string;
   readonly verificationLog?: (message: string) => void;
   readonly runUntil?: RunUntilCheckpoint;
@@ -261,6 +263,7 @@ export async function runApplicantAttempt(
   const execute = options.execute ?? ((input) => executeLiveApplicantAttempt(
     input,
     options.publicEntryUrl ?? PUBLIC_ENTRY_URL,
+    options.procedureEntryUrl ?? ICPPLUS_ENTRY_URL,
   ));
   const result = await execute({
     applicant,
@@ -285,6 +288,7 @@ export async function runApplicantAttempt(
 async function executeLiveApplicantAttempt(
   input: ApplicantAttemptExecutionInput,
   publicEntryUrl: string,
+  procedureEntryUrl: string,
 ): Promise<AdapterRunResult> {
   if (input.signal?.aborted) return stoppedResult();
   let browser: Browser | null = null;
@@ -326,6 +330,7 @@ async function executeLiveApplicantAttempt(
     });
     const navigator = new LiveAppointmentNavigator({
       publicEntryUrl,
+      procedureEntryUrl,
       initialRequestUsesProxy: input.route.kind === "PROXY",
       actionSequence: actions,
       clock: input.clock,
