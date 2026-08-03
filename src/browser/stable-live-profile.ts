@@ -1,8 +1,8 @@
 import type { BrowserContextOptions, LaunchOptions } from "playwright";
 
 /**
- * Stable launch, locale and timezone defaults. A fresh matching browser
- * fingerprint is generated separately for every new live BrowserContext.
+ * Stable launch, locale and timezone defaults. OS, browser version, screen,
+ * GPU, fonts, and plugins stay native to the current machine.
  */
 export const STABLE_LIVE_BROWSER_PROFILE = Object.freeze({
   id: "real-chrome-es-es-v1",

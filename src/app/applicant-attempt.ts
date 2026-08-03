@@ -70,7 +70,7 @@ import {
   LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
   LIVE_BROWSER_TARGET_SETTLE_MS,
 } from "../runtime/browser-action-sequence.js";
-import { createFingerprintedRunContext } from "../runtime/run-browser-context.js";
+import { createIsolatedLiveRunContext } from "../runtime/run-browser-context.js";
 import {
   FinalSubmitDispatchError,
   type FinalSubmitCommand,
@@ -288,7 +288,7 @@ async function executeLiveApplicantAttempt(
 ): Promise<AdapterRunResult> {
   if (input.signal?.aborted) return stoppedResult();
   let browser: Browser | null = null;
-  let session: Awaited<ReturnType<typeof createFingerprintedRunContext>> | null = null;
+  let session: Awaited<ReturnType<typeof createIsolatedLiveRunContext>> | null = null;
   let collector: SanitizedErrorEvidenceCollector | null = null;
   let dispatcher: InMemoryFinalSubmitDispatcher | null = null;
   let abortBeforeSubmit: (() => void) | null = null;
@@ -299,10 +299,11 @@ async function executeLiveApplicantAttempt(
     );
     browser = await launchHeadedChrome({}, preparedProxy.environment);
     if (input.signal?.aborted) return stoppedResult();
-    session = await createFingerprintedRunContext(
+    session = await createIsolatedLiveRunContext(
       browser,
       { caseId: input.bookingCase.caseId, runId: input.runId },
       DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
+      { identityKey: applicantIdentityKey(input.applicant.id) },
     );
     abortBeforeSubmit = () => {
       if (!dispatcher?.claimed) void session?.close().catch(() => undefined);
@@ -717,6 +718,10 @@ function applicantAttemptCaseId(
     .update(target.acceptableOffices.join("\0"), "utf8")
     .digest("hex");
   return `local-${digest}`;
+}
+
+function applicantIdentityKey(applicantId: string): string {
+  return createHash("sha256").update(applicantId, "utf8").digest("hex");
 }
 
 function validClock(clock: () => Date): Date {

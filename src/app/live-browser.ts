@@ -76,5 +76,6 @@ export async function launchHeadedChrome(
   return launchInteractiveChrome(
     resolveLiveBrowserLaunchOptions(environment),
     interactive,
+    environment,
   );
 }

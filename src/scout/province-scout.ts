@@ -10,7 +10,7 @@ import {
   type ReadOnlyNetworkGuard,
 } from "../browser/public-entry.js";
 import { createMaximizedPage } from "../browser/maximized-page.js";
-import { createRandomizedLiveBrowserContext } from "../browser/randomized-live-context.js";
+import { createNativeLiveBrowserContext } from "../browser/native-live-context.js";
 import { createStableLiveBrowserContextOptions } from "../browser/stable-live-profile.js";
 import { classifyPublicPage, normalizeVisibleText } from "./page-classifier.js";
 import { canonicalPublicProvince } from "./reporter.js";
@@ -970,7 +970,7 @@ export async function runProvinceScout(
     let inspected: ProvinceScoutResult;
     let freshContext: Awaited<ReturnType<typeof browser.newContext>>;
     try {
-      freshContext = await createRandomizedLiveBrowserContext(
+      freshContext = await createNativeLiveBrowserContext(
         browser,
         createStableLiveBrowserContextOptions({
           serviceWorkers: "block",

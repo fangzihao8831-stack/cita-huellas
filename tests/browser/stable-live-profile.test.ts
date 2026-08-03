@@ -16,7 +16,7 @@ describe("stable live browser profile", () => {
     });
   });
 
-  it("keeps one locale and timezone while leaving identity fields to the per-run fingerprint", () => {
+  it("keeps one locale and timezone while leaving identity fields native", () => {
     const options = createStableLiveBrowserContextOptions({
       serviceWorkers: "block",
       acceptDownloads: false,

@@ -337,7 +337,6 @@ function pool(count: number): LiveNetworkRoutePool {
   );
   let lease = 0;
   return new LiveNetworkRoutePool(routes, {
-    random: () => 0,
     leaseIdFactory: () => `lease-${++lease}`,
   });
 }

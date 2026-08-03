@@ -22,8 +22,6 @@
     "cancel:execute": "tsx scripts/execute-cancellation.ts"
   },
   "dependencies": {
-    "fingerprint-generator": "^2.1.82",
-    "fingerprint-injector": "^2.1.82",
     "pdfjs-dist": "6.1.200",
     "playwright": "^1.58.2",
     "proxy-chain": "^3.0.0"

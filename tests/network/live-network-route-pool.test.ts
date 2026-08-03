@@ -10,28 +10,35 @@ describe("LiveNetworkRoutePool", () => {
     let lease = 0;
     const pool = new LiveNetworkRoutePool(
       createLiveNetworkRoutes(["http://proxy.test:8080"], { includeDirect: true }),
-      { random: () => 0, leaseIdFactory: () => `lease-${++lease}` },
+      { leaseIdFactory: () => `lease-${++lease}` },
     );
     expect(pool.acquire()?.route.id).toBe("DIRECT");
     expect(pool.acquire()?.route.id).toBe("PROXY_1");
     expect(pool.acquire()).toBeNull();
   });
 
-  it("randomly chooses from the currently available direct and proxy routes", () => {
+  it("cycles through direct and proxy routes in configured order", () => {
+    let lease = 0;
     const pool = new LiveNetworkRoutePool(
       createLiveNetworkRoutes(
         ["http://one.test:8080", "http://two.test:8080"],
         { includeDirect: true },
       ),
-      { random: () => 0.99, leaseIdFactory: () => "lease-random" },
+      { leaseIdFactory: () => `lease-cycle-${++lease}` },
     );
-    expect(pool.acquire()?.route.id).toBe("PROXY_2");
+    const selected: string[] = [];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const acquired = pool.acquire()!;
+      selected.push(acquired.route.id);
+      pool.release(acquired, "SUCCESS");
+    }
+    expect(selected).toEqual(["DIRECT", "PROXY_1", "PROXY_2", "DIRECT"]);
   });
 
   it("disables an unresponsive proxy for the rest of the run", () => {
     const pool = new LiveNetworkRoutePool(
       createLiveNetworkRoutes(["http://proxy.test:8080"], { includeDirect: false }),
-      { random: () => 0, leaseIdFactory: () => "lease" },
+      { leaseIdFactory: () => "lease" },
     );
     const acquired = pool.acquire()!;
     pool.release(acquired, "PROXY_NO_RESPONSE");
@@ -47,7 +54,6 @@ describe("LiveNetworkRoutePool", () => {
       {
         clock: () => new Date(now),
         cooldownMs: 300_000,
-        random: () => 0,
         leaseIdFactory: () => "lease",
       },
     );
@@ -66,7 +72,6 @@ describe("LiveNetworkRoutePool", () => {
       { includeDirect: false },
     );
     const first = new LiveNetworkRoutePool(firstRoutes, {
-      random: () => 0,
       leaseIdFactory: () => "first-lease",
     });
     first.release(first.acquire()!, "PROXY_NO_RESPONSE");
@@ -77,7 +82,6 @@ describe("LiveNetworkRoutePool", () => {
       ),
       {
         initialState: first.snapshot(),
-        random: () => 0,
         leaseIdFactory: () => "second-lease",
       },
     );
@@ -98,7 +102,6 @@ describe("LiveNetworkRoutePool", () => {
         cooldownUntil: null,
         failureCount: 2,
       }],
-      random: () => 0,
       leaseIdFactory: () => "new-lease",
     });
     expect(restored.acquire()).toMatchObject({

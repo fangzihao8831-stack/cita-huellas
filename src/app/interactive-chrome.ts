@@ -21,18 +21,18 @@ export interface InteractiveChromeOptions {
 export async function launchInteractiveChrome(
   options: LaunchOptions,
   interactive: InteractiveChromeOptions = {},
+  environment: NodeJS.ProcessEnv = process.env,
 ): Promise<Browser> {
   const { chromium } = await import("playwright");
   if (
     options.channel !== "chrome" ||
-    options.headless !== false ||
-    options.proxy !== undefined
+    options.headless !== false
   ) {
     return chromium.launch(options);
   }
 
-  const executable = resolveChromeExecutable();
-  const profile = await mkdtemp(join(tmpdir(), PROFILE_PREFIX));
+  const proxyArgument = resolveInteractiveChromeProxyArgument(options.proxy);
+  const executable = resolveChromeExecutable(environment);
   const port = await freePort();
   const startupArguments = interactiveStartArguments(interactive.initialUrl);
   const preConnectDelayMs = validPreConnectDelay(interactive.preConnectDelayMs);
@@ -40,20 +40,23 @@ export async function launchInteractiveChrome(
     ...STABLE_LIVE_BROWSER_PROFILE.launchArgs,
     ...(options.args ?? []),
   ])];
-  const child = spawn(executable, [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    `--lang=${STABLE_LIVE_BROWSER_PROFILE.locale}`,
-    ...launchArguments,
-    ...startupArguments,
-  ], {
-    stdio: "ignore",
-    windowsHide: false,
-  });
+  const profile = await mkdtemp(join(tmpdir(), PROFILE_PREFIX));
+  let child: ChildProcess | null = null;
 
   try {
+    child = spawn(executable, [
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${profile}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      `--lang=${STABLE_LIVE_BROWSER_PROFILE.locale}`,
+      ...(proxyArgument === null ? [] : [proxyArgument]),
+      ...launchArguments,
+      ...startupArguments,
+    ], {
+      stdio: "ignore",
+      windowsHide: false,
+    });
     await waitForCdp(port, child);
     if (preConnectDelayMs > 0) {
       await waitWhileChildRuns(child, preConnectDelayMs);
@@ -62,14 +65,15 @@ export async function launchInteractiveChrome(
     await maximizeExistingBrowserPages(browser);
     return attachCleanup(browser, child, profile);
   } catch (error) {
-    await cleanupChrome(child, profile);
+    if (child === null) await cleanupProfile(profile);
+    else await cleanupChrome(child, profile);
     throw error;
   }
 }
 
 function interactiveStartArguments(value: string | undefined): readonly string[] {
   // Chrome otherwise creates a visible default about:blank window. The live
-  // attempt then creates its isolated fingerprinted context in a second
+  // attempt then creates its isolated native-identity context in a second
   // window. Start without a window so the fingerprinted context is the only
   // visible booking window.
   if (value === undefined) return ["--no-startup-window"];
@@ -82,6 +86,30 @@ function interactiveStartArguments(value: string | undefined): readonly string[]
     url.hash
   ) throw new Error("LIVE_CHROME_INITIAL_URL_INVALID");
   return [url.href];
+}
+
+export function resolveInteractiveChromeProxyArgument(
+  proxy: LaunchOptions["proxy"],
+): string | null {
+  if (proxy === undefined) return null;
+  if ((proxy.username ?? "") !== "" || (proxy.password ?? "") !== "") {
+    throw new Error("LIVE_CHROME_PROXY_CREDENTIALS_UNEXPECTED");
+  }
+  try {
+    const server = new URL(proxy.server);
+    if (
+      !["http:", "https:", "socks5:"].includes(server.protocol) ||
+      !server.hostname ||
+      server.username ||
+      server.password ||
+      (server.pathname !== "" && server.pathname !== "/") ||
+      server.search ||
+      server.hash
+    ) throw new Error("invalid proxy server");
+    return `--proxy-server=${server.protocol}//${server.host}`;
+  } catch {
+    throw new Error("LIVE_CHROME_PROXY_CONFIGURATION_INVALID");
+  }
 }
 
 function validPreConnectDelay(value: number | undefined): number {
@@ -114,24 +142,36 @@ export function resolveChromeExecutable(
   environment: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
+  const explicit = environmentValue(
+    environment,
+    "CITA_CHROME_EXECUTABLE",
+    platform,
+  )?.trim();
+  if (explicit) {
+    const executable = resolve(explicit);
+    if (!existsSync(executable)) {
+      throw new Error("LIVE_CHROME_EXECUTABLE_MISSING");
+    }
+    return executable;
+  }
   const candidates = platform === "win32"
     ? [
-        environment.PROGRAMFILES && join(
-          environment.PROGRAMFILES,
+        environmentValue(environment, "PROGRAMFILES", platform) && join(
+          environmentValue(environment, "PROGRAMFILES", platform)!,
           "Google",
           "Chrome",
           "Application",
           "chrome.exe",
         ),
-        environment["PROGRAMFILES(X86)"] && join(
-          environment["PROGRAMFILES(X86)"],
+        environmentValue(environment, "PROGRAMFILES(X86)", platform) && join(
+          environmentValue(environment, "PROGRAMFILES(X86)", platform)!,
           "Google",
           "Chrome",
           "Application",
           "chrome.exe",
         ),
-        environment.LOCALAPPDATA && join(
-          environment.LOCALAPPDATA,
+        environmentValue(environment, "LOCALAPPDATA", platform) && join(
+          environmentValue(environment, "LOCALAPPDATA", platform)!,
           "Google",
           "Chrome",
           "Application",
@@ -139,17 +179,53 @@ export function resolveChromeExecutable(
         ),
       ]
     : platform === "darwin"
-      ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+      ? [
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          environmentValue(environment, "HOME", platform) && join(
+            environmentValue(environment, "HOME", platform)!,
+            "Applications",
+            "Google Chrome.app",
+            "Contents",
+            "MacOS",
+            "Google Chrome",
+          ),
+        ]
       : [
           "/usr/bin/google-chrome",
           "/usr/bin/google-chrome-stable",
           "/opt/google/chrome/chrome",
+          "/snap/bin/google-chrome",
+          "/snap/bin/chromium",
         ];
-  const executable = candidates.find((candidate): candidate is string =>
-    typeof candidate === "string" && existsSync(candidate)
-  );
+  const pathNames = platform === "win32"
+    ? ["chrome.exe"]
+    : platform === "darwin"
+      ? ["google-chrome"]
+      : ["google-chrome", "google-chrome-stable", "chromium"];
+  const pathSeparator = platform === "win32" ? ";" : ":";
+  const fromPath = (environmentValue(environment, "PATH", platform) ?? "")
+    .split(pathSeparator)
+    .filter(Boolean)
+    .flatMap((directory) => pathNames.map((name) => join(directory, name)));
+  const executable = [...candidates, ...fromPath]
+    .filter((candidate): candidate is string => typeof candidate === "string")
+    .map((candidate) => resolve(candidate))
+    .find((candidate) => existsSync(candidate));
   if (!executable) throw new Error("LIVE_CHROME_EXECUTABLE_MISSING");
   return executable;
+}
+
+function environmentValue(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const direct = environment[name];
+  if (direct !== undefined || platform !== "win32") return direct;
+  const matchingKey = Object.keys(environment).find((key) =>
+    key.toLocaleLowerCase("en") === name.toLocaleLowerCase("en")
+  );
+  return matchingKey === undefined ? undefined : environment[matchingKey];
 }
 
 async function freePort(): Promise<number> {
@@ -172,17 +248,28 @@ async function freePort(): Promise<number> {
 
 async function waitForCdp(port: number, child: ChildProcess): Promise<void> {
   const deadline = Date.now() + CDP_START_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) throw new Error("LIVE_CHROME_CDP_START_FAILED");
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/json/version`);
-      if (response.ok) return;
-    } catch {
-      // Chrome is still starting.
+  let spawnFailed = false;
+  const onSpawnError = (): void => {
+    spawnFailed = true;
+  };
+  child.once("error", onSpawnError);
+  try {
+    while (Date.now() < deadline) {
+      if (spawnFailed || child.exitCode !== null) {
+        throw new Error("LIVE_CHROME_CDP_START_FAILED");
+      }
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+        if (response.ok) return;
+      } catch {
+        // Chrome is still starting.
+      }
+      await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 100));
     }
-    await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 100));
+    throw new Error("LIVE_CHROME_CDP_START_TIMEOUT");
+  } finally {
+    child.off("error", onSpawnError);
   }
-  throw new Error("LIVE_CHROME_CDP_START_TIMEOUT");
 }
 
 function attachCleanup(
@@ -212,8 +299,18 @@ function attachCleanup(
 }
 
 async function cleanupChrome(child: ChildProcess, profile: string): Promise<void> {
-  if (child.exitCode === null) child.kill();
+  if (child.exitCode === null) {
+    try {
+      child.kill();
+    } catch {
+      // The failed process never started.
+    }
+  }
   await waitForChildExit(child, 2_000);
+  await cleanupProfile(profile);
+}
+
+async function cleanupProfile(profile: string): Promise<void> {
   assertTemporaryProfile(profile);
   await rm(profile, {
     recursive: true,

@@ -2,16 +2,34 @@ import { describe, expect, it, vi } from "vitest";
 
 import { prepareLiveProxyEnvironment } from "../../src/network/index.js";
 
-describe("authenticated SOCKS5 browser bridge", () => {
-  it("leaves HTTP proxy settings unchanged", async () => {
+describe("authenticated browser proxy bridge", () => {
+  it("exposes an authenticated HTTP proxy without credentials for Chrome", async () => {
     const anonymizeProxy = vi.fn(async () => "http://127.0.0.1:30001");
+    const closeAnonymizedProxy = vi.fn(async () => true);
     const prepared = await prepareLiveProxyEnvironment({
       CITA_PROXY_URL: "http://fixture-user:fixture-pass@127.0.0.1:8080/",
       HTTPS_PROXY: "http://fixture-user:fixture-pass@127.0.0.1:8080/",
-    }, { anonymizeProxy, closeAnonymizedProxy: vi.fn() });
+    }, { anonymizeProxy, closeAnonymizedProxy });
+
+    expect(anonymizeProxy).toHaveBeenCalledWith(
+      "http://fixture-user:fixture-pass@127.0.0.1:8080/",
+    );
+    expect(prepared.environment.CITA_PROXY_URL).toBe("http://127.0.0.1:30001");
+    await prepared.close();
+    expect(closeAnonymizedProxy).toHaveBeenCalledWith(
+      "http://127.0.0.1:30001",
+      true,
+    );
+  });
+
+  it("leaves an unauthenticated HTTP proxy unchanged", async () => {
+    const anonymizeProxy = vi.fn(async () => "http://127.0.0.1:30001");
+    const prepared = await prepareLiveProxyEnvironment({
+      CITA_PROXY_URL: "http://127.0.0.1:8080/",
+    }, { anonymizeProxy });
 
     expect(anonymizeProxy).not.toHaveBeenCalled();
-    expect(prepared.environment.CITA_PROXY_URL).toContain(":8080/");
+    expect(prepared.environment.CITA_PROXY_URL).toBe("http://127.0.0.1:8080/");
     await prepared.close();
   });
 
@@ -57,6 +75,30 @@ describe("authenticated SOCKS5 browser bridge", () => {
 
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe("SOCKS5_BRIDGE_START_FAILED");
+  });
+
+  it("requires injected bridge start and close hooks together", async () => {
+    const anonymizeProxy = vi.fn(async () => "http://127.0.0.1:30001");
+    await expect(prepareLiveProxyEnvironment({
+      CITA_PROXY_URL: "http://fixture-user:fixture-pass@127.0.0.1:8080/",
+    }, { anonymizeProxy })).rejects.toThrow("PROXY_BRIDGE_DEPENDENCIES_INVALID");
+    expect(anonymizeProxy).not.toHaveBeenCalled();
+  });
+
+  it("allows a failed HTTP bridge close to be retried", async () => {
+    const closeAnonymizedProxy = vi.fn()
+      .mockRejectedValueOnce(new Error("temporary close failure"))
+      .mockResolvedValueOnce(true);
+    const prepared = await prepareLiveProxyEnvironment({
+      CITA_PROXY_URL: "http://fixture-user:fixture-pass@127.0.0.1:8080/",
+    }, {
+      anonymizeProxy: vi.fn(async () => "http://127.0.0.1:30001"),
+      closeAnonymizedProxy,
+    });
+
+    await expect(prepared.close()).rejects.toThrow("PROXY_BRIDGE_CLOSE_FAILED");
+    await expect(prepared.close()).resolves.toBeUndefined();
+    expect(closeAnonymizedProxy).toHaveBeenCalledTimes(2);
   });
 
   it("rejects an authenticated SOCKS5 proxy without an explicit usable port", async () => {

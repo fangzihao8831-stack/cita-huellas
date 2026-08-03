@@ -34,7 +34,6 @@ export interface LiveNetworkRouteSnapshot {
 export interface LiveNetworkRoutePoolOptions {
   readonly cooldownMs?: number;
   readonly clock?: () => Date;
-  readonly random?: () => number;
   readonly leaseIdFactory?: () => string;
   readonly initialState?: readonly LiveNetworkRouteSnapshot[];
 }
@@ -51,8 +50,8 @@ export class LiveNetworkRoutePool {
   readonly #routes: MutableRoute[];
   readonly #cooldownMs: number;
   readonly #clock: () => Date;
-  readonly #random: () => number;
   readonly #leaseIdFactory: () => string;
+  #nextRouteIndex = 0;
 
   public constructor(
     routes: readonly LiveNetworkRoute[],
@@ -67,7 +66,6 @@ export class LiveNetworkRoutePool {
       throw new Error("INVALID_ROUTE_COOLDOWN");
     }
     this.#clock = options.clock ?? (() => new Date());
-    this.#random = options.random ?? Math.random;
     this.#leaseIdFactory = options.leaseIdFactory ?? randomUUID;
     const initialState = options.initialState ?? [];
     this.#routes = routes.map((route) => {
@@ -99,13 +97,17 @@ export class LiveNetworkRoutePool {
 
   public acquire(): LiveNetworkRouteLease | null {
     this.#refresh();
-    const available = this.#routes.filter(({ state }) => state === "AVAILABLE");
-    if (available.length === 0) return null;
-    const random = this.#random();
-    if (!Number.isFinite(random) || random < 0 || random >= 1) {
-      throw new Error("INVALID_ROUTE_RANDOM_VALUE");
+    let selected: MutableRoute | undefined;
+    for (let offset = 0; offset < this.#routes.length; offset += 1) {
+      const index = (this.#nextRouteIndex + offset) % this.#routes.length;
+      const candidate = this.#routes[index]!;
+      if (candidate.state === "AVAILABLE") {
+        selected = candidate;
+        this.#nextRouteIndex = (index + 1) % this.#routes.length;
+        break;
+      }
     }
-    const selected = available[Math.floor(random * available.length)]!;
+    if (selected === undefined) return null;
     const leaseId = requiredId(this.#leaseIdFactory(), "routeLeaseId");
     selected.state = "IN_USE";
     selected.leaseId = leaseId;

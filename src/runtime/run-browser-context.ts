@@ -6,7 +6,10 @@ import type {
 } from "playwright";
 
 import { createMaximizedPage } from "../browser/maximized-page.js";
-import { createRandomizedLiveBrowserContext } from "../browser/randomized-live-context.js";
+import {
+  createNativeLiveBrowserContext,
+  stableNativeContextPreferences,
+} from "../browser/native-live-context.js";
 
 export interface RunContextBinding {
   readonly caseId: string;
@@ -20,6 +23,10 @@ export interface RunContextBinding {
  */
 export interface RunContextCloseOptions {
   readonly closeDelayMs?: number;
+}
+
+export interface LiveRunContextOptions extends RunContextCloseOptions {
+  readonly identityKey?: string;
 }
 
 /**
@@ -291,21 +298,25 @@ export function bindPreloadedRunContext(
 }
 
 /**
- * The only live entrypoint for a new run context. It always generates and
- * injects a fresh browser fingerprint before binding the case/run identity.
+ * The only live entrypoint for a new run context. It preserves the real
+ * browser and host identity while isolating the case/run session state.
  */
-export async function createFingerprintedRunContext(
+export async function createIsolatedLiveRunContext(
   browser: Browser,
   binding: RunContextBinding,
   options: BrowserContextOptions = {},
-  closeOptions: RunContextCloseOptions = {},
+  runOptions: LiveRunContextOptions = {},
 ): Promise<RunBoundBrowserContext> {
   if (options.storageState !== undefined) {
     throw new BrowserContextBindingError(
       "storageState import is forbidden for isolated booking runs",
     );
   }
-  const context = await createRandomizedLiveBrowserContext(browser, options);
+  const { identityKey = binding.caseId, ...closeOptions } = runOptions;
+  const context = await createNativeLiveBrowserContext(browser, {
+    ...options,
+    ...stableNativeContextPreferences(identityKey),
+  });
   try {
     return await bindFreshRunContext(context, binding, closeOptions);
   } catch (error) {
@@ -314,14 +325,14 @@ export async function createFingerprintedRunContext(
   }
 }
 
-/** @deprecated Live callers must use createFingerprintedRunContext explicitly. */
+/** @deprecated Live callers must use createIsolatedLiveRunContext explicitly. */
 export function createFreshRunContext(
   browser: Browser,
   binding: RunContextBinding,
   options: BrowserContextOptions = {},
   closeOptions: RunContextCloseOptions = {},
 ): Promise<RunBoundBrowserContext> {
-  return createFingerprintedRunContext(
+  return createIsolatedLiveRunContext(
     browser,
     binding,
     options,

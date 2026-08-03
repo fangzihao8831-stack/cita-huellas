@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 
 import {
@@ -25,7 +25,7 @@ import {
   LIVE_BROWSER_INITIAL_DWELL_MS,
   LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
   LIVE_BROWSER_TARGET_SETTLE_MS,
-  createFingerprintedRunContext,
+  createIsolatedLiveRunContext,
   waitBeforeLiveBrowserClose,
 } from "../src/runtime/index.js";
 import { applicantTargets, readLocalApplicants } from "../src/security/local-applicant-source.js";
@@ -49,8 +49,11 @@ const applicant = matchingApplicants[0]!;
 const target = applicantTargets(applicant)[0];
 if (target === undefined) throw new Error("cancellation target is missing");
 const runId = `cancel-execute-${randomUUID()}`;
+const applicantIdentityKey = createHash("sha256")
+  .update(applicant.id, "utf8")
+  .digest("hex");
 const bookingCase: BookingCase = createBookingCase({
-  caseId: `cancel-${randomUUID()}`,
+  caseId: `cancel-${applicantIdentityKey}`,
   documentType: applicant.documentType,
   documentNumber: applicant.documentNumber,
   fullName: applicant.fullName,
@@ -70,16 +73,19 @@ const bookingCase: BookingCase = createBookingCase({
   now: new Date().toISOString(),
 });
 let browser: Awaited<ReturnType<typeof launchHeadedChrome>> | null = null;
-let session: Awaited<ReturnType<typeof createFingerprintedRunContext>> | null = null;
+let session: Awaited<ReturnType<typeof createIsolatedLiveRunContext>> | null = null;
 let finalCancellationClicked = false;
 let exitCode = 0;
 try {
   browser = await launchHeadedChrome();
-  session = await createFingerprintedRunContext(
+  session = await createIsolatedLiveRunContext(
     browser,
     { caseId: bookingCase.caseId, runId },
     DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
-    { closeDelayMs: LIVE_BROWSER_CLOSE_DELAY_MS },
+    {
+      closeDelayMs: LIVE_BROWSER_CLOSE_DELAY_MS,
+      identityKey: applicantIdentityKey,
+    },
   );
   const actions = new BrowserActionSequence({ delayMs: LIVE_BROWSER_ACTION_DELAY_MS, jitterMs: LIVE_BROWSER_ACTION_JITTER_MS, initialDwellMs: LIVE_BROWSER_INITIAL_DWELL_MS, targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS, targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS });
   const navigator = new LiveAppointmentNavigator({ publicEntryUrl: PUBLIC_ENTRY_URL, actionSequence: actions, deadlineMs: 90_000, transitionDwellMs: 15_000, maxTransitions: 12 });
@@ -140,7 +146,7 @@ function requiredAppointmentLocator(value: string | undefined): string {
 }
 
 async function safeCancellationDiagnostics(
-  activeSession: Awaited<ReturnType<typeof createFingerprintedRunContext>> | null,
+  activeSession: Awaited<ReturnType<typeof createIsolatedLiveRunContext>> | null,
 ): Promise<unknown> {
   try {
     if (activeSession === null) return { unavailable: true };

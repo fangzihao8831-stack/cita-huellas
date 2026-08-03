@@ -1,6 +1,10 @@
 import { lookup } from "node:dns/promises";
 
-import { Server } from "proxy-chain";
+import {
+  anonymizeProxy as anonymizeProxyChain,
+  closeAnonymizedProxy as closeAnonymizedProxyChain,
+  Server,
+} from "proxy-chain";
 
 const PROXY_URL_ENVIRONMENT_KEYS = [
   "CITA_PROXY_URL",
@@ -39,11 +43,11 @@ export async function prepareLiveProxyEnvironment(
   } catch {
     throw new Error("LIVE_PROXY_CONFIGURATION_INVALID");
   }
-  if (upstream.protocol !== "socks5:") return prepared(environment);
   try {
     if (
+      !["http:", "https:", "socks5:"].includes(upstream.protocol) ||
       !upstream.hostname ||
-      !isUsableProxyPort(upstream.port) ||
+      (upstream.protocol === "socks5:" && !isUsableProxyPort(upstream.port)) ||
       (upstream.pathname !== "" && upstream.pathname !== "/") ||
       upstream.search ||
       upstream.hash
@@ -57,6 +61,10 @@ export async function prepareLiveProxyEnvironment(
   if (!upstream.username || !upstream.password) {
     throw new Error("LIVE_PROXY_CONFIGURATION_INVALID");
   }
+  if (
+    (dependencies.anonymizeProxy === undefined) !==
+      (dependencies.closeAnonymizedProxy === undefined)
+  ) throw new Error("PROXY_BRIDGE_DEPENDENCIES_INVALID");
 
   let localProxy: string;
   let closeBridge: (() => Promise<void>) | null = null;
@@ -66,6 +74,11 @@ export async function prepareLiveProxyEnvironment(
       closeBridge = async () => {
         await dependencies.closeAnonymizedProxy?.(localProxy, true);
       };
+    } else if (upstream.protocol !== "socks5:") {
+      localProxy = await anonymizeProxyChain(rawProxy);
+      closeBridge = async () => {
+        await closeAnonymizedProxyChain(localProxy, true);
+      };
     } else {
       const bridge = await startLocallyResolvedSocks5Bridge(rawProxy);
       localProxy = bridge.url;
@@ -74,21 +87,35 @@ export async function prepareLiveProxyEnvironment(
     validateLocalProxy(localProxy);
   } catch {
     await closeBridge?.().catch(() => undefined);
-    throw new Error("SOCKS5_BRIDGE_START_FAILED");
+    throw new Error(
+      upstream.protocol === "socks5:"
+        ? "SOCKS5_BRIDGE_START_FAILED"
+        : "PROXY_BRIDGE_START_FAILED",
+    );
   }
 
   for (const key of PROXY_URL_ENVIRONMENT_KEYS) environment[key] = localProxy;
   let closed = false;
+  let closePromise: Promise<void> | null = null;
   return Object.freeze({
     environment,
-    close: async (): Promise<void> => {
-      if (closed) return;
-      closed = true;
-      try {
-        await closeBridge!();
-      } catch {
-        throw new Error("SOCKS5_BRIDGE_CLOSE_FAILED");
-      }
+    close: (): Promise<void> => {
+      if (closed) return Promise.resolve();
+      closePromise ??= (async () => {
+        try {
+          await closeBridge!();
+          closed = true;
+        } catch {
+          throw new Error(
+            upstream.protocol === "socks5:"
+              ? "SOCKS5_BRIDGE_CLOSE_FAILED"
+              : "PROXY_BRIDGE_CLOSE_FAILED",
+          );
+        } finally {
+          if (!closed) closePromise = null;
+        }
+      })();
+      return closePromise;
     },
   });
 }
