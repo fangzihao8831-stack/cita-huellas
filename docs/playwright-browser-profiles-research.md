@@ -1,6 +1,6 @@
-# Playwright 浏览器档案与随机配置调研
+# Playwright 浏览器身份与档案方案调研
 
-更新日期：2026-07-22
+更新日期：2026-08-03
 
 ## 结论
 
@@ -11,7 +11,7 @@ Playwright 本身没有一个 `undetected` 开关。实际问题要拆成两层�
 
 对当前 TypeScript 项目，建议按以下顺序选择：
 
-1. **优先方案：原生 Playwright + 少量一致的档案预设**。档案只在创建时选一次，之后固定；适合兼容性测试，也最容易保持现有“每次运行使用全新空 BrowserContext”的约束。
+1. **当前生产方案：系统安装的 Google Chrome + 每次全新空 Context**。保留本机原生 OS、Chrome 版本、屏幕、DPR、GPU、字体和插件身份，不注入随机档案；只固定业务需要的语言、时区和同一 applicant 的稳定偏好。
 2. **需要 AdsPower 的完整档案能力时：AdsPower Local API + Playwright `connectOverCDP()`**。Playwright 只负责操作，指纹、代理和持久档案由 AdsPower 管理。
 3. **只想减少 Chromium 自动化控制痕迹时：Patchright**。它是 Node.js 的 Playwright 替代包，但并不是 AdsPower 式指纹档案管理器。
 4. **需要浏览器引擎层的 Firefox 指纹生成时：Camoufox**。能力较完整，但 2026 年版本仍标为实验性，官方接口以 Python 为主；TypeScript 接入要经过实验性的远程服务器。
@@ -47,7 +47,7 @@ Playwright 的非持久 BrowserContext 天然互相隔离，而且不会把浏�
 | Patchright | 修补 Chromium/Playwright 的控制痕迹 | 很容易，替换 import | 只支持 Chromium；不是随机指纹管理器；部分 Playwright 行为有差异 | 可做独立实验分支 |
 | Camoufox | Firefox 引擎层指纹和自动生成 | TypeScript 要走远程服务器 | 官方称 2026 新版本实验性；远程服务器也标为实验性 | 暂不作为主生产路径 |
 | Apify fingerprint-suite | 生成相关联的 HTTP/JS 指纹并注入 Context | 容易 | 注入层仍可能出现覆盖痕迹或 Worker/Service Worker 差异 | 适合测试矩阵 |
-| rebrowser-patches | 修补 Playwright/Puppeteer 控制痕迹 | 中等 | 修改 `node_modules`；安装后可能被覆盖；官方 README 最新完整测试的 Playwright 为 1.52.0 | 与本项目 1.58.2 有版本风险 |
+| rebrowser-patches | 修补 Playwright/Puppeteer 控制痕迹 | 中等 | 修改 `node_modules`；安装后可能被覆盖；官方 README 最新完整测试的 Playwright 为 1.52.0 | 与本项目当前锁定的 1.61.1 有版本风险 |
 | playwright-extra + stealth | 注入多组传统 stealth 补丁 | 容易 | npm 主包和 stealth 插件已经约 3 年未发布新版本 | 不作为新项目首选 |
 
 ### AdsPower
@@ -80,9 +80,11 @@ Apify 的套件包括 header generator、fingerprint generator 和 Playwright/Pu
 
 `playwright-extra` 与 `puppeteer-extra-plugin-stealth` 仍可安装，也声明兼容 Chromium Playwright；不过 npm 页面显示两者最新版本约 3 年前发布。把它们当作长期维护的主方案风险较高。来源：[playwright-extra npm](https://www.npmjs.com/package/playwright-extra)、[puppeteer-extra-plugin-stealth npm](https://www.npmjs.com/package/puppeteer-extra-plugin-stealth)。
 
-`rebrowser-patches` 仍提供 Playwright 的 `Runtime.enable` 等补丁，但它会直接修改安装包，重新执行 `npm install` 后可能要再次打补丁；官方 README 标出的最新完整测试版本是 Playwright 1.52.0。来源：[rebrowser-patches](https://github.com/rebrowser/rebrowser-patches)。本仓库当前依赖为 Playwright 1.58.2，因此接入前需要单独做兼容性测试。
+`rebrowser-patches` 仍提供 Playwright 的 `Runtime.enable` 等补丁，但它会直接修改安装包，重新执行 `npm install` 后可能要再次打补丁；官方 README 标出的最新完整测试版本是 Playwright 1.52.0。来源：[rebrowser-patches](https://github.com/rebrowser/rebrowser-patches)。本仓库 `package.json` 的版本范围从 `^1.58.2` 开始，当前 lockfile 锁定为 1.61.1，因此接入前需要单独做兼容性测试。
 
-## “随机配置”应怎样设计
+## 历史候选设计：随机档案
+
+本节保留早期方案，供以后做独立实验时参考。当前生产路径没有采用这些预设；`createNativeLiveBrowserContext()` 会拒绝覆盖 UA、Client Hints、viewport、screen、DPR、mobile 和 touch 等身份字段。
 
 ### 1. 按档案随机一次，而不是每个页面随机
 
@@ -125,9 +127,9 @@ type ProfileSpec = Readonly<{
 - `Accept-Language` 与 `navigator.language(s)` 保持一致。
 - 同一档案在刷新、弹窗、iframe 和重新连接后保持一致。
 
-### 3. 原生 Playwright 的推荐最小配置
+### 3. 未采用的桌面预设示例
 
-对当前 Windows + Chrome 项目，最稳妥的是保留真实 Chrome 的 UA 和硬件属性，只从少量桌面屏幕预设中做有种子的选择：
+下面是早期讨论过的屏幕预设。它适合隔离的兼容性测试，不应进入当前生产 Context：
 
 ```ts
 import type { BrowserContextOptions } from "playwright";
@@ -152,17 +154,18 @@ export function contextOptionsForProfile(index: number): BrowserContextOptions {
 }
 ```
 
-这里刻意不设置 `userAgent`、`Sec-CH-UA`、WebGL、Canvas 或字体。真实 Chrome 自己提供这些值，减少版本和平台矛盾。这个配置是可复现的测试档案，不是完整的反检测浏览器。
+这个示例虽然不设置 `userAgent`、`Sec-CH-UA`、WebGL、Canvas 或字体，但仍会覆盖屏幕、DPR 和移动/触摸字段，因此不符合当前“完全使用宿主机原生身份”的生产决定。
 
 ## 本仓库的具体影响
 
-当前实现已经有两条浏览器路径：
+当前生产实现只有一条身份策略：
 
-- [`src/app/interactive-chrome.ts`](../src/app/interactive-chrome.ts) 创建临时 `user-data-dir`，通过 CDP 接入真实 Chrome，并在关闭时删除目录。
-- [`src/app/production-runtime.ts`](../src/app/production-runtime.ts) 固定使用 `es-ES`、`Europe/Madrid` 和 `1460x840`。
-- [`src/runtime/run-browser-context.ts`](../src/runtime/run-browser-context.ts) 每次都调用 `browser.newContext()`，并拒绝导入 `storageState`，以保持预约运行为空状态。
+- [`src/app/interactive-chrome.ts`](../src/app/interactive-chrome.ts) 启动系统 Google Chrome，创建临时 `user-data-dir`，通过 CDP 接入，并在正常关闭时清理目录。
+- [`src/browser/stable-live-profile.ts`](../src/browser/stable-live-profile.ts) 固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`。
+- [`src/browser/native-live-context.ts`](../src/browser/native-live-context.ts) 创建 Context，并拒绝 UA、Client Hints、screen、viewport、DPR、mobile 和 touch 覆盖。
+- [`src/runtime/run-browser-context.ts`](../src/runtime/run-browser-context.ts) 每次调用 `browser.newContext()`，拒绝导入 `storageState`，并按 applicant ID 稳定选择明暗主题。
 
-临时目录每次变化只代表 Cookie/存储档案是新的；浏览器、宿主 OS、字体、GPU 和多数属性仍相同，所以它不等于随机指纹。
+每次的新 Context 只负责 Cookie、LocalStorage、IndexedDB 和会话隔离。浏览器、宿主 OS、屏幕、DPR、字体、GPU 和插件保持当前电脑的真实值；项目不再把这种隔离称为“随机指纹”。
 
 ### AdsPower 接入时的关键差异
 
@@ -198,17 +201,17 @@ AdsPower 默认 Context 是持久档案，而本项目要求每个预约运行�
 
 Playwright 官方还说明，`connectOverCDP()` 只支持 Chromium，并且连接功能完整度低于 Playwright 自己的 `connect()` 协议。来源：[BrowserType.connectOverCDP](https://playwright.dev/docs/api/class-browsertype#browser-type-connect-over-cdp)。
 
-## 推荐落地顺序
+## 当前已落地的决定
 
-1. 抽出 `ProfileSpec` 和 `BrowserProfileProvider`，不先更换浏览器引擎。
-2. 为 fixture/E2E 测试加入 3–5 个一致的桌面档案预设，以固定 seed 选择。
-3. 加一页本地指纹一致性 fixture，验证 UA/浏览器版本、语言/时区、screen/viewport/DPR、touch/mobile 和跨页面稳定性。
-4. 保留当前生产路径的全新空 BrowserContext；不要把档案随机化和代理切换绑定到重试逻辑。
-5. 如确实需要 AdsPower，新增独立 Provider，并先证明默认 Context 的空状态和清理结果。
-6. Patchright、Camoufox、fingerprint-suite 都放在独立实验分支，与原生 Playwright 做同一套 fixture、功能、清理和回归测试后再决定。
+1. 生产路径使用系统 Google Chrome，不使用随机指纹注入依赖。
+2. 每个 run 创建全新空 BrowserContext，并拒绝 `storageState`。
+3. 使用本机原生 UA、浏览器版本、OS、screen、DPR、GPU、字体和插件。
+4. 固定 `es-ES` 和 `Europe/Madrid`；同一 applicant 只稳定选择明暗主题。
+5. 代理路线轮换不改变浏览器身份策略。
+6. Patchright、Camoufox、AdsPower 和 fingerprint-suite 只允许放在独立实验中，经过相同 fixture、清理和真实流程验证后才能重新评估。
 
 ## 最终建议
 
-对这个仓库，**最实用的第一步不是追求每次随机，而是做“少量、相关联、可复现、运行期间固定”的档案预设**。这能满足浏览器兼容性测试，同时不破坏当前的新 Context、零状态导入和运行隔离设计。
+对这个仓库，当前最简单且最自洽的做法是：**保留真实机器身份，只把每次预约的浏览数据隔离开**。这避免了 UA、Chrome 版本、操作系统、屏幕和硬件字段互相矛盾，也适用于安装在不同用户电脑上的情况。
 
-如果目标就是获得 AdsPower 那种完整的指纹档案管理，直接使用 AdsPower Local API 比在 Playwright 上手写 Canvas/WebGL/字体/Audio 覆盖更合适；接入点应是新的 `BrowserProfileProvider`，并使用 AdsPower 返回的默认 Context，而不是继续调用 `browser.newContext()`。
+如果以后确实要接入 AdsPower 式持久档案，应新增独立 Provider，并先证明默认 Context 的 Cookie、LocalStorage、IndexedDB、Cache 和页面能够完整隔离；不能直接替换当前启动函数后继续假定 `browser.newContext()` 等价于 AdsPower 的持久档案。
