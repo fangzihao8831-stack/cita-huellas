@@ -25,6 +25,7 @@ import {
   bindFreshRunContext,
   type RunBoundBrowserContext,
 } from "../../src/runtime/index.js";
+import { BrowserActionSequence } from "../../src/runtime/browser-action-sequence.js";
 import {
   inspectPdfDocument,
   receiptHasExpectedLocator,
@@ -237,7 +238,14 @@ async function appointmentFlowServer(options: {
             <h1>Información del trámite</h1>
             <p>Lea los requisitos antes de solicitar cita o imprimir su cita.</p>
             <button type="button" onclick="location.href='/clave-trap'">Entrar</button>
-            <p onclick="location.href='/identity'">Presentación sin Cl@ve</p>
+            <form name="info" method="post" action="/identity">
+              <style>#btnEntrar > * { pointer-events: none; }</style>
+              <div id="btnEntrar" class="mf-button__secondary"
+                onclick="document.forms.info.submit()">
+                <p class="mf-paragraph-header pint">Presentación sin Cl@ve</p>
+                <p>A continuación puedes acceder sin el uso de cl@ve.</p>
+              </div>
+            </form>
           </main>
         `);
         return;
@@ -348,6 +356,20 @@ function navigator(
     pollIntervalMs: 10,
     maxTransitions: 8,
     maxNoProgressPolls: 20,
+    ...(overrides.actionSequence === undefined &&
+        overrides.actionDelayMs === undefined &&
+        overrides.actionSleep === undefined
+      ? {
+          actionSequence: new BrowserActionSequence({
+            delayMs: 0,
+            typingDelayMs: 0,
+            typingJitterMs: 0,
+            clickDelayMs: 0,
+            clickJitterMs: 0,
+            random: () => 0,
+          }),
+        }
+      : {}),
     ...overrides,
   });
 }
@@ -494,7 +516,10 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
 
       expect(proof.state).toBe(PageState.OPTIONS);
       expect(delays.length).toBeGreaterThanOrEqual(4);
-      expect(new Set(delays)).toEqual(new Set([1_000]));
+      expect(delays).toContain(1_000);
+      expect(delays.every((delay) =>
+        delay === 1_000 || (delay >= 4 && delay <= 14)
+      )).toBe(true);
 
       const delaysAfterNavigation = delays.length;
       const lookup = await liveNavigator.queryAuthoritativeFromOptions(input);
@@ -1201,7 +1226,7 @@ describe("LiveAppointmentNavigator bounds and binding", { timeout: 15_000 }, () 
     try {
       const result = await navigator(`${server.origin}/entry`, {
         deadlineMs: 8_000,
-        transitionDwellMs: 300,
+        transitionDwellMs: 1_000,
         pollIntervalMs: 5,
         maxNoProgressPolls: 2,
       }).navigateToOptions({
@@ -1537,10 +1562,9 @@ describe("receipt browser fetch", () => {
       });
 
       expect(receipt).toEqual(pdf);
-      // Chrome's built-in PDF viewer does not expose response.body(). The
-      // observed same-origin GET is replayed as a browser download so the
-      // stream can be size-limited while it is read.
-      expect(pdfRequests).toBe(2);
+      // The browser's first download/viewer stream is consumed directly; no
+      // hidden DOM click or duplicate GET is needed.
+      expect(pdfRequests).toBe(1);
       expect(page.context().pages()).toEqual([page]);
     } finally {
       await session.close();
@@ -1824,7 +1848,7 @@ describe("receipt browser fetch", () => {
     }
   });
 
-  it("rejects an inline PDF URL when its required second GET changes content", async () => {
+  it("keeps the first inline PDF response without issuing a second GET", async () => {
     const pdf = await receiptPdf("FIXTURE-LOCATOR-1");
     let pdfRequests = 0;
     const server = await localServer((request, response) => {
@@ -1855,8 +1879,8 @@ describe("receipt browser fetch", () => {
         bookingCase: record,
         runId: "run-browser-fixture",
         locator: "FIXTURE-LOCATOR-1",
-      })).rejects.toMatchObject({ code: "RECEIPT_FORMAT_INVALID" });
-      expect(pdfRequests).toBe(2);
+      })).resolves.toEqual(pdf);
+      expect(pdfRequests).toBe(1);
     } finally {
       await session.close();
       await server.close();

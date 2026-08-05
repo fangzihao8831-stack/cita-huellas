@@ -16,6 +16,17 @@ export const DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS = Object.freeze(
 export const DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS: BrowserContextOptions =
   Object.freeze(createStableLiveBrowserContextOptions());
 
+export const LIVE_WEBRTC_IP_ISOLATION_ARGUMENT =
+  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+
+function liveBrowserArguments(...additional: string[]): string[] {
+  return [...new Set([
+    ...(DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS.args ?? []),
+    LIVE_WEBRTC_IP_ISOLATION_ARGUMENT,
+    ...additional,
+  ])];
+}
+
 export function resolveLiveBrowserLaunchOptions(
   environment: NodeJS.ProcessEnv = process.env,
 ): LaunchOptions {
@@ -26,17 +37,17 @@ export function resolveLiveBrowserLaunchOptions(
     }
     return {
       ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
-      args: [
-        ...(DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS.args ?? []),
-        "--no-proxy-server",
-      ],
+      args: liveBrowserArguments("--no-proxy-server"),
     };
   }
   if (!rawProxy) {
     if (environment.CITA_REQUIRE_PROXY === "1") {
       throw new Error("LIVE_PROXY_REQUIRED");
     }
-    return { ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS };
+    return {
+      ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
+      args: liveBrowserArguments(),
+    };
   }
 
   try {
@@ -59,6 +70,7 @@ export function resolveLiveBrowserLaunchOptions(
         };
     return {
       ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
+      args: liveBrowserArguments(),
       proxy: {
         server: `${proxy.protocol}//${proxy.host}`,
         ...credentials,

@@ -93,6 +93,18 @@ describe("inferCapabilities", () => {
     expect(JSON.stringify(result)).not.toContain("secret-payload");
   });
 
+  it("recognizes a HUECO appointment button as an available slot", () => {
+    const result = inferCapabilities(surface({
+      path: "/icpplustieb/acofertarcita",
+      bodyText: "Por favor, valida el CAPTCHA para poder continuar",
+      interactiveTexts: ["LIBRE"],
+      controls: [{ tag: "a", id: "HUECO17", visible: true }],
+    }));
+
+    expect(hasCapability(result, "slotList")).toBe(true);
+    expect(hasCapability(result, "interactionGate")).toBe(true);
+  });
+
   it("detects a rejected-request block page without storing its support id", () => {
     const supportId = "987654321012345678";
     const result = inferCapabilities(surface({

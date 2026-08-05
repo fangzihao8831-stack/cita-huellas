@@ -47,8 +47,6 @@ import {
 import type { PageChangeObserver } from "../observability/index.js";
 import {
   BrowserActionSequence,
-  LIVE_BROWSER_CLICK_DELAY_MS,
-  type BrowserActionKind,
   type BrowserActionSleep,
   type RunBoundBrowserContext,
 } from "../runtime/index.js";
@@ -222,6 +220,7 @@ const INFORMATION_CONTINUE: SemanticControlSpec = {
 };
 
 const ACCESS_WITHOUT_CERTIFICATE: SemanticControlSpec = {
+  ids: ["btnEntrar"],
   texts: [
     "Presentación sin Cl@ve",
     "Presentación sin Clave",
@@ -460,36 +459,28 @@ async function findProcedureOffice(page: Page): Promise<Locator | null> {
     ]);
 }
 
-type PerformBrowserAction = <T>(
-  action: () => Promise<T>,
-  kind: BrowserActionKind,
-  target?: Locator,
-) => Promise<T>;
-
 async function prepareProcedureSelection(
   page: Page,
   bookingCase: BookingCase,
   waitMs: number,
-  perform: PerformBrowserAction,
+  actions: BrowserActionSequence,
   randomOfficeIndex: RandomIndex | undefined,
 ): Promise<Locator | null> {
   const office = await findProcedureOffice(page);
   if (office) {
-    await perform(
-      () => bookingCase.acceptableOffices.length === 0
-        ? selectAnyOfficeOrRandomUsableOption(office, randomOfficeIndex)
-        : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
-      "select",
-      office,
-    );
+    await (bookingCase.acceptableOffices.length === 0
+      ? selectAnyOfficeOrRandomUsableOption(office, randomOfficeIndex, actions)
+      : selectOptionBySemanticTarget(
+          office,
+          bookingCase.acceptableOffices,
+          false,
+          actions,
+        ));
   }
   return resolveDependentProcedureSelection(page, bookingCase, {
     waitMs,
-    selectOption: (select, targets) => perform(
-      () => selectOptionBySemanticTarget(select, targets),
-      "select",
-      select,
-    ),
+    selectOption: (select, targets) =>
+      selectOptionBySemanticTarget(select, targets, false, actions),
   });
 }
 
@@ -863,12 +854,9 @@ export class LiveAppointmentNavigator {
     const timeout = boundTimeout(budget, this.#transitionDwellMs);
     const [response] = await Promise.all([
       page.waitForNavigation({ waitUntil: "domcontentloaded", timeout }),
-      budget.actions.performAt(
-        page,
-        submit,
-        () => submit.click({ timeout: boundTimeout(budget, this.#transitionDwellMs), delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-        "click",
-      ),
+      budget.actions.click(page, submit, {
+        timeout: boundTimeout(budget, this.#transitionDwellMs),
+      }),
     ]);
     const destination = new URL(page.url());
     if (destination.origin !== this.#procedureEntryUrl.origin) {
@@ -924,38 +912,29 @@ export class LiveAppointmentNavigator {
   ): Promise<void> {
     const timeout = boundTimeout(budget, this.#transitionDwellMs);
     const state = observation.state;
-    const perform: PerformBrowserAction = (action, kind, target) =>
-      target === undefined
-        ? budget.actions.perform(page, action, kind)
-        : budget.actions.performAt(
-            page,
-            target,
-            action,
-            kind as Exclude<BrowserActionKind, "goto" | "custom">,
-          );
     switch (state) {
       case PageState.PROVINCE: {
         const province = await requireSemanticControl(page, PROVINCE, "province");
-        await perform(
-          () => selectOptionBySemanticTarget(
-            province,
-            [bookingCase.provincePreference],
-          ),
-          "select",
+        await selectOptionBySemanticTarget(
           province,
+          [bookingCase.provincePreference],
+          false,
+          budget.actions,
         );
         const office = await findProcedureOffice(page);
         if (office) {
-          await perform(
-            () => bookingCase.acceptableOffices.length === 0
-              ? selectAnyOfficeOrRandomUsableOption(
-                  office,
-                  this.#randomOfficeIndex,
-                )
-              : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
-            "select",
-            office,
-          );
+          await (bookingCase.acceptableOffices.length === 0
+            ? selectAnyOfficeOrRandomUsableOption(
+                office,
+                this.#randomOfficeIndex,
+                budget.actions,
+              )
+            : selectOptionBySemanticTarget(
+                office,
+                bookingCase.acceptableOffices,
+                false,
+                budget.actions,
+              ));
         }
         const procedure = await resolveDependentProcedureSelection(
           page,
@@ -967,22 +946,20 @@ export class LiveAppointmentNavigator {
               hasCapability(observation.capabilities, "subProcedure")
                 ? Math.min(3_000, requireRemaining(budget))
                 : 0,
-            selectOption: (select, targets) => perform(
-              () => selectOptionBySemanticTarget(select, targets),
-              "select",
-              select,
-            ),
+            selectOption: (select, targets) =>
+              selectOptionBySemanticTarget(
+                select,
+                targets,
+                false,
+                budget.actions,
+              ),
           },
         );
         if (procedure) {
           await this.#beforeProcedureSubmit?.(page, procedure);
         }
         const accept = await requireSemanticControl(page, ACCEPT, "province continue");
-        await perform(
-          () => accept.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-          "click",
-          accept,
-        );
+        await budget.actions.click(page, accept, { timeout });
         if (office) budget.officeSelectionSubmitted = true;
         return;
       }
@@ -991,17 +968,13 @@ export class LiveAppointmentNavigator {
           page,
           bookingCase,
           Math.min(3_000, requireRemaining(budget)),
-          perform,
+          budget.actions,
           this.#randomOfficeIndex,
         );
         if (!procedure) throw new LiveNavigationError("PROCEDURE_UNAVAILABLE");
         await this.#beforeProcedureSubmit?.(page, procedure);
         const accept = await requireSemanticControl(page, ACCEPT, "procedure continue");
-        await perform(
-          () => accept.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-          "click",
-          accept,
-        );
+        await budget.actions.click(page, accept, { timeout });
         return;
       }
       case PageState.OFFICE: {
@@ -1014,37 +987,37 @@ export class LiveAppointmentNavigator {
         if (recoveringFromEmptyOffice && budget.officeSelectionSubmitted) {
           throw new LiveNavigationError("NO_SLOTS");
         }
-        await perform(
-          () => bookingCase.acceptableOffices.length === 0
-            ? selectAnyOfficeOrRandomUsableOption(
-                office,
-                this.#randomOfficeIndex,
-              )
-            : selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
-          "select",
-          office,
-        );
+        await (bookingCase.acceptableOffices.length === 0
+          ? selectAnyOfficeOrRandomUsableOption(
+              office,
+              this.#randomOfficeIndex,
+              budget.actions,
+            )
+          : selectOptionBySemanticTarget(
+              office,
+              bookingCase.acceptableOffices,
+              false,
+              budget.actions,
+            ));
         const procedure = await resolveDependentProcedureSelection(
           page,
           bookingCase,
           {
             waitMs: Math.min(3_000, requireRemaining(budget)),
-            selectOption: (select, targets) => perform(
-              () => selectOptionBySemanticTarget(select, targets),
-              "select",
-              select,
-            ),
+            selectOption: (select, targets) =>
+              selectOptionBySemanticTarget(
+                select,
+                targets,
+                false,
+                budget.actions,
+              ),
           },
         );
         if (procedure) {
           await this.#beforeProcedureSubmit?.(page, procedure);
         }
         const accept = await requireSemanticControl(page, ACCEPT, "office continue");
-        await perform(
-          () => accept.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-          "click",
-          accept,
-        );
+        await budget.actions.click(page, accept, { timeout });
         budget.officeSelectionSubmitted = true;
         return;
       }
@@ -1058,11 +1031,7 @@ export class LiveAppointmentNavigator {
           "information continue",
           timeout,
         );
-        await perform(
-          () => control.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-          "click",
-          control,
-        );
+        await budget.actions.click(page, control, { timeout });
         return;
       }
       case PageState.ACCESS_BRANCH: {
@@ -1071,23 +1040,17 @@ export class LiveAppointmentNavigator {
           ACCESS_WITHOUT_CERTIFICATE,
           "access without certificate",
         );
-        await perform(
-          () => access.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-          "click",
-          access,
-        );
+        await budget.actions.click(page, access, { timeout });
         return;
       }
       case PageState.IDENTITY: {
         const documentType = await findSemanticControl(page, DOCUMENT_TYPE);
         if (documentType) {
-          await perform(
-            () => selectOptionBySemanticTarget(
-              documentType,
-              [bookingCase.documentType],
-            ),
-            "select",
+          await selectOptionBySemanticTarget(
             documentType,
+            [bookingCase.documentType],
+            false,
+            budget.actions,
           );
         }
         const documentNumber = await waitForSemanticControl(
@@ -1116,22 +1079,15 @@ export class LiveAppointmentNavigator {
         );
         const nationality = await findSemanticControl(page, NATIONALITY);
         if (nationality) {
-          await perform(
-            () => selectOptionBySemanticTarget(
-                nationality,
-                [bookingCase.nationality],
-                bookingCase.nationality.trim().length === 0,
-              ),
-            "select",
+          await selectOptionBySemanticTarget(
             nationality,
+            [bookingCase.nationality],
+            bookingCase.nationality.trim().length === 0,
+            budget.actions,
           );
         }
         const accept = await requireSemanticControl(page, ACCEPT, "identity continue");
-        await perform(
-          () => accept.click({ timeout, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-          "click",
-          accept,
-        );
+        await budget.actions.click(page, accept, { timeout });
         return;
       }
       default:
@@ -1158,15 +1114,9 @@ export class LiveAppointmentNavigator {
       throw new LiveNavigationError("UNSAFE_OPTIONS_ACTION");
     }
     const before = await this.#observe(page);
-    await budget.actions.performAt(
-      page,
-      control,
-      () => control.click({
-        timeout: boundTimeout(budget, this.#transitionDwellMs),
-        delay: LIVE_BROWSER_CLICK_DELAY_MS,
-      }),
-      "click",
-    );
+    await budget.actions.click(page, control, {
+      timeout: boundTimeout(budget, this.#transitionDwellMs),
+    });
     const startedAt = budget.now();
     let previous = before.fingerprint;
     let noProgress = 0;
@@ -1545,11 +1495,12 @@ export class LiveAppointmentNavigator {
       const mediaType = safeReceiptMediaType(response.headers()["content-type"]);
       if (mediaType === "application/pdf") {
         return await this.#downloadObservedPdf(
-          confirmationPage,
+          popup,
           response,
           origin,
           maxBytes,
           locator,
+          opened.download,
         );
       }
       if (mediaType !== "text/html") {
@@ -1682,11 +1633,24 @@ export class LiveAppointmentNavigator {
   ): Promise<{
     readonly popup: Page;
     readonly responses: Response[];
+    readonly download: Promise<Download>;
     readonly captureFailure: Promise<LiveNavigationError>;
     readonly dispose: () => Promise<void>;
   }> {
     const context = confirmationPage.context();
     const responses: Response[] = [];
+    let resolveDownload!: (download: Download) => void;
+    const download = new Promise<Download>((resolve) => {
+      resolveDownload = resolve;
+    });
+    const downloadPages = new Set<Page>();
+    const onDownload = (candidate: Download): void => resolveDownload(candidate);
+    const watchDownloads = (candidate: Page): void => {
+      if (downloadPages.has(candidate)) return;
+      downloadPages.add(candidate);
+      candidate.on("download", onDownload);
+    };
+    watchDownloads(confirmationPage);
     let resolveCaptureFailure!: (error: LiveNavigationError) => void;
     const captureFailure = new Promise<LiveNavigationError>((resolve) => {
       resolveCaptureFailure = resolve;
@@ -1734,6 +1698,7 @@ export class LiveAppointmentNavigator {
     };
     const acceptContextPage = (candidate: Page): void => {
       if (settled || candidate === confirmationPage) return;
+      watchDownloads(candidate);
       void candidate.opener().then((opener) => {
         if (opener === confirmationPage) acceptPopup(candidate);
       }).catch(() => undefined);
@@ -1747,19 +1712,14 @@ export class LiveAppointmentNavigator {
     };
     const dispose = async (): Promise<void> => {
       disposePageListeners();
+      for (const candidate of downloadPages) candidate.off("download", onDownload);
       context.off("response", onResponse);
       await context.unroute("**/*", onRoute).catch(() => undefined);
     };
     try {
-      await this.#actions.performAt(
-        confirmationPage,
-        control,
-        () => control.click({
-          timeout: this.#transitionDwellMs,
-          delay: LIVE_BROWSER_CLICK_DELAY_MS,
-        }),
-        "click",
-      );
+      await this.#actions.click(confirmationPage, control, {
+        timeout: this.#transitionDwellMs,
+      });
       let timer: NodeJS.Timeout | undefined;
       try {
         const timeout = new Promise<Page>((_resolve, reject) => {
@@ -1773,6 +1733,7 @@ export class LiveAppointmentNavigator {
         return {
           popup,
           responses,
+          download,
           captureFailure,
           dispose,
         };
@@ -1846,6 +1807,7 @@ export class LiveAppointmentNavigator {
     origin: string,
     maxBytes: number,
     locator: string,
+    initialDownload?: Promise<Download>,
   ): Promise<Buffer> {
     this.#assertReceiptOrigin(response.url(), origin);
     if (
@@ -1860,38 +1822,69 @@ export class LiveAppointmentNavigator {
     if (declaredLength !== undefined && declaredLength > maxBytes) {
       throw new LiveNavigationError("RECEIPT_OVERSIZE");
     }
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      const download = page.waitForEvent("download", {
-        timeout: this.#transitionDwellMs,
-      });
-      await page.evaluate((href) => {
-        const anchor = document.createElement("a");
-        anchor.href = href;
-        anchor.download = "receipt.pdf";
-        anchor.hidden = true;
-        document.body.append(anchor);
-        anchor.click();
-        anchor.remove();
-      }, response.url());
-      const timeout = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new LiveNavigationError("RECEIPT_FETCH_FAILED")),
-          this.#transitionDwellMs,
-        );
-      });
+    const source = await this.#waitForPdfDownloadSource(page, initialDownload);
+    if ("download" in source) {
       return await this.#readReceiptDownload(
-        await Promise.race([download, timeout]),
+        source.download,
         origin,
         maxBytes,
         locator,
       );
-    } catch (error) {
-      if (error instanceof LiveNavigationError) throw error;
-      throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
     }
+    const download = page.waitForEvent("download", {
+      timeout: this.#transitionDwellMs,
+    });
+    await this.#actions.click(page, source.control, {
+      timeout: this.#transitionDwellMs,
+    });
+    return await this.#readReceiptDownload(
+      await download,
+      origin,
+      maxBytes,
+      locator,
+    );
+  }
+
+  async #waitForPdfDownloadSource(
+    page: Page,
+    initialDownload: Promise<Download> | undefined,
+  ): Promise<
+    | { readonly download: Download }
+    | { readonly control: Locator }
+  > {
+    const deadline = performance.now() + this.#transitionDwellMs;
+    const viewerControl = (async (): Promise<{ readonly control: Locator }> => {
+      do {
+        const candidates: Locator[] = [];
+        for (const frame of page.frames()) {
+          if (!frame.url().startsWith("chrome-extension://")) continue;
+          const control = frame.locator("#save");
+          if (
+            await control.count().catch(() => 0) === 1 &&
+            await control.isVisible().catch(() => false) &&
+            await control.isEnabled().catch(() => false)
+          ) {
+            candidates.push(control);
+          }
+        }
+        if (candidates.length > 1) {
+          throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
+        }
+        if (candidates.length === 1) return { control: candidates[0]! };
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          throw new LiveNavigationError("RECEIPT_FETCH_FAILED");
+        }
+        await page.waitForTimeout(Math.min(50, remaining));
+      } while (true);
+    })();
+    const sources: Array<Promise<
+      { readonly download: Download } | { readonly control: Locator }
+    >> = [viewerControl];
+    if (initialDownload !== undefined) {
+      sources.push(initialDownload.then((download) => ({ download })));
+    }
+    return await Promise.race(sources);
   }
 
   async #clickForReceiptAsset(
@@ -1955,15 +1948,9 @@ export class LiveAppointmentNavigator {
     popup.on("download", onDownload);
     context.on("response", onResponse);
     try {
-      await this.#actions.performAt(
-        popup,
-        control,
-        () => control.click({
-          timeout: this.#transitionDwellMs,
-          delay: LIVE_BROWSER_CLICK_DELAY_MS,
-        }),
-        "click",
-      );
+      await this.#actions.click(popup, control, {
+        timeout: this.#transitionDwellMs,
+      });
       const timeout = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(
           () => reject(new LiveNavigationError("RECEIPT_FETCH_FAILED")),

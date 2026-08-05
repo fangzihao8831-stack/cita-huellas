@@ -8,6 +8,10 @@ import {
   reloadVerificationChallenge,
   verification,
 } from "../../src/interaction/verification.js";
+import {
+  CapabilityExtractor,
+  hasCapability,
+} from "../../src/recognition/index.js";
 
 const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -440,6 +444,85 @@ test("clicks Siguiente and confirms the selected slot with Sí", async ({
   await expect(page.locator("#review")).toBeVisible();
 });
 
+test("submits the earliest matching HUECO table slot after CAPTCHA entry", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <form id="appointment">
+      <input id="txtIdCita" name="txtIdCita" type="hidden" value="">
+      <input id="captcha" name="txtCaptcha" value="c5bbh">
+      <table id="VistaMapa_Datatable">
+        <thead>
+          <tr>
+            <th></th>
+            <th class="colFecha0">05/10/2026</th>
+            <th class="colFecha1">06/10/2026</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th>09:00</th>
+            <td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td>
+            <td class="colFecha1"><a id="HUECO2" role="button" href="#">LIBRE</a></td>
+          </tr>
+          <tr>
+            <th>09:07</th>
+            <td class="colFecha0">OCUPADO</td>
+            <td class="colFecha1"><a id="HUECO3" role="button" href="#">LIBRE</a></td>
+          </tr>
+        </tbody>
+      </table>
+    </form>
+    <section id="review" hidden>Revisión de la cita</section>
+    <script>
+      window.selectedSlot = null;
+      for (const slot of document.querySelectorAll('a[id^="HUECO"]')) {
+        slot.addEventListener("click", (event) => {
+          event.preventDefault();
+          window.selectedSlot = slot.id;
+          document.querySelector("#txtIdCita").value = slot.id;
+          document.querySelector("#appointment").hidden = true;
+          document.querySelector("#review").hidden = false;
+        });
+      }
+    </script>
+  `);
+
+  await advanceAfterVerification(page, {
+    timeoutMs: 2_000,
+    acceptableDates: ["2026-10-06"],
+    acceptableTimeRanges: [{ start: "09:00", end: "09:10" }],
+  });
+
+  expect(await page.evaluate(
+    () => (window as unknown as { selectedSlot: string | null }).selectedSlot,
+  )).toBe("HUECO2");
+  await expect(page.locator("#txtIdCita")).toHaveValue("HUECO2");
+  await expect(page.locator("#review")).toBeVisible();
+});
+
+test("extracts HUECO links from the live appointment surface as slots", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <p>Por favor, valida el CAPTCHA para poder continuar</p>
+      <input id="captcha" name="txtCaptcha">
+      <table id="VistaMapa_Datatable">
+        <tbody><tr><th>09:00</th><td class="colFecha0">
+          <a id="HUECO17" role="button" href="#">LIBRE</a>
+        </td></tr></tbody>
+      </table>
+    </main>
+  `);
+
+  const capabilities = await new CapabilityExtractor().extract(page);
+
+  expect(hasCapability(capabilities, "slotList")).toBe(true);
+  expect(capabilities.evidence.slotList).toContain("control:hueco-slot");
+  expect(hasCapability(capabilities, "interactionGate")).toBe(true);
+});
+
 test("accepts a native reservation confirmation and reaches a generic review page", async ({
   page,
 }) => {
@@ -462,7 +545,7 @@ test("accepts a native reservation confirmation and reaches a generic review pag
     </script>
   `);
 
-  await advanceAfterVerification(page, { timeoutMs: 500 });
+  await advanceAfterVerification(page, { timeoutMs: 2_000 });
 
   await expect(page.getByText("Debes confirmar los datos de la cita asignada"))
     .toBeVisible();

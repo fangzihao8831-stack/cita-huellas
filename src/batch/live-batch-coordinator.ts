@@ -423,7 +423,6 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
 function routeDisposition(outcome: BatchAttemptOutcome): LiveNetworkRouteDisposition {
   if (
     outcome === "CONFIRMED" ||
-    outcome === "PAGE_REJECTED" ||
     outcome === "ACTION_REQUIRED" ||
     outcome === "EXISTING_APPOINTMENT" ||
     outcome === "STOPPED_AT_CHECKPOINT"

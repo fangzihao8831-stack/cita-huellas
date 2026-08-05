@@ -84,6 +84,10 @@ import {
   DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
   launchHeadedChrome,
 } from "./live-browser.js";
+import {
+  keepLiveBrowserOpen,
+  latestLiveBrowserRetention,
+} from "./live-browser-retention.js";
 
 export interface ApplicantAttemptExecutionInput {
   readonly applicant: LocalApplicant;
@@ -297,6 +301,7 @@ async function executeLiveApplicantAttempt(
   let dispatcher: InMemoryFinalSubmitDispatcher | null = null;
   let abortBeforeSubmit: (() => void) | null = null;
   let preparedProxy: PreparedLiveProxyEnvironment | null = null;
+  let pageChangeObserver: JsonlPageChangeMonitor | null = null;
   try {
     preparedProxy = await prepareLiveProxyEnvironment(
       input.route.environment(input.environment),
@@ -323,10 +328,14 @@ async function executeLiveApplicantAttempt(
       targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS,
       targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
     });
-    const pageChangeObserver = new JsonlPageChangeMonitor({
-      outputDirectory: resolve(input.workspaceRoot, "reports", "page-changes"),
+    pageChangeObserver = new JsonlPageChangeMonitor({
+      outputDirectory: resolve(input.workspaceRoot, "reports", "run-timelines"),
       caseId: input.bookingCase.caseId,
       runId: input.runId,
+    });
+    pageChangeObserver.start(page, {
+      routeId: input.route.id,
+      routeKind: input.route.kind,
     });
     const navigator = new LiveAppointmentNavigator({
       publicEntryUrl,
@@ -341,7 +350,9 @@ async function executeLiveApplicantAttempt(
       bookingCase: input.bookingCase,
       runId: input.runId,
     });
-    if (input.signal?.aborted) return stoppedResult();
+    if (input.signal?.aborted) {
+      return await recordTimelineResult(pageChangeObserver, stoppedResult());
+    }
 
     dispatcher = new InMemoryFinalSubmitDispatcher(
       { caseId: input.bookingCase.caseId, runId: input.runId },
@@ -381,6 +392,8 @@ async function executeLiveApplicantAttempt(
       durability: inMemoryDurability(collector, input.clock),
       verification: (observedPage, recovery) => runVerification({
         page: observedPage,
+        actions,
+        slotPreferences: input.bookingCase,
         recovery,
         storage: verificationStorage,
         ...(input.verificationModelEvalDir === undefined
@@ -400,14 +413,16 @@ async function executeLiveApplicantAttempt(
       maxStateDwellMs: 30_000,
       maxNoProgress: 3,
     });
-    if (adapterResult.outcome !== RunOutcome.CONFIRMED) return adapterResult;
+    if (adapterResult.outcome !== RunOutcome.CONFIRMED) {
+      return await recordTimelineResult(pageChangeObserver, adapterResult);
+    }
     const confirmation = dispatcher.confirmation?.confirmation;
     if (confirmation === undefined) {
-      return result(
+      return await recordTimelineResult(pageChangeObserver, result(
         RunOutcome.UNKNOWN_COMMIT_RESULT,
         PageState.RECEIPT,
         "CONFIRMATION_NOT_CAPTURED",
-      );
+      ));
     }
     const pdfRoot = resolve(input.workspaceRoot, "output", "pdf");
     await publishApplicantConfirmationBestEffort({
@@ -420,17 +435,39 @@ async function executeLiveApplicantAttempt(
       exporter: new VerifiedPdfExporter(pdfRoot),
       ...notificationFor(input.environment, pdfRoot),
     }, input.verificationLog);
-    return adapterResult;
+    return await recordTimelineResult(pageChangeObserver, adapterResult);
   } catch (error) {
-    return executionFailure(error);
+    await pageChangeObserver?.recordFailure(error);
+    return await recordTimelineResult(pageChangeObserver, executionFailure(error));
   } finally {
     if (abortBeforeSubmit !== null) {
       input.signal?.removeEventListener("abort", abortBeforeSubmit);
     }
     collector?.dispose();
-    await session?.close().catch(() => undefined);
-    await browser?.close().catch(() => undefined);
-    await preparedProxy?.close().catch(() => undefined);
+    await pageChangeObserver?.close().catch(() => undefined);
+    if (
+      keepLiveBrowserOpen(input.environment) &&
+      session !== null &&
+      browser !== null
+    ) {
+      const retainedSession = session;
+      const retainedBrowser = browser;
+      const retainedProxy = preparedProxy;
+      session = null;
+      browser = null;
+      preparedProxy = null;
+      await latestLiveBrowserRetention.retain({
+        close: async () => {
+          await retainedSession.close().catch(() => undefined);
+          await retainedBrowser.close().catch(() => undefined);
+          await retainedProxy?.close().catch(() => undefined);
+        },
+      });
+    } else {
+      await session?.close().catch(() => undefined);
+      await browser?.close().catch(() => undefined);
+      await preparedProxy?.close().catch(() => undefined);
+    }
   }
 }
 
@@ -566,6 +603,11 @@ function inMemoryDurability(
 
 async function runVerification(input: {
   readonly page: Page;
+  readonly actions: BrowserActionSequence;
+  readonly slotPreferences: Pick<
+    BookingCase,
+    "acceptableDates" | "acceptableTimeRanges"
+  >;
   readonly recovery: VerificationReloadRecovery;
   readonly storage: VerificationStorage;
   readonly modelEvalDir?: string;
@@ -603,6 +645,7 @@ async function runVerification(input: {
         captured = null;
         let stillOnVerificationPage = true;
         await reloadVerificationChallenge(input.page, {
+          actionSequence: input.actions,
           afterReload: async () => {
             stillOnVerificationPage = await input.recovery.restoreAppointmentSelection();
           },
@@ -610,13 +653,31 @@ async function runVerification(input: {
         if (!stillOnVerificationPage) return;
         continue;
       }
-      await fillVerificationAnswer(input.page, recognition);
-      await advanceAfterVerification(input.page);
+      await fillVerificationAnswer(input.page, recognition, {
+        actionSequence: input.actions,
+      });
+      await advanceAfterVerification(input.page, {
+        actionSequence: input.actions,
+        acceptableDates: input.slotPreferences.acceptableDates,
+        acceptableTimeRanges: input.slotPreferences.acceptableTimeRanges,
+      });
       return;
     }
   } finally {
     discardVerification(captured);
   }
+}
+
+async function recordTimelineResult(
+  monitor: JsonlPageChangeMonitor | null,
+  value: AdapterRunResult,
+): Promise<AdapterRunResult> {
+  await monitor?.recordOutcome({
+    outcome: value.outcome,
+    state: value.finalState,
+    reason: value.reason ?? "NONE",
+  });
+  return value;
 }
 
 function executionFailure(error: unknown): AdapterRunResult {

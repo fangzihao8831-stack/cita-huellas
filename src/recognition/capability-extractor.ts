@@ -69,6 +69,7 @@ const PUBLIC_PATH_SEGMENTS = new Set([
   "accitar",
   "acverformulario",
   "acofertarcita",
+  "muestramensajestramite",
 ]);
 
 export function templatePagePath(rawPath: string): string {
@@ -207,6 +208,13 @@ export function inferCapabilities(surface: PageSurface): PageCapabilities {
     if (/\b(fecha|hora|horario|cita disponible)\b/.test(text)) {
       result = add(result, "slotList", "control:slot-control");
     }
+    if (
+      control.visible !== false &&
+      (control.tag === "a" || control.tag === "button") &&
+      /^hueco\d+$/i.test(control.id ?? "")
+    ) {
+      result = add(result, "slotList", "control:hueco-slot");
+    }
   }
 
   const normalizedOptions = normalizeText(surface.selectOptions.join("\n"));
@@ -338,7 +346,7 @@ export class CapabilityExtractor {
       );
       const controls = Array.from(
         document.querySelectorAll(
-          "input:not([type=hidden]), select, button, textarea, a#descargarCodigo",
+          'input:not([type=hidden]), select, button, textarea, a#descargarCodigo, a[id^="HUECO" i]',
         ),
       ).map((element) => ({
         tag: element.tagName.toLowerCase(),

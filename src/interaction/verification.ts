@@ -1,5 +1,7 @@
 import type { Dialog, Locator, Page } from "playwright";
 
+import { BrowserActionSequence } from "../runtime/browser-action-sequence.js";
+
 type VerificationSource =
   | "IMAGE"
   | "CANVAS"
@@ -53,10 +55,12 @@ export interface VerificationFillResult {
 
 export interface VerificationFillOptions {
   readonly inputTimeoutMs?: number;
+  readonly actionSequence?: BrowserActionSequence;
 }
 
 export interface VerificationReloadOptions {
   readonly timeoutMs?: number;
+  readonly actionSequence?: BrowserActionSequence;
   /** Invoked after the refreshed page has had its booking controls restored. */
   readonly afterReload?: () => Promise<void> | void;
 }
@@ -75,6 +79,12 @@ interface AppointmentSelectionSnapshot {
 
 export interface VerificationAdvanceOptions {
   readonly timeoutMs?: number;
+  readonly actionSequence?: BrowserActionSequence;
+  readonly acceptableDates?: readonly string[];
+  readonly acceptableTimeRanges?: readonly {
+    readonly start: string;
+    readonly end: string;
+  }[];
 }
 
 interface VerificationCandidate {
@@ -177,8 +187,15 @@ export async function fillVerificationAnswer(
   }
 
   try {
-    await target.locator.fill(decision.answer);
+    await verificationActions(options.actionSequence).fill(
+      page,
+      target.locator,
+      decision.answer,
+    );
   } catch {
+    if (await target.locator.inputValue().catch(() => null) === "") {
+      throw new VerificationWorkflowError("VERIFICATION_CLEARED_AFTER_FILL");
+    }
     throw new VerificationWorkflowError("VERIFICATION_FILL_FAILED");
   }
 
@@ -220,6 +237,7 @@ export async function reloadVerificationChallenge(
   options: VerificationReloadOptions = {},
 ): Promise<void> {
   const timeoutMs = nonNegativeInteger(options.timeoutMs ?? 5_000, "timeoutMs");
+  const actions = verificationActions(options.actionSequence);
   const appointmentSelections = await captureAppointmentSelections(page)
     .catch(() => []);
   const imageSelector = 'img[alt="captcha" i]';
@@ -236,7 +254,7 @@ export async function reloadVerificationChallenge(
   }
 
   try {
-    await reload.click();
+    await actions.click(page, reload, { timeout: timeoutMs });
     await page.waitForFunction(
       ({ selector, previous }) => {
         const element = document.querySelector(selector);
@@ -249,7 +267,12 @@ export async function reloadVerificationChallenge(
       { selector: imageSelector, previous: previousSource },
       { timeout: timeoutMs },
     );
-    await restoreAppointmentSelections(page, appointmentSelections, timeoutMs);
+    await restoreAppointmentSelections(
+      page,
+      appointmentSelections,
+      timeoutMs,
+      actions,
+    );
     await options.afterReload?.();
   } catch {
     throw new VerificationWorkflowError("VERIFICATION_RELOAD_FAILED");
@@ -365,6 +388,7 @@ async function restoreAppointmentSelections(
   page: Page,
   snapshots: readonly AppointmentSelectionSnapshot[],
   timeoutMs: number,
+  actions: BrowserActionSequence,
 ): Promise<void> {
   if (snapshots.length === 0) return;
   const deadlineAt = Date.now() + timeoutMs;
@@ -377,21 +401,27 @@ async function restoreAppointmentSelections(
     if (control === null) continue;
     try {
       if (snapshot.kind === "SELECT") {
-        const hasValue = await control.evaluate((element, value) =>
-          element instanceof HTMLSelectElement &&
-          Array.from(element.options).some((option) =>
-            !option.disabled && option.value === value
-          ), snapshot.value);
-        if (hasValue) await control.selectOption(snapshot.value);
-        else if (snapshot.label !== "") {
-          await control.selectOption({ label: snapshot.label });
-        }
+        const option = await control.evaluate((element, candidate) => {
+          if (!(element instanceof HTMLSelectElement)) return null;
+          const match = Array.from(element.options).find((item) =>
+            !item.disabled &&
+            (item.value === candidate.value ||
+              item.textContent?.replace(/\s+/g, " ").trim() === candidate.label)
+          );
+          return match === undefined
+            ? null
+            : {
+                index: match.index,
+                value: match.value,
+                label: match.textContent?.replace(/\s+/g, " ").trim() ?? "",
+              };
+        }, snapshot);
+        if (option !== null) await actions.selectOption(page, control, option);
       } else if (snapshot.kind === "RADIO") {
-        if (!(await control.isChecked())) await control.check();
+        await actions.check(page, control);
       } else if (await control.isEditable()) {
-        await control.fill(snapshot.value);
+        await actions.fill(page, control, snapshot.value);
       }
-      await page.waitForTimeout(25);
     } catch {
       // A refresh can replace an expired option. Leave it for the normal
       // appointment-state handler to choose a current valid option.
@@ -438,17 +468,17 @@ export async function advanceAfterVerification(
   options: VerificationAdvanceOptions = {},
 ): Promise<void> {
   const timeoutMs = nonNegativeInteger(options.timeoutMs ?? 5_000, "timeoutMs");
+  const actions = verificationActions(options.actionSequence);
   const next = page.locator([
     "#btnSiguiente",
     'input[type="submit"][value="Siguiente" i]',
     'input[type="button"][value="Siguiente" i]',
     'button:has-text("Siguiente")',
   ].join(",")).first();
-  if (
-    await next.count() === 0 ||
-    !(await next.isVisible().catch(() => false)) ||
-    !(await next.isEnabled().catch(() => false))
-  ) {
+  const trigger = await visibleEnabled(next)
+    ? next
+    : await findEarliestHuecoSlot(page, options);
+  if (trigger === null) {
     throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
   }
 
@@ -461,17 +491,18 @@ export async function advanceAfterVerification(
       dialog.type() === "confirm" &&
       isReservationConfirmation(dialog.message())
     ) {
-      dialogResolution = dialog.accept().catch(() => {
+      dialogResolution = actions.acceptDialog(page, dialog).catch(() => {
         unexpectedDialog = true;
       });
       return;
     }
     unexpectedDialog = true;
-    dialogResolution = dialog.dismiss().catch(() => undefined);
+    dialogResolution = actions.dismissDialog(page, dialog)
+      .catch(() => undefined);
   };
   page.on("dialog", onDialog);
   try {
-    await next.click();
+    await actions.click(page, trigger, { timeout: timeoutMs });
     const deadlineAt = Date.now() + timeoutMs;
     do {
       if (dialogResolution !== null) await dialogResolution;
@@ -479,11 +510,11 @@ export async function advanceAfterVerification(
       if (!domConfirmationClicked) {
         const yes = await findVisibleSlotConfirmation(page);
         if (yes !== null) {
-          await yes.click();
+          await actions.click(page, yes, { timeout: timeoutMs });
           domConfirmationClicked = true;
         }
       }
-      if (await verificationAdvanceObserved(page, next, initialUrl)) return;
+      if (await verificationAdvanceObserved(page, trigger, initialUrl)) return;
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) break;
       await page.waitForTimeout(Math.min(50, remainingMs));
@@ -501,6 +532,107 @@ export async function advanceAfterVerification(
   }
 
   throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+}
+
+async function visibleEnabled(locator: Locator): Promise<boolean> {
+  return await locator.count() > 0 &&
+    await locator.isVisible().catch(() => false) &&
+    await locator.isEnabled().catch(() => false);
+}
+
+async function findEarliestHuecoSlot(
+  page: Page,
+  options: Pick<
+    VerificationAdvanceOptions,
+    "acceptableDates" | "acceptableTimeRanges"
+  >,
+): Promise<Locator | null> {
+  const candidates = page.locator('[id^="HUECO" i][role="button"]');
+  const acceptableDates = options.acceptableDates ?? [];
+  const acceptableTimeRanges = options.acceptableTimeRanges ?? [];
+  let firstMatching: Locator | null = null;
+  let earliest: { readonly locator: Locator; readonly key: string } | null = null;
+  for (let index = 0; index < await candidates.count(); index += 1) {
+    const candidate = candidates.nth(index);
+    if (!(await visibleEnabled(candidate))) continue;
+    const description = await huecoSlotDescription(candidate);
+    if (
+      !appointmentSlotMatches(
+        description,
+        acceptableDates,
+        acceptableTimeRanges,
+      )
+    ) continue;
+    firstMatching ??= candidate;
+    if (
+      description.date !== null &&
+      description.time !== null
+    ) {
+      const key = `${description.date}T${description.time}`;
+      if (earliest === null || key < earliest.key) {
+        earliest = { locator: candidate, key };
+      }
+    }
+  }
+  return earliest?.locator ?? firstMatching;
+}
+
+async function huecoSlotDescription(
+  slot: Locator,
+): Promise<{ readonly date: string | null; readonly time: string | null }> {
+  const cell = slot.locator("xpath=ancestor::td[1]");
+  const row = slot.locator("xpath=ancestor::tr[1]");
+  const table = slot.locator("xpath=ancestor::table[1]");
+  const className = (await cell.getAttribute("class") ?? "")
+    .split(/\s+/)
+    .find((value) => /^colFecha\d+$/i.test(value));
+  const dateText = className === undefined
+    ? ""
+    : await table.locator(`th.${className}`).first().innerText().catch(() => "");
+  const timeText = await row.locator("th").first().innerText().catch(() => "");
+  return {
+    date: appointmentSlotDate(dateText),
+    time: appointmentSlotTime(timeText),
+  };
+}
+
+function appointmentSlotMatches(
+  slot: { readonly date: string | null; readonly time: string | null },
+  acceptableDates: readonly string[],
+  acceptableTimeRanges: readonly {
+    readonly start: string;
+    readonly end: string;
+  }[],
+): boolean {
+  const dateMatches = acceptableDates.length === 0 ||
+    slot.date !== null && acceptableDates.includes(slot.date);
+  const timeMatches = acceptableTimeRanges.length === 0 ||
+    slot.time !== null && acceptableTimeRanges.some(
+      ({ start, end }) => slot.time! >= start && slot.time! < end,
+    );
+  return dateMatches && timeMatches;
+}
+
+function appointmentSlotDate(value: string): string | null {
+  const european = value.match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
+  if (european === null) return null;
+  const day = Number.parseInt(european[1]!, 10);
+  const month = Number.parseInt(european[2]!, 10);
+  const year = Number.parseInt(european[3]!, 10);
+  const candidate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    candidate.getUTCFullYear() !== year ||
+    candidate.getUTCMonth() !== month - 1 ||
+    candidate.getUTCDate() !== day
+  ) return null;
+  return `${year.toString().padStart(4, "0")}-${month.toString().padStart(2, "0")}-${day.toString().padStart(2, "0")}`;
+}
+
+function appointmentSlotTime(value: string): string | null {
+  const match = value.match(/([01]?\d|2[0-3]):([0-5]\d)/);
+  return match === null
+    ? null
+    : `${match[1]!.padStart(2, "0")}:${match[2]}`;
 }
 
 async function findVisibleSlotConfirmation(page: Page): Promise<Locator | null> {
@@ -896,6 +1028,20 @@ function nonNegativeInteger(value: number, field: string): number {
     throw new TypeError(`${field} must be a non-negative safe integer`);
   }
   return value;
+}
+
+function verificationActions(
+  configured: BrowserActionSequence | undefined,
+): BrowserActionSequence {
+  return configured ?? new BrowserActionSequence({
+    delayMs: 0,
+    typingDelayMs: 45,
+    typingJitterMs: 85,
+    clickDelayMs: 55,
+    clickJitterMs: 105,
+    dialogDelayMs: 40,
+    dialogJitterMs: 60,
+  });
 }
 
 function positiveInteger(value: number, field: string): number {

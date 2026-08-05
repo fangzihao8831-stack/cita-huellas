@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -44,6 +44,7 @@ export async function launchInteractiveChrome(
   let child: ChildProcess | null = null;
 
   try {
+    await preparePrivateChromeProfile(profile);
     child = spawn(executable, [
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${profile}`,
@@ -86,6 +87,20 @@ function interactiveStartArguments(value: string | undefined): readonly string[]
     url.hash
   ) throw new Error("LIVE_CHROME_INITIAL_URL_INVALID");
   return [url.href];
+}
+
+/** Applies privacy preferences only to the disposable profile for this run. */
+export async function preparePrivateChromeProfile(profile: string): Promise<void> {
+  assertTemporaryProfile(profile);
+  const directory = resolve(profile, "Default");
+  await mkdir(directory, { recursive: true });
+  await writeFile(resolve(directory, "Preferences"), JSON.stringify({
+    webrtc: {
+      ip_handling_policy: "disable_non_proxied_udp",
+      multiple_routes_enabled: false,
+      nonproxied_udp_enabled: false,
+    },
+  }), "utf8");
 }
 
 export function resolveInteractiveChromeProxyArgument(

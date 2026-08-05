@@ -38,8 +38,6 @@ import type {
 } from "./types.js";
 import {
   BrowserActionSequence,
-  LIVE_BROWSER_CLICK_DELAY_MS,
-  type BrowserActionKind,
 } from "../runtime/index.js";
 
 const PROVINCE: SemanticControlSpec = {
@@ -184,6 +182,7 @@ const CONFIRMED_CONTINUE: SemanticControlSpec = {
   texts: ["Continuar", "Justificante", "Descargar justificante"],
 };
 const ACCESS_WITHOUT_CLAVE: SemanticControlSpec = {
+  ids: ["btnEntrar"],
   texts: [
     "Presentación sin Cl@ve",
     "Presentación sin Clave",
@@ -261,22 +260,13 @@ class TomaActionHandler implements VerifiedPageHandler {
   }
 }
 
-type PerformBrowserAction = <T>(
-  action: () => Promise<T>,
-  kind: BrowserActionKind,
-  target?: Locator,
-) => Promise<T>;
-
 async function click(
-  perform: PerformBrowserAction,
+  actions: BrowserActionSequence,
+  page: Page,
   locator: Locator,
   marker: string,
 ): Promise<HandlerResult> {
-  await perform(
-    () => locator.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-    "click",
-    locator,
-  );
+  await actions.click(page, locator);
   return { changed: true, marker };
 }
 
@@ -325,12 +315,12 @@ async function findProcedureOffice(page: Page): Promise<Locator | null> {
 async function selectProcedureOfficeIfPresent(
   page: Page,
   bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
-  perform: PerformBrowserAction,
+  actions: BrowserActionSequence,
   randomOfficeIndex: TomaDeHuellasHandlerDependencies["randomOfficeIndex"],
 ): Promise<boolean> {
   const office = await findProcedureOffice(page);
   if (!office) return false;
-  await selectOffice(office, bookingCase, perform, true, randomOfficeIndex);
+  await selectOffice(office, bookingCase, actions, true, randomOfficeIndex);
   return true;
 }
 
@@ -338,39 +328,33 @@ async function selectDependentProcedure(
   page: Page,
   bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
   waitMs: number,
-  perform: PerformBrowserAction,
+  actions: BrowserActionSequence,
 ): Promise<Locator | null> {
   return resolveDependentProcedureSelection(page, bookingCase, {
     waitMs,
-    selectOption: (select, targets) => perform(
-      () => selectOptionBySemanticTarget(select, targets),
-      "select",
-      select,
-    ),
+    selectOption: (select, targets) =>
+      selectOptionBySemanticTarget(select, targets, false, actions),
   });
 }
 
 async function selectOffice(
   office: Locator,
   bookingCase: TomaDeHuellasHandlerDependencies["bookingCase"],
-  perform: PerformBrowserAction,
+  actions: BrowserActionSequence,
   allowRandomConcreteFallback = false,
   randomOfficeIndex: TomaDeHuellasHandlerDependencies["randomOfficeIndex"] = undefined,
 ): Promise<void> {
   if (bookingCase.acceptableOffices.length === 0) {
-    await perform(
-      () => allowRandomConcreteFallback
-        ? selectAnyOfficeOrRandomUsableOption(office, randomOfficeIndex)
-        : selectAnyOfficeOption(office),
-      "select",
-      office,
-    );
+    await (allowRandomConcreteFallback
+      ? selectAnyOfficeOrRandomUsableOption(office, randomOfficeIndex, actions)
+      : selectAnyOfficeOption(office, actions));
     return;
   }
-  await perform(
-    () => selectOptionBySemanticTarget(office, bookingCase.acceptableOffices),
-    "select",
+  await selectOptionBySemanticTarget(
     office,
+    bookingCase.acceptableOffices,
+    false,
+    actions,
   );
 }
 
@@ -385,15 +369,6 @@ export function createTomaDeHuellasHandlers(
       ? {}
       : { sleep: dependencies.actionSleep }),
   });
-  const perform: PerformBrowserAction = (action, kind, target) =>
-    target === undefined
-      ? actions.perform(page, action, kind)
-      : actions.performAt(
-          page,
-          target,
-          action,
-          kind as Exclude<BrowserActionKind, "goto" | "custom">,
-        );
   const definitions: HandlerDefinition[] = [
     {
       state: PageState.PROVINCE,
@@ -409,13 +384,11 @@ export function createTomaDeHuellasHandlers(
       },
       execute: async () => {
         const province = await requireSemanticControl(page, PROVINCE, "province");
-        await perform(
-          () => selectOptionBySemanticTarget(
-              province,
-              [bookingCase.provincePreference],
-            ),
-          "select",
+        await selectOptionBySemanticTarget(
           province,
+          [bookingCase.provincePreference],
+          false,
+          actions,
         );
 
         // The live entry page can be a composite form. Fill its optional
@@ -423,7 +396,7 @@ export function createTomaDeHuellasHandlers(
         const officeSelected = await selectProcedureOfficeIfPresent(
           page,
           bookingCase,
-          perform,
+          actions,
           dependencies.randomOfficeIndex,
         );
         const hasProcedureGroup =
@@ -432,10 +405,11 @@ export function createTomaDeHuellasHandlers(
           page,
           bookingCase,
           officeSelected || hasProcedureGroup ? 3_000 : 0,
-          perform,
+          actions,
         );
         return click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(page, ACCEPT, "entry submit"),
           "entry-selection-complete",
         );
@@ -457,7 +431,7 @@ export function createTomaDeHuellasHandlers(
         const officeSelected = await selectProcedureOfficeIfPresent(
           page,
           bookingCase,
-          perform,
+          actions,
           dependencies.randomOfficeIndex,
         );
         const hasProcedureGroup =
@@ -466,11 +440,12 @@ export function createTomaDeHuellasHandlers(
           page,
           bookingCase,
           officeSelected || hasProcedureGroup ? 3_000 : 0,
-          perform,
+          actions,
         );
         if (!procedure) throw new Error("required control not found: procedure");
         return click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(page, ACCEPT, "procedure submit"),
           "procedure-selected",
         );
@@ -496,7 +471,7 @@ export function createTomaDeHuellasHandlers(
           "information continue",
           3_000,
         );
-        return click(perform, control, "information-accepted");
+        return click(actions, page, control, "information-accepted");
       },
       postStates: [
         PageState.ACCESS_BRANCH,
@@ -511,7 +486,8 @@ export function createTomaDeHuellasHandlers(
       precondition: async () => canResolveControls(page, [ACCESS_WITHOUT_CLAVE]),
       execute: async () =>
         click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(
             page,
             ACCESS_WITHOUT_CLAVE,
@@ -529,14 +505,11 @@ export function createTomaDeHuellasHandlers(
       execute: async () => {
         const documentType = await findSemanticControl(page, DOCUMENT_TYPE);
         if (documentType) {
-          await perform(
-            () => selectOptionBySemanticTarget(
-                documentType,
-                [bookingCase.documentType],
-                false,
-              ),
-            "select",
+          await selectOptionBySemanticTarget(
             documentType,
+            [bookingCase.documentType],
+            false,
+            actions,
           );
         }
         const documentNumber = await requireSemanticControl(
@@ -557,18 +530,16 @@ export function createTomaDeHuellasHandlers(
         );
         const nationality = await findSemanticControl(page, NATIONALITY);
         if (nationality) {
-          await perform(
-            () => selectOptionBySemanticTarget(
-                nationality,
-                [bookingCase.nationality],
-                bookingCase.nationality.trim().length === 0,
-              ),
-            "select",
+          await selectOptionBySemanticTarget(
             nationality,
+            [bookingCase.nationality],
+            bookingCase.nationality.trim().length === 0,
+            actions,
           );
         }
         return click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(page, ACCEPT, "identity submit"),
           "identity-entered",
         );
@@ -591,7 +562,8 @@ export function createTomaDeHuellasHandlers(
         const recovery =
           bookingCase.appointmentIntent === AppointmentIntent.RECOVER_EXISTING;
         return click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(
             page,
             recovery ? CONSULT_APPOINTMENT : REQUEST_APPOINTMENT,
@@ -616,12 +588,13 @@ export function createTomaDeHuellasHandlers(
         await selectOffice(
           office,
           bookingCase,
-          perform,
+          actions,
           true,
           dependencies.randomOfficeIndex,
         );
         return click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(page, NEXT, "office continue"),
           "office-selected",
         );
@@ -643,7 +616,8 @@ export function createTomaDeHuellasHandlers(
         const phone = await requireSemanticControl(page, PHONE, "phone");
         await actions.fill(page, phone, bookingCase.phone);
         return click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(page, NEXT, "contact continue"),
           "contact-entered",
         );
@@ -660,29 +634,19 @@ export function createTomaDeHuellasHandlers(
           page.getByRole("radio"),
           bookingCase,
         );
-        await perform(
-          async () => {
-            if (!(await slot.isChecked())) {
-              await slot.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS });
-            }
-            if (!(await slot.isChecked())) {
-              throw new Error("radio input did not commit the intended choice");
-            }
-          },
-          "check",
-          slot,
-        );
+        await actions.check(page, slot);
         // Deliberately retain only a constant run-local marker, never a live
         // slot value/token that could be replayed by another run.
         dependencies.selectedSlot.remember("selected-in-this-run");
         await click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(page, NEXT, "slot continue"),
           "slot-selected",
         );
         const confirmation = await waitForSlotConfirmation(page);
         if (confirmation) {
-          await click(perform, confirmation, "slot-reservation-confirmed");
+          await click(actions, page, confirmation, "slot-reservation-confirmed");
         }
         return { changed: true, marker: "slot-selected" };
       },
@@ -706,18 +670,7 @@ export function createTomaDeHuellasHandlers(
           throw new Error("RECOVER_EXISTING must never execute review submit");
         }
         for (const agreement of await requiredReviewAgreements(page)) {
-          await perform(
-            async () => {
-              if (!(await agreement.isChecked())) {
-                await agreement.check();
-              }
-              if (!(await agreement.isChecked())) {
-                throw new Error("review agreement checkbox was not checked");
-              }
-            },
-            "check",
-            agreement,
-          );
+          await actions.check(page, agreement);
         }
         const submit = await requireSemanticControl(
           page,
@@ -727,11 +680,7 @@ export function createTomaDeHuellasHandlers(
         await dependencies.finalSubmitDispatcher.dispatch({
           bookingCaseId: bookingCase.caseId,
           operation: bookingCase.appointmentIntent,
-          perform: async () => perform(
-            () => submit.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-            "click",
-            submit,
-          ),
+          perform: async () => actions.click(page, submit),
         });
         return { changed: true, marker: "final-submit-dispatched" };
       },
@@ -743,7 +692,8 @@ export function createTomaDeHuellasHandlers(
       precondition: async () => canResolveControls(page, [CONFIRMED_CONTINUE]),
       execute: async () =>
         click(
-          perform,
+          actions,
+          page,
           await requireSemanticControl(
             page,
             CONFIRMED_CONTINUE,
@@ -819,9 +769,18 @@ async function reviewAgreementIsRequired(checkbox: Locator): Promise<boolean> {
       requiredContainer !== null ||
       /\brequired\b|\bobligatori[oa]\b/.test(description)
     ) return true;
-    if (/\b(recibir|newsletter|publicidad|marketing|comunicaciones?)\b/.test(description)) {
+    if (/\b(newsletter|publicidad|marketing|promocion(?:es)?)\b/.test(description)) {
       return false;
     }
+    if (
+      /\bno\s+(?:deseo|autorizo|acepto|quiero|consiento)\b/.test(description) ||
+      /\b(rechaz[oa]|incorrect[oa]s?)\b/.test(description)
+    ) return false;
+    if (
+      /\b(correo|email)\b/.test(description) &&
+      /\b(cita|datos?)\b/.test(description)
+    ) return true;
+    if (/\b(recibir|comunicaciones?)\b/.test(description)) return false;
     return /\b(estoy\s+conforme|confirmo|declaro)\b/.test(description) &&
       /\b(datos?|informacion|cita|pantalla|correct[oa]s?)\b/.test(description);
   });

@@ -4,11 +4,13 @@ import { resolve } from "node:path";
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { PageState } from "../../src/domain/index.js";
+import { AppointmentIntent, PageState } from "../../src/domain/index.js";
+import { createTomaDeHuellasHandlers } from "../../src/handlers/index.js";
 import { CapabilityExtractor } from "../../src/recognition/capability-extractor.js";
 import { hasCapability } from "../../src/recognition/capabilities.js";
 import { PageRecognizer } from "../../src/recognition/page-recognizer.js";
 import { JsonlPageChangeMonitor } from "../../src/observability/index.js";
+import type { FinalSubmitCommand } from "../../src/runtime/index.js";
 
 const fixtureRoot = resolve(process.cwd(), "fixtures");
 
@@ -90,6 +92,84 @@ test("Asturias sanitized fixture follows the complete success state sequence", a
   expect(await recognize(page)).toBe(PageState.RECEIPT);
 });
 
+test("review handler confirms appointment data and appointment email but leaves marketing off", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <h1>Debes confirmar los datos de la cita asignada</h1>
+      <label>
+        <input id="confirmData" type="checkbox">
+        Estoy conforme con los datos de la cita mostrados en pantalla.
+      </label>
+      <label>
+        <input id="appointmentEmail" type="checkbox">
+        Deseo recibir comunicaciones por correo electrÃ³nico con los datos de mi cita.
+      </label>
+      <label>
+        <input id="appointmentEmailAlternate" type="checkbox">
+        Autorizo el envÃ­o por email de los datos de mi cita.
+      </label>
+      <label>
+        <input id="marketing" type="checkbox">
+        Deseo recibir comunicaciones de marketing y publicidad.
+      </label>
+      <label>
+        <input id="declineAppointmentEmail" type="checkbox">
+        No deseo recibir por correo electrÃ³nico los datos de mi cita.
+      </label>
+      <button id="btnConfirmar" type="button">Confirmar cita</button>
+      <p id="result"></p>
+    </main>
+    <script>
+      document.querySelector("#btnConfirmar").addEventListener("click", () => {
+        const ready = document.querySelector("#confirmData").checked &&
+          document.querySelector("#appointmentEmail").checked &&
+          document.querySelector("#appointmentEmailAlternate").checked;
+        document.querySelector("#result").textContent = ready ? "submitted" : "missing";
+      });
+    </script>
+  `);
+
+  const capabilities = await new CapabilityExtractor().extract(page);
+  const context = {
+    state: PageState.REVIEW,
+    capabilities,
+    procedure: "POLICÃA â€“ TOMA DE HUELLAS",
+  };
+  let dispatches = 0;
+  const handler = createTomaDeHuellasHandlers({
+    page,
+    bookingCase: {
+      caseId: "case-review",
+      procedure: context.procedure,
+      appointmentIntent: AppointmentIntent.CREATE_NEW,
+    } as never,
+    runId: "run-review",
+    selectedSlot: { remember: () => undefined },
+    finalSubmitDispatcher: {
+      binding: { caseId: "case-review", runId: "run-review" },
+      dispatch: async <T>(command: FinalSubmitCommand<T>) => {
+        dispatches += 1;
+        return command.perform();
+      },
+    },
+    actionDelayMs: 0,
+  }).find(({ id }) => id === "toma-de-huellas:review");
+
+  expect(handler).toBeDefined();
+  expect(await handler!.verifyPrecondition(context)).toBe(true);
+  await handler!.execute(context);
+
+  await expect(page.locator("#confirmData")).toBeChecked();
+  await expect(page.locator("#appointmentEmail")).toBeChecked();
+  await expect(page.locator("#appointmentEmailAlternate")).toBeChecked();
+  await expect(page.locator("#marketing")).not.toBeChecked();
+  await expect(page.locator("#declineAppointmentEmail")).not.toBeChecked();
+  await expect(page.locator("#result")).toHaveText("submitted");
+  expect(dispatches).toBe(1);
+});
+
 test("Barcelona sanitized fixture is recognized as NO_SLOTS", async ({ page }) => {
   await serveFixtures(page);
   await page.goto("http://fixture.local/barcelona/no-slots.html");
@@ -113,6 +193,7 @@ test("page change monitor records value-free structural differences", async ({ p
       caseId: "fixture-case",
       runId: "fixture-run",
     });
+    monitor.start(page, { routeId: "PROXY_1", routeKind: "PROXY" });
     await page.goto("http://fixture.local/asturias/01-province.html");
     const before = await new CapabilityExtractor().extract(page);
     await monitor.observe({
@@ -132,14 +213,46 @@ test("page change monitor records value-free structural differences", async ({ p
       page,
       capabilities: after,
     });
+    await monitor.recordOutcome({
+      outcome: "RETRYABLE",
+      state: PageState.PROCEDURE,
+      reason: "RATE_LIMITED",
+    });
+    const testFailure = new Error("TARGET_TIMEOUT") as Error & { code: string };
+    testFailure.code = "TARGET_TIMEOUT";
+    await monitor.recordFailure(testFailure);
+    await monitor.close();
 
     const files = await readdir(directory);
-    expect(files).toHaveLength(1);
-    const report = await readFile(resolve(directory, files[0]!), "utf8");
+    const timeline = files.find((name) => name.endsWith(".jsonl"));
+    expect(timeline).toBeDefined();
+    const report = await readFile(resolve(directory, timeline!), "utf8");
     const records = report.trim().split("\n").map((line) => JSON.parse(line));
-    expect(records).toHaveLength(2);
-    expect(records[1].changed).toBe(true);
-    expect(records[1].added.length + records[1].removed.length).toBeGreaterThan(0);
+    const pageStates = records.filter(({ event }) => event === "PAGE_STATE");
+    expect(pageStates).toHaveLength(2);
+    expect(pageStates[1].changed).toBe(true);
+    expect(pageStates[1].added.length + pageStates[1].removed.length)
+      .toBeGreaterThan(0);
+    expect(records.some(({ event }) => event === "REQUEST")).toBe(true);
+    expect(records.some(({ event }) => event === "RESPONSE")).toBe(true);
+    expect(records).toContainEqual(expect.objectContaining({
+      event: "OUTCOME",
+      outcome: "RETRYABLE",
+      state: PageState.PROCEDURE,
+      reason: "RATE_LIMITED",
+    }));
+    expect(records).toContainEqual(expect.objectContaining({
+      event: "ATTEMPT_ERROR",
+      errorName: "Error",
+      errorCode: "TARGET_TIMEOUT",
+      messageHash: expect.stringMatching(/^sha256:/),
+    }));
+    expect(records.at(-1)).toEqual(expect.objectContaining({
+      event: "RUN_FINISHED",
+      observerErrors: 0,
+    }));
+    expect(pageStates.every(({ screenshot }) => typeof screenshot === "string"))
+      .toBe(true);
     expect(report).not.toContain("ASTURIAS");
     expect(report).not.toContain("value");
   } finally {

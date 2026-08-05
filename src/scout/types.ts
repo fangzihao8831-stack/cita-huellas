@@ -1,5 +1,7 @@
 import type { Page } from "playwright";
 
+import type { BrowserActionSequence } from "../runtime/browser-action-sequence.js";
+
 export const PROVINCE_SCOUT_TARGET = "PROVINCE_PROCEDURE_AVAILABILITY" as const;
 export const PROVINCE_SCOUT_PROCEDURE = "TOMA_DE_HUELLAS" as const;
 export const PROVINCE_NAVIGATION_CATEGORIES = [
@@ -116,6 +118,7 @@ export interface InspectProvinceOptions {
   httpStatus?: number | null;
   retryAfterMs?: number;
   monotonicNow?: () => number;
+  actionSequence?: BrowserActionSequence;
 }
 
 type InspectProvince = (
@@ -138,4 +141,5 @@ export interface RunProvinceScoutOptions {
   jitterMs?: number;
   random?: () => number;
   maxProvinces?: number;
+  actionSequence?: BrowserActionSequence;
 }

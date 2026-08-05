@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 
-import type { Locator, Page, Response } from "playwright";
+import type { Dialog, Locator, Page, Response } from "playwright";
 
 import {
   ensureReadOnlyNetworkGuard,
@@ -12,6 +12,14 @@ import {
 import { createMaximizedPage } from "../browser/maximized-page.js";
 import { createNativeLiveBrowserContext } from "../browser/native-live-context.js";
 import { createStableLiveBrowserContextOptions } from "../browser/stable-live-profile.js";
+import {
+  BrowserActionSequence,
+  LIVE_BROWSER_ACTION_DELAY_MS,
+  LIVE_BROWSER_ACTION_JITTER_MS,
+  LIVE_BROWSER_INITIAL_DWELL_MS,
+  LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
+  LIVE_BROWSER_TARGET_SETTLE_MS,
+} from "../runtime/browser-action-sequence.js";
 import { classifyPublicPage, normalizeVisibleText } from "./page-classifier.js";
 import { canonicalPublicProvince } from "./reporter.js";
 import {
@@ -461,6 +469,7 @@ async function inspectProvinceWithoutDialogGuard(
   transitionObserved: () => boolean,
   armProvinceTransition: () => Promise<boolean>,
 ): Promise<ProvinceScoutResult> {
+  const actions = options.actionSequence ?? quickScoutActions();
   const readiness = await waitForProvinceDiscovery(
     page,
     currentHttpStatus,
@@ -544,7 +553,27 @@ async function inspectProvinceWithoutDialogGuard(
   const initialUrl = page.url();
   const initialOrigin = /^https?:/i.test(initialUrl) ? new URL(initialUrl).origin : null;
   try {
-    await select.selectOption({ value: province.value }, { timeout: options.timeoutMs });
+    const option = await select.locator("option").evaluateAll(
+      (elements, expectedValue) => {
+        const match = elements.find((element) =>
+          element instanceof HTMLOptionElement &&
+          !element.disabled &&
+          element.value === expectedValue
+        ) as HTMLOptionElement | undefined;
+        return match === undefined
+          ? null
+          : {
+              index: match.index,
+              value: match.value,
+              label: match.textContent?.replace(/\s+/g, " ").trim() ?? "",
+            };
+      },
+      province.value,
+    );
+    if (option === null) throw new Error("province option not found");
+    await actions.selectOption(page, select, option, {
+      timeout: options.timeoutMs,
+    });
     if (options.settleMs > 0) await page.waitForTimeout(options.settleMs);
   } catch {
     return result(page, province, "PAGE_CHANGED", "PROVINCE_SELECTION_FAILED", currentHttpStatus());
@@ -583,7 +612,7 @@ async function inspectProvinceWithoutDialogGuard(
   }
 
   try {
-    await advance.click({ timeout: options.timeoutMs });
+    await actions.click(page, advance, { timeout: options.timeoutMs });
     await page
       .waitForLoadState("domcontentloaded", { timeout: Math.min(options.timeoutMs, 5_000) })
       .catch(() => undefined);
@@ -633,14 +662,15 @@ export async function inspectProvince(
   province: ProvinceDescriptor,
   options: InspectProvinceOptions,
 ): Promise<ProvinceScoutResult> {
+  const actions = options.actionSequence ?? standaloneScoutActions(page);
   let dialogSeen = false;
   let latestHttpStatus = options.httpStatus === undefined ? 200 : options.httpStatus;
   let latestDocumentResponse: Response | null = null;
   const initialUrl = page.url();
   const guard = await ensureReadOnlyNetworkGuard(page, initialUrl);
-  const onDialog = (dialog: { dismiss: () => Promise<void> }): void => {
+  const onDialog = (dialog: Dialog): void => {
     dialogSeen = true;
-    void dialog.dismiss().catch(() => undefined);
+    void actions.dismissDialog(page, dialog).catch(() => undefined);
   };
   const onResponse = (response: Response): void => {
     if (
@@ -657,7 +687,7 @@ export async function inspectProvince(
     const inspected = await inspectProvinceWithoutDialogGuard(
       page,
       province,
-      options,
+      { ...options, actionSequence: actions },
       () => latestHttpStatus,
       () => dialogSeen || guard.violationReason() !== undefined,
       async () => {
@@ -799,6 +829,38 @@ function interProvinceDelay(
   return Math.min(MAX_TIMER_DELAY_MS, delay + Math.floor(jitter * unit));
 }
 
+function quickScoutActions(): BrowserActionSequence {
+  return new BrowserActionSequence({
+    delayMs: 0,
+    typingDelayMs: 0,
+    typingJitterMs: 0,
+    clickDelayMs: 0,
+    clickJitterMs: 0,
+  });
+}
+
+function standaloneScoutActions(page: Page): BrowserActionSequence {
+  try {
+    const source = new URL(page.url());
+    if (source.protocol !== "http:" && source.protocol !== "https:") {
+      return quickScoutActions();
+    }
+    if (
+      source.protocol === "http:" &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(source.hostname)
+    ) return quickScoutActions();
+  } catch {
+    return quickScoutActions();
+  }
+  return new BrowserActionSequence({
+    delayMs: LIVE_BROWSER_ACTION_DELAY_MS,
+    jitterMs: LIVE_BROWSER_ACTION_JITTER_MS,
+    initialDwellMs: LIVE_BROWSER_INITIAL_DWELL_MS,
+    targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS,
+    targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
+  });
+}
+
 function guardStopReason(
   violation: string,
 ): Extract<ProvinceScoutStatus, "INTERACTION_REQUIRED" | "PAGE_CHANGED"> {
@@ -841,6 +903,24 @@ export async function runProvinceScout(
   );
   const jitterMs = options.jitterMs ?? DEFAULT_JITTER_MS;
   const random = options.random ?? Math.random;
+  const quickActions = delayMs === 0;
+  const actions = options.actionSequence ?? new BrowserActionSequence({
+    delayMs: quickActions ? 0 : LIVE_BROWSER_ACTION_DELAY_MS,
+    jitterMs: quickActions ? 0 : LIVE_BROWSER_ACTION_JITTER_MS,
+    initialDwellMs: quickActions ? 0 : LIVE_BROWSER_INITIAL_DWELL_MS,
+    targetSettleMs: quickActions ? 0 : LIVE_BROWSER_TARGET_SETTLE_MS,
+    targetSettleJitterMs: quickActions
+      ? 0
+      : LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
+    ...(quickActions
+      ? {
+          typingDelayMs: 0,
+          typingJitterMs: 0,
+          clickDelayMs: 0,
+          clickJitterMs: 0,
+        }
+      : {}),
+  });
   const now = options.now ?? (() => new Date());
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   const sleep = options.sleep ?? ((milliseconds) => page.waitForTimeout(milliseconds));
@@ -995,6 +1075,7 @@ export async function runProvinceScout(
       inspected = await inspect(freshPage, province, {
         timeoutMs,
         settleMs,
+        actionSequence: actions,
         httpStatus: provinceEntry.httpStatus,
         monotonicNow,
         ...(provinceEntry.retryAfterMs === undefined

@@ -3,7 +3,7 @@ import { randomInt } from "node:crypto";
 import type { Locator, Page } from "playwright";
 
 import { normalizeText } from "../recognition/index.js";
-import { LIVE_BROWSER_CLICK_DELAY_MS } from "../runtime/index.js";
+import { BrowserActionSequence } from "../runtime/index.js";
 
 type SupportedRole = "button" | "combobox" | "radio" | "textbox";
 
@@ -221,6 +221,7 @@ export async function selectOptionBySemanticTarget(
   select: Locator,
   targets: readonly string[],
   allowFirstNonEmpty = false,
+  actions?: BrowserActionSequence,
 ): Promise<void> {
   const normalizedTargets = targets.map(normalizeText).filter(Boolean);
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -269,7 +270,7 @@ export async function selectOptionBySemanticTarget(
         ? usable[0]
         : undefined;
     if (selected && !(matches.length > 1 && exact.length !== 1)) {
-      await selectNativeOption(select, selected);
+      await commitNativeOption(select, selected, actions);
       return;
     }
     if (matches.length > 1) {
@@ -281,7 +282,10 @@ export async function selectOptionBySemanticTarget(
 }
 
 /** Selects the generic "Cualquier oficina" entry and never a concrete office. */
-export async function selectAnyOfficeOption(select: Locator): Promise<void> {
+export async function selectAnyOfficeOption(
+  select: Locator,
+  actions?: BrowserActionSequence,
+): Promise<void> {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const options = await select.locator("option").evaluateAll((elements) =>
       elements.map((element, index) => {
@@ -298,7 +302,7 @@ export async function selectAnyOfficeOption(select: Locator): Promise<void> {
       !disabled && ANY_OFFICE_LABEL.test(normalizeText(label))
     );
     if (matches.length === 1) {
-      await selectNativeOption(select, matches[0]!);
+      await commitNativeOption(select, matches[0]!, actions);
       return;
     }
     if (matches.length > 1) {
@@ -317,6 +321,7 @@ export async function selectAnyOfficeOption(select: Locator): Promise<void> {
 export async function selectAnyOfficeOrRandomUsableOption(
   select: Locator,
   randomIndex: RandomIndex = (upperExclusive) => randomInt(upperExclusive),
+  actions?: BrowserActionSequence,
 ): Promise<void> {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const options = await select.locator("option").evaluateAll((elements) =>
@@ -337,7 +342,7 @@ export async function selectAnyOfficeOrRandomUsableOption(
       throw new Error("any-office option selection is ambiguous");
     }
     if (anyOffice.length === 1) {
-      await selectNativeOption(select, anyOffice[0]!);
+      await commitNativeOption(select, anyOffice[0]!, actions);
       return;
     }
 
@@ -347,7 +352,7 @@ export async function selectAnyOfficeOrRandomUsableOption(
       if (!Number.isSafeInteger(chosen) || chosen < 0 || chosen >= usable.length) {
         throw new Error("random option index is out of range");
       }
-      await selectNativeOption(select, usable[chosen]!);
+      await commitNativeOption(select, usable[chosen]!, actions);
       return;
     }
     if (attempt < 19) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -375,32 +380,22 @@ function concreteUsableOptions(
 }
 
 /** Uses real pointer/keyboard input so the select change is a trusted UI event. */
-async function selectNativeOption(
+async function commitNativeOption(
   select: Locator,
   option: NativeSelectOption,
+  actions: BrowserActionSequence | undefined,
 ): Promise<void> {
-  await select.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS });
-  await select.press("Home", { delay: 80 });
-  if (option.index <= 20) {
-    for (let index = 0; index < option.index; index += 1) {
-      await select.press("ArrowDown", { delay: 80 });
-    }
-  } else {
-    await select.pressSequentially(option.label, { delay: 60 });
-  }
-  await select.press("Enter", { delay: 80 });
-
-  const selected = await select.locator("option:checked").evaluateAll(
-    (elements) => elements.map((element) => ({
-      index: (element as HTMLOptionElement).index,
-      value: (element as HTMLOptionElement).value,
-    })),
+  await (actions ?? fallbackSemanticActions).selectOption(
+    select.page(),
+    select,
+    option,
   );
-  if (
-    selected.length !== 1 ||
-    selected[0]!.index !== option.index ||
-    selected[0]!.value !== option.value
-  ) {
-    throw new Error("native option selection did not commit the intended option");
-  }
 }
+
+const fallbackSemanticActions = new BrowserActionSequence({
+  delayMs: 0,
+  typingDelayMs: 45,
+  typingJitterMs: 85,
+  clickDelayMs: 55,
+  clickJitterMs: 105,
+});

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   launchInteractiveChrome,
+  preparePrivateChromeProfile,
   resolveInteractiveChromeProxyArgument,
   resolveChromeExecutable,
 } from "../../src/app/interactive-chrome.js";
@@ -28,6 +29,23 @@ describe("interactive Chrome proxy launch", () => {
 });
 
 describe("interactive Chrome executable discovery", () => {
+  it("sets WebRTC IP handling inside each disposable Chrome profile", async () => {
+    const profile = await mkdtemp(join(tmpdir(), "cita-live-chrome-"));
+    try {
+      await preparePrivateChromeProfile(profile);
+      const preferences = JSON.parse(
+        await readFile(join(profile, "Default", "Preferences"), "utf8"),
+      );
+      expect(preferences.webrtc).toEqual({
+        ip_handling_policy: "disable_non_proxied_udp",
+        multiple_routes_enabled: false,
+        nonproxied_udp_enabled: false,
+      });
+    } finally {
+      await rm(profile, { recursive: true, force: true });
+    }
+  });
+
   it("does not leave a temporary profile when startup validation fails", async () => {
     const before = new Set(
       (await readdir(tmpdir())).filter((name) => name.startsWith("cita-live-chrome-")),

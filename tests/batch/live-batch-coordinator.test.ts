@@ -326,6 +326,45 @@ describe("LiveBatchCoordinator", () => {
       });
     expect(peerAborted).toBe(true);
   });
+
+  it("puts a denied route on cooldown and immediately retries through the next route", async () => {
+    const controller = new AbortController();
+    const routePool = new LiveNetworkRoutePool(
+      createLiveNetworkRoutes(["http://proxy-one.test", "http://proxy-two.test"], {
+        includeDirect: false,
+      }),
+      {
+        cooldownMs: 120_000,
+        clock: () => new Date(0),
+        leaseIdFactory: (() => {
+          let sequence = 0;
+          return () => `lease-${++sequence}`;
+        })(),
+      },
+    );
+    const attemptedRoutes: string[] = [];
+
+    await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 60_000,
+      routePool,
+      clock: () => new Date(0),
+      runAttempt: async (_applicant, lease) => {
+        attemptedRoutes.push(lease.route.id);
+        if (attemptedRoutes.length === 1) return { outcome: "PAGE_REJECTED" };
+        controller.abort();
+        return { outcome: "NO_SLOTS" };
+      },
+      disableApplicant: async () => undefined,
+    }).run([{ id: "A" }], controller.signal);
+
+    expect(attemptedRoutes).toEqual(["PROXY_1", "PROXY_2"]);
+    expect(routePool.snapshot()[0]).toMatchObject({
+      id: "PROXY_1",
+      state: "COOLDOWN",
+      failureCount: 1,
+    });
+  });
 });
 
 function pool(count: number): LiveNetworkRoutePool {

@@ -15,7 +15,6 @@ import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,
   LIVE_BROWSER_ACTION_JITTER_MS,
-  LIVE_BROWSER_CLICK_DELAY_MS,
   LIVE_BROWSER_INITIAL_DWELL_MS,
   LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
   LIVE_BROWSER_TARGET_SETTLE_MS,
@@ -238,15 +237,9 @@ export class CancellationPreparer {
       "CANCEL_OPTION_NOT_FOUND",
     );
     try {
-      await this.#actions.performAt(
-        page,
-        cancelOption,
-        () => cancelOption.click({
-          timeout: this.#controlTimeoutMs,
-          delay: LIVE_BROWSER_CLICK_DELAY_MS,
-        }),
-        "click",
-      );
+      await this.#actions.click(page, cancelOption, {
+        timeout: this.#controlTimeoutMs,
+      });
     } catch {
       throw new CancellationPreparationError("CANCEL_FORM_NOT_FOUND");
     }
@@ -286,15 +279,9 @@ export class CancellationPreparer {
       "LOOKUP_CONTROL_NOT_FOUND",
     );
     try {
-      await this.#actions.performAt(
-        page,
-        lookup,
-        () => lookup.click({
-          timeout: this.#controlTimeoutMs,
-          delay: LIVE_BROWSER_CLICK_DELAY_MS,
-        }),
-        "click",
-      );
+      await this.#actions.click(page, lookup, {
+        timeout: this.#controlTimeoutMs,
+      });
     } catch {
       throw new CancellationPreparationError("CANCELLATION_RESULT_NOT_FOUND");
     }
@@ -355,12 +342,9 @@ export class CancellationPreparer {
     );
     if (!(await confirmationCheckbox.isChecked())) {
       try {
-        await this.#actions.performAt(
-          page,
-          confirmationCheckbox,
-          () => confirmationCheckbox.check({ timeout: this.#controlTimeoutMs }),
-          "check",
-        );
+        await this.#actions.check(page, confirmationCheckbox, {
+          timeout: this.#controlTimeoutMs,
+        });
       } catch {
         throw new CancellationPreparationError("CANCELLATION_NOT_CONFIRMED");
       }
@@ -387,7 +371,7 @@ export class CancellationPreparer {
         isNativeCancellationConfirmation(dialog.message())
       ) {
         cancellationDialogAccepted = true;
-        dialogResolution = dialog.accept()
+        dialogResolution = this.#actions.acceptDialog(page, dialog)
           .then(recordFinalCancellation)
           .catch(() => {
             unexpectedDialog = true;
@@ -395,15 +379,14 @@ export class CancellationPreparer {
         return;
       }
       unexpectedDialog = true;
-      dialogResolution = dialog.dismiss().catch(() => undefined);
+      dialogResolution = this.#actions.dismissDialog(page, dialog)
+        .catch(() => undefined);
     };
     page.on("dialog", onDialog);
     try {
-      await this.#actions.performAt(
-        page, finalControl,
-        () => finalControl.click({ timeout: this.#controlTimeoutMs, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-        "click",
-      );
+      await this.#actions.click(page, finalControl, {
+        timeout: this.#controlTimeoutMs,
+      });
       await page.waitForTimeout(this.#verificationDelayMs);
       if (dialogResolution !== null) await dialogResolution;
       if (unexpectedDialog) throw new Error("unexpected cancellation dialog");
@@ -416,11 +399,9 @@ export class CancellationPreparer {
           Math.min(this.#controlTimeoutMs, 2_000),
         );
         if (dialogConfirm) {
-          await this.#actions.performAt(
-            page, dialogConfirm,
-            () => dialogConfirm.click({ timeout: this.#controlTimeoutMs, delay: LIVE_BROWSER_CLICK_DELAY_MS }),
-            "click",
-          );
+          await this.#actions.click(page, dialogConfirm, {
+            timeout: this.#controlTimeoutMs,
+          });
           recordFinalCancellation();
           await page.waitForTimeout(this.#verificationDelayMs);
         } else {
@@ -509,12 +490,7 @@ async function enterControlValue(
     element.tagName.toLocaleLowerCase("en")
   );
   if (tagName === "select") {
-    await actions.performAt(
-      page,
-      control,
-      () => selectOptionBySemanticTarget(control, [value]),
-      "select",
-    );
+    await selectOptionBySemanticTarget(control, [value], false, actions);
     return;
   }
   await actions.fill(page, control, value, { timeout });

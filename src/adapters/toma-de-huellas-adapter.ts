@@ -27,8 +27,7 @@ import {
   type PageCapabilities,
 } from "../recognition/index.js";
 import {
-  LIVE_BROWSER_CLICK_DELAY_MS,
-  type BrowserActionSequence,
+  BrowserActionSequence,
   type BrowserActionSleep,
 } from "../runtime/browser-action-sequence.js";
 import type { FinalSubmitDispatcher } from "../runtime/single-submit-dispatcher.js";
@@ -270,9 +269,7 @@ export class TomaDeHuellasAdapter {
   readonly #bookingCase: BookingCase;
   readonly #dispatcher: FinalSubmitDispatcher;
   readonly #randomOfficeIndex: RandomIndex | undefined;
-  readonly #actionSequence: BrowserActionSequence | undefined;
-  readonly #actionDelayMs: number;
-  readonly #actionSleep: BrowserActionSleep | undefined;
+  readonly #actionSequence: BrowserActionSequence;
   readonly #extractor: CapabilityExtractor;
   readonly #recognizer: PageRecognizer;
   readonly #durability: AdapterDurabilityRuntime | null;
@@ -295,9 +292,11 @@ export class TomaDeHuellasAdapter {
       ? options.finalSubmitDispatcher
       : noSubmitDispatcher(options.finalSubmitDispatcher);
     this.#randomOfficeIndex = options.randomOfficeIndex;
-    this.#actionSequence = options.actionSequence;
-    this.#actionDelayMs = options.actionDelayMs ?? 0;
-    this.#actionSleep = options.actionSleep;
+    this.#actionSequence = options.actionSequence ?? new BrowserActionSequence({
+      delayMs: options.actionDelayMs ?? 0,
+      initialDwellMs: options.actionDelayMs ?? 0,
+      ...(options.actionSleep === undefined ? {} : { sleep: options.actionSleep }),
+    });
     this.#extractor = options.extractor ?? new CapabilityExtractor();
     this.#recognizer = options.recognizer ?? new PageRecognizer();
     this.#durability = options.durability ?? null;
@@ -352,11 +351,7 @@ export class TomaDeHuellasAdapter {
       ...(this.#randomOfficeIndex === undefined
         ? {}
         : { randomOfficeIndex: this.#randomOfficeIndex }),
-      ...(this.#actionSequence === undefined
-        ? {}
-        : { actionSequence: this.#actionSequence }),
-      actionDelayMs: this.#actionDelayMs,
-      ...(this.#actionSleep === undefined ? {} : { actionSleep: this.#actionSleep }),
+      actionSequence: this.#actionSequence,
     });
     const registry = new HandlerRegistry(handlers);
     const verifiedById = new Map<string, VerifiedPageHandler>(
@@ -1038,30 +1033,10 @@ export class TomaDeHuellasAdapter {
       () => findEarliestSlot(radios, this.#bookingCase),
       wallDeadlineAt,
     );
-    const select = async (): Promise<void> => {
-      if (!(await slot.isChecked())) {
-        await slot.click({ delay: LIVE_BROWSER_CLICK_DELAY_MS });
-      }
-      if (!(await slot.isChecked())) {
-        throw new Error("radio input did not commit the intended choice");
-      }
-    };
-    if (this.#actionSequence) {
-      await this.#bounded(
-        () => this.#actionSequence!.performAt(page, slot, select, "check"),
-        wallDeadlineAt,
-      );
-    } else {
-      if (this.#actionDelayMs > 0) {
-        await this.#bounded(
-          () => this.#actionSleep
-            ? this.#actionSleep(page, this.#actionDelayMs)
-            : page.waitForTimeout(this.#actionDelayMs),
-          wallDeadlineAt,
-        );
-      }
-      await this.#bounded(select, wallDeadlineAt);
-    }
+    await this.#bounded(
+      () => this.#actionSequence.check(page, slot),
+      wallDeadlineAt,
+    );
     this.#session.rememberSelectedSlot("selected-in-this-run");
   }
 
