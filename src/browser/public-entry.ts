@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 
-import { chromium } from "playwright";
 import type {
   Browser,
   BrowserContext,
@@ -10,6 +9,8 @@ import type {
   Response,
   WebSocketRoute,
 } from "playwright";
+
+import { stealthChromium } from "./stealth-chromium.js";
 
 import type {
   OpenEntryResult,
@@ -643,9 +644,9 @@ export async function launchScoutChromium(
   options: Omit<LaunchOptions, "channel">,
 ): Promise<Browser> {
   try {
-    return await chromium.launch(options);
+    return await stealthChromium.launch(options);
   } catch {
-    return chromium.launch({ ...options, channel: "chrome" });
+    return stealthChromium.launch({ ...options, channel: "chrome" });
   }
 }
 

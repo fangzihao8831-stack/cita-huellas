@@ -29,6 +29,34 @@ describe("interactive Chrome proxy launch", () => {
 });
 
 describe("interactive Chrome executable discovery", () => {
+  it("applies stealth evasions after attaching Playwright over CDP", async () => {
+    const browser = await launchInteractiveChrome({
+      channel: "chrome",
+      headless: false,
+    });
+    try {
+      const context = await browser.newContext();
+      try {
+        const page = await context.newPage();
+        const identity = await page.evaluate(() => ({
+          webdriver: navigator.webdriver,
+          languages: [...navigator.languages],
+          plugins: navigator.plugins.length,
+        }));
+        expect(identity).toEqual({
+          webdriver: false,
+          languages: ["es-ES", "es"],
+          plugins: expect.any(Number),
+        });
+        expect(identity.plugins).toBeGreaterThan(0);
+      } finally {
+        await context.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
   it("sets WebRTC IP handling inside each disposable Chrome profile", async () => {
     const profile = await mkdtemp(join(tmpdir(), "cita-live-chrome-"));
     try {

@@ -24,7 +24,9 @@
   "dependencies": {
     "pdfjs-dist": "6.1.200",
     "playwright": "^1.58.2",
-    "proxy-chain": "^3.0.0"
+    "playwright-extra": "4.3.6",
+    "proxy-chain": "^3.0.0",
+    "puppeteer-extra-plugin-stealth": "2.11.2"
   },
   "devDependencies": {
     "@playwright/test": "^1.58.2",

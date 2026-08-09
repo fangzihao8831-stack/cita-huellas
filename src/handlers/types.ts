@@ -24,6 +24,7 @@ export interface TomaDeHuellasHandlerDependencies {
   readonly runId: string;
   readonly selectedSlot: SelectedSlotSink;
   readonly finalSubmitDispatcher: FinalSubmitDispatcher;
+  readonly contactPhoneProvider?: () => Promise<string>;
   readonly randomOfficeIndex?: RandomIndex;
   readonly actionSequence?: BrowserActionSequence;
   readonly actionDelayMs?: number;

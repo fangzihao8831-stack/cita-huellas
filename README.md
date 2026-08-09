@@ -1,6 +1,6 @@
 # Cita Huellas Assistant
 
-这是一个在单机上运行的西班牙预约程序。它使用 TypeScript、Playwright、系统安装的 Google Chrome 和本地 OCR，自动处理申请人队列、网页填写、验证码、最终提交、PDF 回执和 Discord 通知。
+这是一个在单机上运行的西班牙预约程序。它使用 TypeScript、Playwright、系统安装的 Google Chrome、统一的 stealth 浏览器层和本地 OCR，自动处理申请人队列、网页填写、验证码、最终提交、PDF 回执和 Discord 通知。
 
 ## 运行环境
 
@@ -134,7 +134,7 @@ npm start
 1. 读取所有 `enabled: true` 的申请人。
 2. 为本次尝试分配直连或代理路线。
 3. 启动系统 Chrome，并创建全新的空 BrowserContext；Cookie、LocalStorage 和会话互相隔离。
-4. 保留当前电脑真实的操作系统、Chrome 版本、屏幕、DPR、GPU、字体和插件信息，不注入随机 UA 或伪造屏幕。
+4. 所有运行时 Chromium 入口统一启用 stealth，并保持固定的西班牙语浏览器身份；不会为每次尝试随机生成 UA 或伪造屏幕尺寸。
 5. 查询网站是否已经存在预约，避免创建第二个预约。
 6. 选择省份、手续、Oficina 和最早符合条件的时间。
 7. 自动截图、识别、填写验证码，识别失败时按现有规则刷新并重试。

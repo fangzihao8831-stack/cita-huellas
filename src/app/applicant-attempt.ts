@@ -81,6 +81,13 @@ import {
 import type { ApplicantTarget, LocalApplicant } from "../security/local-applicant-source.js";
 import type { RunBoundBrowserContext } from "../runtime/run-browser-context.js";
 import {
+  AutoFicationsClient,
+  BarcelonaSmsSession,
+  fillBarcelonaSmsCode,
+  isBarcelonaSmsCodeRequired,
+  loadAutoFicationsConfig,
+} from "../sms/index.js";
+import {
   DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
   launchHeadedChrome,
 } from "./live-browser.js";
@@ -302,7 +309,20 @@ async function executeLiveApplicantAttempt(
   let abortBeforeSubmit: (() => void) | null = null;
   let preparedProxy: PreparedLiveProxyEnvironment | null = null;
   let pageChangeObserver: JsonlPageChangeMonitor | null = null;
+  let smsSession: BarcelonaSmsSession | null = null;
   try {
+    const smsConfig = loadAutoFicationsConfig(input.environment);
+    if (smsConfig === null) throw new Error("AUTOFICATIONS_CONFIG_REQUIRED");
+    smsSession = new BarcelonaSmsSession({
+      client: new AutoFicationsClient(smsConfig),
+      config: smsConfig,
+      ...(input.verificationLog === undefined
+        ? {}
+        : {
+            audit: (event: Readonly<Record<string, unknown>>) =>
+              input.verificationLog!(JSON.stringify(event)),
+          }),
+    });
     preparedProxy = await prepareLiveProxyEnvironment(
       input.route.environment(input.environment),
     );
@@ -389,6 +409,9 @@ async function executeLiveApplicantAttempt(
       bookingCase: input.bookingCase,
       finalSubmitDispatcher: dispatcher,
       actionSequence: actions,
+      ...(smsSession === null
+        ? {}
+        : { contactPhoneProvider: () => smsSession!.phoneForContact() }),
       durability: inMemoryDurability(collector, input.clock),
       verification: (observedPage, recovery) => runVerification({
         page: observedPage,
@@ -396,6 +419,7 @@ async function executeLiveApplicantAttempt(
         slotPreferences: input.bookingCase,
         recovery,
         storage: verificationStorage,
+        ...(smsSession === null ? {} : { smsSession }),
         ...(input.verificationModelEvalDir === undefined
           ? {}
           : { modelEvalDir: input.verificationModelEvalDir }),
@@ -409,8 +433,8 @@ async function executeLiveApplicantAttempt(
     });
     const adapterResult = await adapter.run({
       maxTransitions: 40,
-      deadlineMs: 120_000,
-      maxStateDwellMs: 30_000,
+      deadlineMs: smsSession === null ? 120_000 : 360_000,
+      maxStateDwellMs: smsSession === null ? 30_000 : 240_000,
       maxNoProgress: 3,
     });
     if (adapterResult.outcome !== RunOutcome.CONFIRMED) {
@@ -445,6 +469,9 @@ async function executeLiveApplicantAttempt(
     }
     collector?.dispose();
     await pageChangeObserver?.close().catch(() => undefined);
+    if (!keepLiveBrowserOpen(input.environment)) {
+      await smsSession?.releaseIfUnused().catch(() => undefined);
+    }
     if (
       keepLiveBrowserOpen(input.environment) &&
       session !== null &&
@@ -610,13 +637,18 @@ async function runVerification(input: {
   >;
   readonly recovery: VerificationReloadRecovery;
   readonly storage: VerificationStorage;
+  readonly smsSession?: Pick<BarcelonaSmsSession, "waitForCode">;
   readonly modelEvalDir?: string;
   readonly log?: (message: string) => void;
 }): Promise<void> {
   let captured: Awaited<ReturnType<typeof verification>> = null;
   try {
     for (let attempt = 1; attempt <= 4; attempt += 1) {
-      captured = await verification(input.page);
+      captured = await verification(input.page, {
+        actionSequence: input.actions,
+        acceptableDates: input.slotPreferences.acceptableDates,
+        acceptableTimeRanges: input.slotPreferences.acceptableTimeRanges,
+      });
       if (captured === null) {
         throw new VerificationWorkflowError("VERIFICATION_IMAGE_NOT_FOUND");
       }
@@ -661,6 +693,28 @@ async function runVerification(input: {
         acceptableDates: input.slotPreferences.acceptableDates,
         acceptableTimeRanges: input.slotPreferences.acceptableTimeRanges,
       });
+      if (input.smsSession !== undefined) {
+        if (await isBarcelonaSmsCodeRequired(input.page)) {
+          const smsCode = await input.smsSession.waitForCode();
+          await fillBarcelonaSmsCode(input.page, smsCode, {
+            actionSequence: input.actions,
+          });
+          input.log?.(JSON.stringify({
+            phase: "AUTOFICATIONS_SMS",
+            event: "SMS_INPUT_FILLED",
+            capturedAt: new Date().toISOString(),
+            code: smsCode,
+            path: new URL(input.page.url()).pathname,
+          }));
+        } else {
+          input.log?.(JSON.stringify({
+            phase: "AUTOFICATIONS_SMS",
+            event: "SMS_NOT_REQUIRED",
+            capturedAt: new Date().toISOString(),
+            path: new URL(input.page.url()).pathname,
+          }));
+        }
+      }
       return;
     }
   } finally {
@@ -698,6 +752,16 @@ function executionFailure(error: unknown): AdapterRunResult {
       return result(RunOutcome.FLOW_STALLED, PageState.UNKNOWN_PAGE, "TARGET_TIMEOUT");
     }
     return result(RunOutcome.ACTION_REQUIRED, PageState.UNKNOWN_PAGE, error.code);
+  }
+  if (
+    error instanceof Error &&
+    /^(?:AUTOFICATIONS|BARCELONA_SMS)_/.test(error.message)
+  ) {
+    return result(
+      RunOutcome.ACTION_REQUIRED,
+      PageState.INTERACTION_GATE,
+      error.message,
+    );
   }
   return result(RunOutcome.FAILED, PageState.UNKNOWN_PAGE, "ATTEMPT_FAILED");
 }

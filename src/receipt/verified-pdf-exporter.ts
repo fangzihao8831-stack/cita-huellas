@@ -4,7 +4,8 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { chromium } from "playwright";
+
+import { stealthChromium } from "../browser/stealth-chromium.js";
 
 export interface VerifiedPdfPublishInput {
   readonly caseId: string;
@@ -343,7 +344,7 @@ function hasHtmlStructure(bytes: Buffer): boolean {
 
 export async function renderHtmlReceiptToPdf(html: Buffer): Promise<Buffer> {
   if (!hasHtmlStructure(html)) throw new Error("VERIFIED_HTML_REQUIRED");
-  const browser = await chromium.launch({ channel: "chrome", headless: true });
+  const browser = await stealthChromium.launch({ channel: "chrome", headless: true });
   try {
     const context = await browser.newContext({ javaScriptEnabled: false });
     try {

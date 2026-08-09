@@ -12,6 +12,12 @@ type VerificationSource =
 export interface VerificationOptions {
   readonly timeoutMs?: number;
   readonly pollIntervalMs?: number;
+  readonly actionSequence?: BrowserActionSequence;
+  readonly acceptableDates?: readonly string[];
+  readonly acceptableTimeRanges?: readonly {
+    readonly start: string;
+    readonly end: string;
+  }[];
 }
 
 export interface VerificationResult {
@@ -132,6 +138,7 @@ export async function verification(
     options.pollIntervalMs ?? 200,
     "pollIntervalMs",
   );
+  await prepareAppointmentCalendar(page, options, timeoutMs);
   const deadlineAt = Date.now() + timeoutMs;
 
   do {
@@ -575,6 +582,124 @@ async function findEarliestHuecoSlot(
     }
   }
   return earliest?.locator ?? firstMatching;
+}
+
+async function prepareAppointmentCalendar(
+  page: Page,
+  options: VerificationOptions,
+  timeoutMs: number,
+): Promise<void> {
+  const acceptableDates = options.acceptableDates ?? [];
+  if (acceptableDates.length === 0) return;
+  if (await findEarliestHuecoSlot(page, options) !== null) return;
+
+  const examinedDates = new Set(await displayedHuecoDates(page));
+  const deadlineAt = Date.now() + timeoutMs;
+  do {
+    const target = await findEarliestEnabledCalendarDay(
+      page,
+      acceptableDates,
+      examinedDates,
+    );
+    if (target === null) return;
+
+    try {
+      const remainingBeforeClick = deadlineAt - Date.now();
+      if (remainingBeforeClick <= 0) break;
+      await verificationActions(options.actionSequence).click(
+        page,
+        target.control,
+        { timeout: remainingBeforeClick },
+      );
+      let displayedDates: readonly string[] = [];
+      do {
+        displayedDates = await displayedHuecoDates(page);
+        if (displayedDates.includes(target.date)) break;
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) break;
+        await page.waitForTimeout(Math.min(50, remainingMs));
+      } while (true);
+      if (!displayedDates.includes(target.date)) break;
+      for (const date of displayedDates) examinedDates.add(date);
+      if (await findEarliestHuecoSlot(page, options) !== null) return;
+    } catch {
+      throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+    }
+  } while (Date.now() < deadlineAt);
+
+  throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+}
+
+async function displayedHuecoDates(page: Page): Promise<readonly string[]> {
+  const headers = page.locator(
+    '#VistaMapa_Datatable th[class*="colFecha" i]',
+  );
+  const dates = new Set<string>();
+  for (let index = 0; index < await headers.count(); index += 1) {
+    const date = appointmentSlotDate(
+      await headers.nth(index).innerText().catch(() => ""),
+    );
+    if (date !== null) dates.add(date);
+  }
+  return [...dates];
+}
+
+async function findEarliestEnabledCalendarDay(
+  page: Page,
+  acceptableDates: readonly string[],
+  displayedDates: ReadonlySet<string>,
+): Promise<{ readonly control: Locator; readonly date: string } | null> {
+  const acceptable = new Set(acceptableDates);
+  const cells = page.locator([
+    '.ui-datepicker-calendar td[data-handler="selectDay"]',
+    '.ui-datepicker-calendar td[data-event="click"]',
+  ].join(","));
+  let earliest: { readonly control: Locator; readonly date: string } | null = null;
+  for (let index = 0; index < await cells.count(); index += 1) {
+    const cell = cells.nth(index);
+    const unavailable = await cell.evaluate((element) =>
+      element.classList.contains("ui-datepicker-unselectable") ||
+      element.classList.contains("ui-state-disabled")
+    ).catch(() => true);
+    if (unavailable) continue;
+    const year = Number.parseInt(await cell.getAttribute("data-year") ?? "", 10);
+    const zeroBasedMonth = Number.parseInt(
+      await cell.getAttribute("data-month") ?? "",
+      10,
+    );
+    const control = cell.locator("a.ui-state-default, a").first();
+    const day = Number.parseInt(await control.innerText().catch(() => ""), 10);
+    const date = calendarIsoDate(year, zeroBasedMonth, day);
+    if (
+      date === null ||
+      !acceptable.has(date) ||
+      displayedDates.has(date) ||
+      !(await visibleEnabled(control))
+    ) continue;
+    if (earliest === null || date < earliest.date) {
+      earliest = { control, date };
+    }
+  }
+  return earliest;
+}
+
+function calendarIsoDate(
+  year: number,
+  zeroBasedMonth: number,
+  day: number,
+): string | null {
+  if (
+    !Number.isSafeInteger(year) ||
+    !Number.isSafeInteger(zeroBasedMonth) ||
+    !Number.isSafeInteger(day)
+  ) return null;
+  const candidate = new Date(Date.UTC(year, zeroBasedMonth, day));
+  if (
+    candidate.getUTCFullYear() !== year ||
+    candidate.getUTCMonth() !== zeroBasedMonth ||
+    candidate.getUTCDate() !== day
+  ) return null;
+  return `${year.toString().padStart(4, "0")}-${(zeroBasedMonth + 1).toString().padStart(2, "0")}-${day.toString().padStart(2, "0")}`;
 }
 
 async function huecoSlotDescription(

@@ -614,7 +614,10 @@ export function createTomaDeHuellasHandlers(
           throw new Error("required control not found: repeated email");
         }
         const phone = await requireSemanticControl(page, PHONE, "phone");
-        await actions.fill(page, phone, bookingCase.phone);
+        const contactPhone = dependencies.contactPhoneProvider === undefined
+          ? bookingCase.phone
+          : await dependencies.contactPhoneProvider();
+        await actions.fill(page, phone, contactPhone);
         return click(
           actions,
           page,

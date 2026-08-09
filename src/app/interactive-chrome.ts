@@ -9,6 +9,7 @@ import type { Browser, LaunchOptions } from "playwright";
 
 import { maximizeExistingBrowserPages } from "../browser/maximized-page.js";
 import { STABLE_LIVE_BROWSER_PROFILE } from "../browser/stable-live-profile.js";
+import { stealthChromium } from "../browser/stealth-chromium.js";
 
 const CDP_START_TIMEOUT_MS = 15_000;
 const PROFILE_PREFIX = "cita-live-chrome-";
@@ -23,12 +24,11 @@ export async function launchInteractiveChrome(
   interactive: InteractiveChromeOptions = {},
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<Browser> {
-  const { chromium } = await import("playwright");
   if (
     options.channel !== "chrome" ||
     options.headless !== false
   ) {
-    return chromium.launch(options);
+    return stealthChromium.launch(options);
   }
 
   const proxyArgument = resolveInteractiveChromeProxyArgument(options.proxy);
@@ -62,7 +62,7 @@ export async function launchInteractiveChrome(
     if (preConnectDelayMs > 0) {
       await waitWhileChildRuns(child, preConnectDelayMs);
     }
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+    const browser = await stealthChromium.connectOverCDP(`http://127.0.0.1:${port}`);
     await maximizeExistingBrowserPages(browser);
     return attachCleanup(browser, child, profile);
   } catch (error) {

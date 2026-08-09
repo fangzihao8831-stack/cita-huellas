@@ -91,6 +91,7 @@ export interface TomaDeHuellasAdapterOptions {
     page: Page,
     recovery: VerificationReloadRecovery,
   ) => Promise<void>;
+  readonly contactPhoneProvider?: () => Promise<string>;
   readonly confirmationProvider?: (
     page: Page,
     bookingCase: BookingCase,
@@ -274,6 +275,7 @@ export class TomaDeHuellasAdapter {
   readonly #recognizer: PageRecognizer;
   readonly #durability: AdapterDurabilityRuntime | null;
   readonly #verification: TomaDeHuellasAdapterOptions["verification"];
+  readonly #contactPhoneProvider: TomaDeHuellasAdapterOptions["contactPhoneProvider"];
   readonly #confirmationProvider: TomaDeHuellasAdapterOptions["confirmationProvider"];
   readonly #reviewSummaryProvider: TomaDeHuellasAdapterOptions["reviewSummaryProvider"];
   readonly #pageChangeObserver: PageChangeObserver | null;
@@ -301,6 +303,7 @@ export class TomaDeHuellasAdapter {
     this.#recognizer = options.recognizer ?? new PageRecognizer();
     this.#durability = options.durability ?? null;
     this.#verification = options.verification;
+    this.#contactPhoneProvider = options.contactPhoneProvider;
     this.#confirmationProvider = options.confirmationProvider;
     this.#reviewSummaryProvider =
       options.reviewSummaryProvider ?? createDomReviewSummaryProvider();
@@ -352,6 +355,9 @@ export class TomaDeHuellasAdapter {
         ? {}
         : { randomOfficeIndex: this.#randomOfficeIndex }),
       actionSequence: this.#actionSequence,
+      ...(this.#contactPhoneProvider === undefined
+        ? {}
+        : { contactPhoneProvider: this.#contactPhoneProvider }),
     });
     const registry = new HandlerRegistry(handlers);
     const verifiedById = new Map<string, VerifiedPageHandler>(
