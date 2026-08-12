@@ -54,9 +54,11 @@ describe("BarcelonaSmsSession", () => {
     expect(audit).toHaveBeenLastCalledWith(expect.objectContaining({
       phase: "AUTOFICATIONS_SMS",
       event: "SMS_CODE_PARSED",
-      code: "381944",
-      rawMessage: "Su código personal es 381944",
+      codeLength: 6,
+      messageLength: "Su código personal es 381944".length,
     }));
+    expect(JSON.stringify(audit.mock.calls)).not.toContain("381944");
+    expect(JSON.stringify(audit.mock.calls)).not.toContain("653276494");
   });
 
   it("does not acquire a number when the balance is too low", async () => {

@@ -40,6 +40,16 @@ export function loadAutoFicationsConfig(
   };
 }
 
+export function loadBarcelonaAutoFicationsConfig(
+  province: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): AutoFicationsConfig | null {
+  if (resolveProvinceAlias(province) !== "BARCELONA") return null;
+  const config = loadAutoFicationsConfig(environment);
+  if (config === null) throw new Error("AUTOFICATIONS_CONFIG_REQUIRED");
+  return config;
+}
+
 function optionalValue(
   environment: NodeJS.ProcessEnv,
   name: string,
@@ -75,3 +85,4 @@ function integerValue(
   }
   return value;
 }
+import { resolveProvinceAlias } from "../config/province-profiles.js";

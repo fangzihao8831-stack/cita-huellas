@@ -7,13 +7,14 @@ import {
 } from "../../src/browser/index.js";
 
 describe("stable live browser profile", () => {
-  it("uses visible installed Chrome as the browser engine", () => {
-    expect(STABLE_LIVE_BROWSER_PROFILE.id).toBe("real-chrome-es-es-v1");
+  it("uses visible Playwright Chromium instead of the user's installed Chrome", () => {
+    expect(STABLE_LIVE_BROWSER_PROFILE.id).toBe("playwright-chromium-es-es-v1");
     expect(createStableLiveBrowserLaunchOptions()).toEqual({
-      channel: "chrome",
       headless: false,
-      args: ["--start-maximized"],
+      args: ["--start-maximized", "--lang=es-ES"],
+      ignoreDefaultArgs: ["--enable-automation"],
     });
+    expect(createStableLiveBrowserLaunchOptions()).not.toHaveProperty("channel");
   });
 
   it("keeps one locale and timezone while leaving identity fields native", () => {
@@ -42,6 +43,7 @@ describe("stable live browser profile", () => {
 
     expect(firstLaunch).not.toBe(secondLaunch);
     expect(firstLaunch.args).not.toBe(secondLaunch.args);
+    expect(firstLaunch.ignoreDefaultArgs).not.toBe(secondLaunch.ignoreDefaultArgs);
     expect(firstContext).not.toBe(secondContext);
   });
 });

@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 
 import {
   DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
-  launchHeadedChrome,
+  launchHeadedChromium,
 } from "../src/app/live-browser.js";
 import { resolveProcedureChoice } from "../src/config/procedure-options.js";
 import {
@@ -76,12 +76,12 @@ const bookingCase: BookingCase = createBookingCase({
   nextRunAt: null,
   now: new Date().toISOString(),
 });
-let browser: Awaited<ReturnType<typeof launchHeadedChrome>> | null = null;
+let browser: Awaited<ReturnType<typeof launchHeadedChromium>> | null = null;
 let session: Awaited<ReturnType<typeof createIsolatedLiveRunContext>> | null = null;
 let finalCancellationClicked = false;
 let exitCode = 0;
 try {
-  browser = await launchHeadedChrome();
+  browser = await launchHeadedChromium();
   session = await createIsolatedLiveRunContext(
     browser,
     { caseId: bookingCase.caseId, runId },

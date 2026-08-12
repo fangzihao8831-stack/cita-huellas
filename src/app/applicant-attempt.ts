@@ -85,12 +85,13 @@ import {
   BarcelonaSmsSession,
   fillBarcelonaSmsCode,
   isBarcelonaSmsCodeRequired,
-  loadAutoFicationsConfig,
+  loadBarcelonaAutoFicationsConfig,
 } from "../sms/index.js";
 import {
   DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
-  launchHeadedChrome,
+  launchHeadedChromium,
 } from "./live-browser.js";
+import { liveHarContextOptions } from "../observability/live-har-capture.js";
 import {
   keepLiveBrowserOpen,
   latestLiveBrowserRetention,
@@ -311,27 +312,36 @@ async function executeLiveApplicantAttempt(
   let pageChangeObserver: JsonlPageChangeMonitor | null = null;
   let smsSession: BarcelonaSmsSession | null = null;
   try {
-    const smsConfig = loadAutoFicationsConfig(input.environment);
-    if (smsConfig === null) throw new Error("AUTOFICATIONS_CONFIG_REQUIRED");
-    smsSession = new BarcelonaSmsSession({
-      client: new AutoFicationsClient(smsConfig),
-      config: smsConfig,
-      ...(input.verificationLog === undefined
-        ? {}
-        : {
-            audit: (event: Readonly<Record<string, unknown>>) =>
-              input.verificationLog!(JSON.stringify(event)),
-          }),
-    });
+    const smsConfig = loadBarcelonaAutoFicationsConfig(
+      input.bookingCase.provincePreference,
+      input.environment,
+    );
+    if (smsConfig !== null) {
+      smsSession = new BarcelonaSmsSession({
+        client: new AutoFicationsClient(smsConfig),
+        config: smsConfig,
+        ...(input.verificationLog === undefined
+          ? {}
+          : {
+              audit: (event: Readonly<Record<string, unknown>>) =>
+                input.verificationLog!(JSON.stringify(event)),
+            }),
+      });
+    }
     preparedProxy = await prepareLiveProxyEnvironment(
       input.route.environment(input.environment),
     );
-    browser = await launchHeadedChrome({}, preparedProxy.environment);
+    browser = await launchHeadedChromium({}, preparedProxy.environment);
     if (input.signal?.aborted) return stoppedResult();
+    const harContextOptions = await liveHarContextOptions(
+      input.workspaceRoot,
+      input.runId,
+      input.environment,
+    );
     session = await createIsolatedLiveRunContext(
       browser,
       { caseId: input.bookingCase.caseId, runId: input.runId },
-      DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
+      { ...DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS, ...harContextOptions },
       { identityKey: applicantIdentityKey(input.applicant.id) },
     );
     abortBeforeSubmit = () => {
@@ -699,13 +709,6 @@ async function runVerification(input: {
           await fillBarcelonaSmsCode(input.page, smsCode, {
             actionSequence: input.actions,
           });
-          input.log?.(JSON.stringify({
-            phase: "AUTOFICATIONS_SMS",
-            event: "SMS_INPUT_FILLED",
-            capturedAt: new Date().toISOString(),
-            code: smsCode,
-            path: new URL(input.page.url()).pathname,
-          }));
         } else {
           input.log?.(JSON.stringify({
             phase: "AUTOFICATIONS_SMS",

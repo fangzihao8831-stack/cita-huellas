@@ -11,7 +11,7 @@ Playwright 本身没有一个 `undetected` 开关。实际问题要拆成两层�
 
 对当前 TypeScript 项目，建议按以下顺序选择：
 
-1. **当前生产方案：系统安装的 Google Chrome + 每次全新空 Context**。保留本机原生 OS、Chrome 版本、屏幕、DPR、GPU、字体和插件身份，不注入随机档案；只固定业务需要的语言、时区和同一 applicant 的稳定偏好。
+1. **当前生产方案：Playwright 下载的 Chromium + 每次全新空 Context**。Chromium 版本跟随 Playwright lockfile；保留本机 OS、屏幕、DPR、GPU、字体和插件身份，只固定业务需要的语言、时区和同一 applicant 的稳定偏好。
 2. **需要 AdsPower 的完整档案能力时：AdsPower Local API + Playwright `connectOverCDP()`**。Playwright 只负责操作，指纹、代理和持久档案由 AdsPower 管理。
 3. **只想减少 Chromium 自动化控制痕迹时：Patchright**。它是 Node.js 的 Playwright 替代包，但并不是 AdsPower 式指纹档案管理器。
 4. **需要浏览器引擎层的 Firefox 指纹生成时：Camoufox**。能力较完整，但 2026 年版本仍标为实验性，官方接口以 Python 为主；TypeScript 接入要经过实验性的远程服务器。
@@ -160,7 +160,7 @@ export function contextOptionsForProfile(index: number): BrowserContextOptions {
 
 当前生产实现只有一条身份策略：
 
-- [`src/app/interactive-chrome.ts`](../src/app/interactive-chrome.ts) 启动系统 Google Chrome，创建临时 `user-data-dir`，通过 CDP 接入，并在正常关闭时清理目录。
+- [`src/app/interactive-chromium.ts`](../src/app/interactive-chromium.ts) 直接启动 Playwright 下载的 Chromium，不再查找或启动系统 Google Chrome。
 - [`src/browser/stable-live-profile.ts`](../src/browser/stable-live-profile.ts) 固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`。
 - [`src/browser/native-live-context.ts`](../src/browser/native-live-context.ts) 创建 Context，并拒绝 UA、Client Hints、screen、viewport、DPR、mobile 和 touch 覆盖。
 - [`src/runtime/run-browser-context.ts`](../src/runtime/run-browser-context.ts) 每次调用 `browser.newContext()`，拒绝导入 `storageState`，并按 applicant ID 稳定选择明暗主题。
@@ -176,7 +176,7 @@ const browser = await chromium.connectOverCDP(wsEndpoint);
 const context = browser.contexts()[0];
 ```
 
-而本项目当前流程会再次执行 `browser.newContext()`。新建 Context 不等于 AdsPower 已配置的默认持久档案，也可能丢失它的部分档案语义。因此，不应只把 `launchInteractiveChrome()` 换成 AdsPower 的 WebSocket。
+而本项目当前流程会再次执行 `browser.newContext()`。新建 Context 不等于 AdsPower 已配置的默认持久档案，也可能丢失它的部分档案语义。因此，不应只把 `launchInteractiveChromium()` 换成 AdsPower 的 WebSocket。
 
 推荐增加一个明确的接口：
 
@@ -203,15 +203,15 @@ Playwright 官方还说明，`connectOverCDP()` 只支持 Chromium，并且连�
 
 ## 当前已落地的决定
 
-1. 生产路径使用系统 Google Chrome，不使用随机指纹注入依赖。
+1. 生产路径使用与 Playwright lockfile 对应的 Chromium，不使用系统 Google Chrome。
 2. 每个 run 创建全新空 BrowserContext，并拒绝 `storageState`。
-3. 使用本机原生 UA、浏览器版本、OS、screen、DPR、GPU、字体和插件。
+3. 使用 Playwright Chromium 的 UA 和浏览器版本，并保留本机 OS、screen、DPR、GPU、字体和插件。
 4. 固定 `es-ES` 和 `Europe/Madrid`；同一 applicant 只稳定选择明暗主题。
 5. 代理路线轮换不改变浏览器身份策略。
 6. Patchright、Camoufox、AdsPower 和 fingerprint-suite 只允许放在独立实验中，经过相同 fixture、清理和真实流程验证后才能重新评估。
 
 ## 最终建议
 
-对这个仓库，当前最简单且最自洽的做法是：**保留真实机器身份，只把每次预约的浏览数据隔离开**。这避免了 UA、Chrome 版本、操作系统、屏幕和硬件字段互相矛盾，也适用于安装在不同用户电脑上的情况。
+对这个仓库，当前方案是固定使用 Playwright 对应版本的 Chromium，同时保留真实机器的操作系统、屏幕和硬件环境，并把每次预约的浏览数据隔离开。
 
 如果以后确实要接入 AdsPower 式持久档案，应新增独立 Provider，并先证明默认 Context 的 Cookie、LocalStorage、IndexedDB、Cache 和页面能够完整隔离；不能直接替换当前启动函数后继续假定 `browser.newContext()` 等价于 AdsPower 的持久档案。

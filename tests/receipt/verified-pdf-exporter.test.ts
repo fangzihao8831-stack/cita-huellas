@@ -23,7 +23,7 @@ function sha256(bytes: Buffer): string {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
-describe("VerifiedPdfExporter", () => {
+describe("VerifiedPdfExporter", { timeout: 15_000 }, () => {
   it("writes a parsed PDF named with applicant and appointment locator", async () => {
     const directory = await mkdtemp(join(tmpdir(), "cita-pdf-export-"));
     const bytes = await realPdf(

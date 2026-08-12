@@ -10,7 +10,7 @@ import type {
   WebSocketRoute,
 } from "playwright";
 
-import { stealthChromium } from "./stealth-chromium.js";
+import { launchStealthChromium } from "./stealth-chromium.js";
 
 import type {
   OpenEntryResult,
@@ -643,11 +643,7 @@ export async function ensureReadOnlyNetworkGuard(
 export async function launchScoutChromium(
   options: Omit<LaunchOptions, "channel">,
 ): Promise<Browser> {
-  try {
-    return await stealthChromium.launch(options);
-  } catch {
-    return stealthChromium.launch({ ...options, channel: "chrome" });
-  }
+  return launchStealthChromium(options);
 }
 
 class PublicEntryNavigationError extends Error {

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { loadAutoFicationsConfig } from "../../src/sms/autofications-config.js";
+import {
+  loadAutoFicationsConfig,
+  loadBarcelonaAutoFicationsConfig,
+} from "../../src/sms/autofications-config.js";
 
 describe("AutoFications configuration", () => {
   it("loads the Barcelona service with a provider-safe polling interval", () => {
@@ -20,6 +23,16 @@ describe("AutoFications configuration", () => {
 
   it("stays disabled when neither credential is configured", () => {
     expect(loadAutoFicationsConfig({})).toBeNull();
+  });
+
+  it("uses AutoFications only for Barcelona appointments", () => {
+    expect(loadBarcelonaAutoFicationsConfig("MADRID", {})).toBeNull();
+    expect(() => loadBarcelonaAutoFicationsConfig("BARCELONA", {}))
+      .toThrow("AUTOFICATIONS_CONFIG_REQUIRED");
+    expect(loadBarcelonaAutoFicationsConfig("barcelona", {
+      AUTOFICATIONS_USERNAME: "account-1",
+      AUTOFICATIONS_API_KEY: "secret-key",
+    })).toMatchObject({ username: "account-1", country: "ES" });
   });
 
   it("rejects partial credentials and unsafe polling intervals", () => {

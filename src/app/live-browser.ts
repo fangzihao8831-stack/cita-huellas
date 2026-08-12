@@ -5,9 +5,9 @@ import {
   createStableLiveBrowserLaunchOptions,
 } from "../browser/stable-live-profile.js";
 import {
-  launchInteractiveChrome,
-  type InteractiveChromeOptions,
-} from "./interactive-chrome.js";
+  launchInteractiveChromium,
+  type InteractiveChromiumOptions,
+} from "./interactive-chromium.js";
 
 export const DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS = Object.freeze(
   createStableLiveBrowserLaunchOptions(),
@@ -27,6 +27,17 @@ function liveBrowserArguments(...additional: string[]): string[] {
   ])];
 }
 
+function liveBrowserLaunchOptions(...additionalArguments: string[]): LaunchOptions {
+  const ignored = DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS.ignoreDefaultArgs;
+  return {
+    ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
+    args: liveBrowserArguments(...additionalArguments),
+    ...(Array.isArray(ignored)
+      ? { ignoreDefaultArgs: [...ignored] }
+      : ignored === undefined ? {} : { ignoreDefaultArgs: ignored }),
+  };
+}
+
 export function resolveLiveBrowserLaunchOptions(
   environment: NodeJS.ProcessEnv = process.env,
 ): LaunchOptions {
@@ -35,19 +46,13 @@ export function resolveLiveBrowserLaunchOptions(
     if (rawProxy || environment.CITA_REQUIRE_PROXY === "1") {
       throw new Error("LIVE_NETWORK_ROUTE_CONFLICT");
     }
-    return {
-      ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
-      args: liveBrowserArguments("--no-proxy-server"),
-    };
+    return liveBrowserLaunchOptions("--no-proxy-server");
   }
   if (!rawProxy) {
     if (environment.CITA_REQUIRE_PROXY === "1") {
       throw new Error("LIVE_PROXY_REQUIRED");
     }
-    return {
-      ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
-      args: liveBrowserArguments(),
-    };
+    return liveBrowserLaunchOptions();
   }
 
   try {
@@ -69,8 +74,7 @@ export function resolveLiveBrowserLaunchOptions(
           password: decodeURIComponent(proxy.password),
         };
     return {
-      ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
-      args: liveBrowserArguments(),
+      ...liveBrowserLaunchOptions(),
       proxy: {
         server: `${proxy.protocol}//${proxy.host}`,
         ...credentials,
@@ -81,13 +85,12 @@ export function resolveLiveBrowserLaunchOptions(
   }
 }
 
-export async function launchHeadedChrome(
-  interactive: InteractiveChromeOptions = {},
+export async function launchHeadedChromium(
+  interactive: InteractiveChromiumOptions = {},
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<Browser> {
-  return launchInteractiveChrome(
+  return launchInteractiveChromium(
     resolveLiveBrowserLaunchOptions(environment),
     interactive,
-    environment,
   );
 }

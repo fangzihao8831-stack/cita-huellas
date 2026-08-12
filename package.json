@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "postinstall": "npm run browser:install",
+    "browser:install": "playwright install chromium",
     "start": "tsx scripts/cita.ts",
     "build": "tsc -p tsconfig.build.json",
     "build:lite": "tsc -p tsconfig.lite.json",
@@ -22,7 +24,7 @@
     "cancel:execute": "tsx scripts/execute-cancellation.ts"
   },
   "dependencies": {
-    "pdfjs-dist": "6.1.200",
+    "pdfjs-dist": "6.2.108",
     "playwright": "^1.58.2",
     "playwright-extra": "4.3.6",
     "proxy-chain": "^3.0.0",

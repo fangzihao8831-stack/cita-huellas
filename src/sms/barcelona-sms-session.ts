@@ -56,13 +56,17 @@ export class BarcelonaSmsSession {
     do {
       attempt += 1;
       const message = await this.#client.readSms(activation);
-      this.#record({ event: "SMS_POLL", attempt, rawMessage: message });
+      this.#record({
+        event: "SMS_POLL",
+        attempt,
+        messageLength: message?.length ?? 0,
+      });
       if (message !== null) {
         const code = verificationCode(message);
         this.#record({
           event: "SMS_CODE_PARSED",
-          code,
-          rawMessage: message,
+          codeLength: code.length,
+          messageLength: message.length,
         });
         this.#codeReceived = true;
         return code;
@@ -112,8 +116,8 @@ export class BarcelonaSmsSession {
       event: "NUMBER_ACQUIRED",
       country: this.#config.country,
       website: this.#config.website,
-      providerNumber: number.providerNumber,
-      contactNumber: number.contactNumber,
+      providerNumberSuffix: number.providerNumber.slice(-2),
+      contactNumberSuffix: number.contactNumber.slice(-2),
     });
     return number;
   }

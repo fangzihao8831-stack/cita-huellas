@@ -71,6 +71,7 @@ async function main() {
   await copyRuntimeAssets();
   await writeReleasePackage();
   await installProductionNodeDependencies();
+  await verifyBrowserInstaller();
   await buildPythonRuntime();
   await verifyModelAssets();
   await verifyCaptchaFixture();
@@ -194,6 +195,8 @@ async function writeReleasePackage() {
       node: ">=24",
     },
     scripts: {
+      postinstall: "npm run browser:install",
+      "browser:install": "playwright install chromium",
       start: "node dist/scripts/cita.js",
       "status:live": "node dist/scripts/inspect-live-status.js",
       "network:setup": "node dist/scripts/configure-network-mode.js",
@@ -274,18 +277,9 @@ async function installProductionNodeDependencies() {
 }
 
 async function pruneNodeBuildFiles(nodeModules) {
-  const directoriesToRemove = [];
   const filesToRemove = [];
   await walk(nodeModules, async (path, entry) => {
     if (entry.isDirectory()) {
-      if (
-        entry.name === "__tests__" ||
-        entry.name === "tests" ||
-        entry.name === "test"
-      ) {
-        directoriesToRemove.push(path);
-        return false;
-      }
       return true;
     }
     if (
@@ -297,14 +291,28 @@ async function pruneNodeBuildFiles(nodeModules) {
     }
     return true;
   });
-  for (const path of directoriesToRemove.sort(
-    (left, right) => right.length - left.length,
-  )) {
-    await rm(path, { recursive: true, force: true });
-  }
   for (const path of filesToRemove) {
     await rm(path, { force: true });
   }
+}
+
+async function verifyBrowserInstaller() {
+  const npmCli = resolve(
+    dirname(process.execPath),
+    "node_modules",
+    "npm",
+    "bin",
+    "npm-cli.js",
+  );
+  await run(process.execPath, [
+    npmCli,
+    "run",
+    "browser:install",
+    "--",
+    "--dry-run",
+  ], {
+    cwd: releaseDirectory,
+  });
 }
 
 async function buildPythonRuntime() {

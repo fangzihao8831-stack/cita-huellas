@@ -8,7 +8,7 @@
 npm start
 ```
 
-从源码运行时，首次需要 `npm install`，并按照 [`../tools/captcha-model/README.md`](../tools/captcha-model/README.md) 使用 Python 3.11 建立验证码 `.venv`。以后同样只运行 `npm start`。
+从源码运行时，首次需要 `npm install`；安装结束时会自动下载 Playwright Chromium。再按照 [`../tools/captcha-model/README.md`](../tools/captcha-model/README.md) 使用 Python 3.11 建立验证码 `.venv`。以后同样只运行 `npm start`。
 
 菜单负责开始预约、查看状态、修改网络设置和取消预约。普通用户不需要直接运行底层脚本。
 
@@ -46,7 +46,7 @@ npm start
 3. `threads` 只控制不同申请人之间的并发；同一申请人由内存活动标记保证不并发。
 4. 同一申请人的 `targets` 按配置顺序串行处理。
 5. 为每次尝试占用一条直连或代理路线，尝试结束后释放、冷却或禁用。
-6. 启动系统 Google Chrome，为每次尝试创建全新的空 BrowserContext。
+6. 启动 Playwright 下载的 Chromium，为每次尝试创建全新的空 BrowserContext。
 7. 进入公开网站并先查询已有预约。
 8. 选择省份、手续、Oficina 和最早符合条件的时间。
 9. 自动识别并填写验证码。
@@ -76,15 +76,16 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 相关文件：
 
-- `src/app/interactive-chrome.ts`：启动系统 Chrome、建立临时 `user-data-dir` 并通过 CDP 连接。
-- `src/browser/stable-live-profile.ts`：固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`。
+- `src/app/interactive-chromium.ts`：直接启动 Playwright 下载的 Chromium，不查找系统 Google Chrome。
+- `src/browser/stealth-chromium.ts`：唯一的生产启动入口；合并默认 profile，并统一供预约、侦察和 PDF 渲染使用。
+- `src/browser/stable-live-profile.ts`：固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`，忽略 Playwright 的 `--enable-automation` 默认参数。
 - `src/browser/native-live-context.ts`：创建 Context，并拒绝覆盖身份字段。
 - `src/runtime/run-browser-context.ts`：绑定 run/case，拒绝导入 `storageState`。
 
 每次尝试都会得到新的 Context、Cookie、LocalStorage、IndexedDB 和会话。当前实现不随机伪造指纹，而是使用当前电脑真实的：
 
 - 操作系统；
-- Chrome 版本；
+- Playwright Chromium 版本；
 - 屏幕和 DPR；
 - GPU；
 - 字体；
@@ -92,7 +93,10 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 生产 Context 禁止覆盖 UA、Client Hints、屏幕、DPR、移动设备和触摸字段。同一 applicant 只通过 ID 的哈希稳定选择明暗主题；代理切换不会改变其余本机身份。
 
-正常关闭会删除临时 Chrome profile。强制结束进程可能留下 `%TEMP%\cita-live-chrome-*`，维护时可在确认没有 Cita/Chrome 任务运行后删除这些目录。
+浏览器由 Playwright 直接管理，正常关闭时同时结束对应的 Chromium 进程。
+
+启动时会显式传入 `--lang=es-ES`。`navigator.webdriver` stealth 模块会在启动前加入 `--disable-blink-features=AutomationControlled`，不会重复写入该参数。
+任何 `channel` 或 `executablePath` 覆盖都会被拒绝，因此缺少 Playwright Chromium 时会直接报告安装问题，不会悄悄启动系统 Chrome。
 
 ## 什么时候会再次尝试申请人
 
