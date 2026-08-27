@@ -147,9 +147,9 @@ describe("中文统一入口", () => {
   });
 
   it.each([
-    ["2", "verification:on"],
-    ["3", "verification:off"],
-    ["4", "verification:status"],
+    ["2", "debug:on"],
+    ["3", "debug:off"],
+    ["4", "debug:status"],
   ])("从集中设置选项 %s 路由到 %s", async (choice, command) => {
     const fixture = cliFixture(["3", choice, "5", "0"]);
 
@@ -158,14 +158,72 @@ describe("中文统一入口", () => {
     expect(fixture.execute).toHaveBeenCalledWith(command);
   });
 
-  it("用中文网络菜单路由现有网络设置命令，不启动子命令交互", async () => {
-    const fixture = cliFixture(["3", "1", "1", "2", "5", "0"]);
+  it("集中设置只说明统一 Debug 模式，不再声称可单独保存验证码", async () => {
+    const fixture = cliFixture(["3", "5", "0"]);
+
+    await runChineseCli(fixture.dependencies);
+
+    const rendered = fixture.output.join("\n");
+    expect(rendered).toContain("开启 Debug 模式");
+    expect(rendered).toContain("查看 Debug 模式状态");
+    expect(rendered).not.toContain("开启验证码临时保存");
+    expect(rendered).not.toContain("关闭验证码临时保存");
+  });
+
+  it("用中文网络菜单保存网络与持久档案策略，不启动子命令交互", async () => {
+    const fixture = cliFixture(["3", "1", "1", "2", "1", "25", "1", "5", "0"]);
 
     await runChineseCli(fixture.dependencies);
 
     expect(fixture.execute).toHaveBeenCalledWith(
       "network:setup",
-      ["--mode=smart-auto", "--proxy-type=socks5"],
+      [
+        "--mode=smart-auto",
+        "--proxy-type=socks5",
+        "--persistent-profiles=true",
+        "--max-persistent-profiles=25",
+        "--on-exit-ip-change=switch-profile",
+      ],
+    );
+  });
+
+  it("中文网络菜单可关闭持久档案并在出口 IP 变化时停止", async () => {
+    const fixture = cliFixture(["3", "1", "3", "2", "1", "2", "5", "0"]);
+
+    await runChineseCli(fixture.dependencies);
+
+    expect(fixture.execute).toHaveBeenCalledWith(
+      "network:setup",
+      [
+        "--mode=direct-only",
+        "--persistent-profiles=false",
+        "--max-persistent-profiles=1",
+        "--on-exit-ip-change=stop",
+      ],
+    );
+    expect(fixture.output.join("\n")).toContain(
+      "开启（按已验证的真实出口 IP 复用网站状态与 HTTP 缓存）",
+    );
+  });
+
+  it("持久档案上限拒绝无效输入，直到输入 1 到 1000 的整数", async () => {
+    const fixture = cliFixture([
+      "3", "1", "3", "1", "0", "1001", "1.5", "invalid", "10", "1", "5", "0",
+    ]);
+
+    await runChineseCli(fixture.dependencies);
+
+    expect(fixture.output.filter((message) =>
+      message === "请输入 1 到 1000 的整数。"
+    )).toHaveLength(4);
+    expect(fixture.execute).toHaveBeenCalledWith(
+      "network:setup",
+      [
+        "--mode=direct-only",
+        "--persistent-profiles=true",
+        "--max-persistent-profiles=10",
+        "--on-exit-ip-change=switch-profile",
+      ],
     );
   });
 
@@ -212,6 +270,9 @@ describe("中文统一入口", () => {
     const fixture = cliFixture(["3", "5", "0"], {
       networkMode: "SMART_AUTO",
       proxyConfigured: true,
+      persistentProfiles: true,
+      maxPersistentProfiles: 25,
+      onExitIpChange: "switch-profile",
       verificationStorageEnabled: false,
       applicantDocument: "X1234567Z",
       applicantContact: "+34 600 123 456",
@@ -223,7 +284,10 @@ describe("中文统一入口", () => {
     const rendered = fixture.output.join("\n");
     expect(rendered).toContain("SMART_AUTO");
     expect(rendered).toContain("已配置");
-    expect(rendered).toContain("关闭");
+    expect(rendered).toContain("持久档案：开启");
+    expect(rendered).toContain("档案上限：25");
+    expect(rendered).toContain("出口 IP 变化：切换档案");
+    expect(rendered).toContain("验证码临时保存：关闭");
     expect(rendered).not.toContain("X1234567Z");
     expect(rendered).not.toContain("+34 600 123 456");
     expect(rendered).not.toContain("secret");

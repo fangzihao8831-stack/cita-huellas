@@ -32,6 +32,7 @@ function fixture(
   observedState: PageState,
   bodyText = "",
   hiddenBodyText = bodyText,
+  classify?: () => Promise<PageState>,
 ) {
   const caseId = "case-run-until";
   const runId = "run-run-until";
@@ -47,10 +48,12 @@ function fixture(
     dispatch: dispatchFinal,
   };
   const page = {
+    url: vi.fn(() => "https://sede.administracionespublicas.gob.es/icpplus/acCitar"),
     locator: vi.fn(() => ({
       innerText: vi.fn(async () => bodyText),
       textContent: vi.fn(async () => hiddenBodyText),
     })),
+    evaluate: vi.fn(async () => bodyText),
   };
   const adapter = new TomaDeHuellasAdapter({
     session: {
@@ -72,6 +75,14 @@ function fixture(
     recognizer: {
       recognize: vi.fn(() => observedState),
     } as never,
+    ...(classify === undefined
+      ? {}
+      : {
+          pageChangeObserver: {
+            classify: vi.fn(classify),
+            observe: vi.fn(async () => undefined),
+          } as never,
+        }),
   });
   return { adapter, dispatch };
 }
@@ -172,6 +183,44 @@ function fakePage() {
 }
 
 describe("adapter run-until stop points", () => {
+  it("classifies a no-slots response with a Cod. Oper. marker as an NIE shadow ban", async () => {
+    const { adapter } = fixture(
+      undefined,
+      PageState.NO_SLOTS,
+      "En este momento no hay citas disponibles. En breve, la Oficina pondrá a su disposición nuevas citas. Cod. Oper.: CD3BE8ED3E06585203A73CEC68A50819mol1 27/08/2026 11:32:49",
+    );
+
+    const result = await adapter.run({ maxTransitions: 5 });
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.NIE_SHADOW_BANNED,
+      finalState: PageState.NIE_SHADOW_BANNED,
+      reason: "NIE_SHADOW_BANNED",
+      shadowBanEvidence: {
+        operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
+        occurredAt: "27/08/2026 11:32:49",
+      },
+    });
+  });
+
+  it("does not classify a Cod. Oper. marker that exists only in hidden page text as an NIE shadow ban", async () => {
+    const hiddenMarker = "En este momento no hay citas disponibles. En breve, la Oficina pondrá a su disposición nuevas citas. Cod. Oper.: CD3BE8ED3E06585203A73CEC68A50819mol1 27/08/2026 11:32:49";
+    const { adapter } = fixture(
+      undefined,
+      PageState.NO_SLOTS,
+      "En este momento no hay citas disponibles.",
+      hiddenMarker,
+    );
+
+    const result = await adapter.run({ maxTransitions: 5 });
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.RETRY_SCHEDULED,
+      finalState: PageState.NO_SLOTS,
+      reason: "NO_SLOTS",
+    });
+  });
+
   it("stops when the live site reports that the applicant already has the maximum active appointments", async () => {
     const { adapter, dispatch } = fixture(
       undefined,
@@ -255,6 +304,25 @@ describe("adapter run-until stop points", () => {
       expect(dispatch).not.toHaveBeenCalled();
     },
   );
+
+  it("does not let a diagnostic observer override the recognized business state", async () => {
+    const { adapter, dispatch } = fixture(
+      "REVIEW",
+      PageState.REVIEW,
+      "",
+      "",
+      async () => PageState.SITE_ERROR,
+    );
+
+    const result = await adapter.run({ maxTransitions: 5 });
+
+    expect(result).toMatchObject({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      finalState: PageState.REVIEW,
+      reason: "RUN_UNTIL_CHECKPOINT_REACHED",
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
 
   it("fails closed when a known handler action lands on a changed page", async () => {
     const { adapter, dispatch } = transitionFixture({

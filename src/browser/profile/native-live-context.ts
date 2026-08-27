@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import type {
   Browser,
   BrowserContext,
@@ -10,13 +8,10 @@ import { installMaximizedPageWindows } from "./maximized-page.js";
 
 export function stableNativeContextPreferences(
   applicantIdentity: string,
-): Pick<BrowserContextOptions, "colorScheme"> {
+): Readonly<Record<string, never>> {
   const normalized = applicantIdentity.trim();
   if (!normalized) throw new Error("LIVE_BROWSER_IDENTITY_KEY_INVALID");
-  const firstByte = createHash("sha256").update(normalized, "utf8").digest()[0]!;
-  return Object.freeze({
-    colorScheme: firstByte % 2 === 0 ? "light" : "dark",
-  });
+  return Object.freeze({});
 }
 
 /**
@@ -27,6 +22,15 @@ export async function createNativeLiveBrowserContext(
   browser: Browser,
   options: BrowserContextOptions = {},
 ): Promise<BrowserContext> {
+  assertNativeLiveBrowserContextOptions(options);
+  const context = await browser.newContext(options);
+  installMaximizedPageWindows(context);
+  return context;
+}
+
+export function assertNativeLiveBrowserContextOptions(
+  options: BrowserContextOptions,
+): void {
   const identityHeaders = Object.keys(options.extraHTTPHeaders ?? {})
     .map((name) => name.toLocaleLowerCase("en"));
   if (
@@ -43,7 +47,4 @@ export async function createNativeLiveBrowserContext(
       name.startsWith("sec-ch-ua-")
     )
   ) throw new Error("LIVE_BROWSER_IDENTITY_OVERRIDE_FORBIDDEN");
-  const context = await browser.newContext(options);
-  installMaximizedPageWindows(context);
-  return context;
 }

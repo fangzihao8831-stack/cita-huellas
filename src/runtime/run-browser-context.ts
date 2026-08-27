@@ -5,11 +5,11 @@ import type {
   Page,
 } from "playwright";
 
-import { createMaximizedPage } from "../browser/maximized-page.js";
+import { createMaximizedPage } from "../browser/profile/maximized-page.js";
 import {
   createNativeLiveBrowserContext,
   stableNativeContextPreferences,
-} from "../browser/native-live-context.js";
+} from "../browser/profile/native-live-context.js";
 
 export interface RunContextBinding {
   readonly caseId: string;
@@ -80,23 +80,26 @@ export function waitBeforeLiveBrowserClose(
 }
 
 /**
- * Owns all browser state for one booking case run. The context is deliberately
- * never rebound, so cookies, local/session storage and selected slots cannot be
- * carried into another run.
+ * Owns all browser state for one booking case run. A context is never rebound
+ * while it is alive. Isolated bindings reject inherited state; persistent
+ * bindings may reuse disk-backed site state only across sequential contexts.
  */
 export class RunBoundBrowserContext {
   readonly #context: BrowserContext;
   readonly #binding: RunContextBinding;
   readonly #closeDelayMs: number;
+  readonly #clearCookiesOnClose: boolean;
   #pagePromise: Promise<Page> | null = null;
   #selectedSlot: string | null = null;
   #closed = false;
+  #closePromise: Promise<void> | null = null;
 
   private constructor(
     context: BrowserContext,
     binding: RunContextBinding,
     initialPage?: Page,
     closeOptions: RunContextCloseOptions = {},
+    clearCookiesOnClose = true,
   ) {
     const normalized = {
       caseId: requireIdentity(binding.caseId, "caseId"),
@@ -106,6 +109,7 @@ export class RunBoundBrowserContext {
     this.#context = context;
     this.#binding = normalized;
     this.#closeDelayMs = resolveCloseDelayMs(closeOptions);
+    this.#clearCookiesOnClose = clearCookiesOnClose;
     this.#pagePromise = initialPage === undefined
       ? null
       : Promise.resolve(initialPage);
@@ -165,6 +169,42 @@ export class RunBoundBrowserContext {
       );
     }
     return new RunBoundBrowserContext(context, binding, page, closeOptions);
+  }
+
+  /**
+   * Binds a persistent profile to one in-memory run while deliberately
+   * accepting its existing same-site state.  The context is still single-use
+   * for this run, but normal close preserves cookies and disk-backed storage.
+   */
+  public static async bindPersistentBlankPage(
+    context: BrowserContext,
+    binding: RunContextBinding,
+    page: Page,
+    closeOptions: RunContextCloseOptions = {},
+  ): Promise<RunBoundBrowserContext> {
+    const pages = context.pages();
+    if (
+      pages.length !== 1 ||
+      pages[0] !== page ||
+      page.url() !== "about:blank"
+    ) {
+      throw new BrowserContextBindingError(
+        "a persistent run must start with exactly one about:blank page",
+      );
+    }
+    const existing = bindings.get(context);
+    if (existing) {
+      throw new BrowserContextBindingError(
+        `BrowserContext is already bound to ${existing.caseId}/${existing.runId}`,
+      );
+    }
+    return new RunBoundBrowserContext(
+      context,
+      binding,
+      page,
+      closeOptions,
+      false,
+    );
   }
 
   public static async bindPreloadedEntry(
@@ -245,17 +285,27 @@ export class RunBoundBrowserContext {
   }
 
   public async close(): Promise<void> {
-    if (this.#closed) return;
+    if (this.#closePromise !== null) return this.#closePromise;
     this.#closed = true;
     this.#selectedSlot = null;
-    if (this.#closeDelayMs > 0) {
-      await waitBeforeLiveBrowserClose(this.#closeDelayMs);
-    }
-    try {
-      await this.#context.clearCookies();
-    } finally {
-      await this.#context.close();
-    }
+    this.#closePromise = (async () => {
+      if (this.#closeDelayMs > 0) {
+        await waitBeforeLiveBrowserClose(this.#closeDelayMs);
+      }
+      if (!this.#clearCookiesOnClose) {
+        await this.#context.close();
+        return;
+      }
+      try {
+        await this.#context.clearCookies();
+      } finally {
+        await this.#context.close();
+      }
+    })().catch((error) => {
+      this.#closePromise = null;
+      throw error;
+    });
+    return this.#closePromise;
   }
 }
 
@@ -274,6 +324,20 @@ export function bindFreshRunContextWithBlankPage(
   closeOptions?: RunContextCloseOptions,
 ): Promise<RunBoundBrowserContext> {
   return RunBoundBrowserContext.bindFreshBlankPage(
+    context,
+    binding,
+    page,
+    closeOptions,
+  );
+}
+
+export function bindPersistentRunContextWithBlankPage(
+  context: BrowserContext,
+  binding: RunContextBinding,
+  page: Page,
+  closeOptions?: RunContextCloseOptions,
+): Promise<RunBoundBrowserContext> {
+  return RunBoundBrowserContext.bindPersistentBlankPage(
     context,
     binding,
     page,

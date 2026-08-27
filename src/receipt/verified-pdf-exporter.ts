@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
-import { launchStealthChromium } from "../browser/stealth-chromium.js";
+import { launchStealthChromium } from "../browser/profile/stealth-chromium.js";
 
 export interface VerifiedPdfPublishInput {
   readonly caseId: string;

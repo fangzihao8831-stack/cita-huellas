@@ -15,9 +15,12 @@
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
-    "verification:on": "tsx scripts/configure-verification-storage.ts --on",
-    "verification:off": "tsx scripts/configure-verification-storage.ts --off",
-    "verification:status": "tsx scripts/configure-verification-storage.ts --status",
+    "debug:on": "tsx scripts/configure-debug-mode.ts --on",
+    "debug:off": "tsx scripts/configure-debug-mode.ts --off",
+    "debug:status": "tsx scripts/configure-debug-mode.ts --status",
+    "verification:on": "tsx scripts/configure-debug-mode.ts --on",
+    "verification:off": "tsx scripts/configure-debug-mode.ts --off",
+    "verification:status": "tsx scripts/configure-debug-mode.ts --status",
     "network:setup": "tsx scripts/configure-network-mode.ts",
     "test:offline": "npm run typecheck && npm test && npm run test:e2e",
     "status:live": "tsx scripts/inspect-live-status.ts",
@@ -26,9 +29,7 @@
   "dependencies": {
     "pdfjs-dist": "6.2.108",
     "playwright": "^1.58.2",
-    "playwright-extra": "4.3.6",
-    "proxy-chain": "^3.0.0",
-    "puppeteer-extra-plugin-stealth": "2.11.2"
+    "proxy-chain": "^3.0.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.58.2",

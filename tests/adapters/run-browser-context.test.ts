@@ -5,6 +5,7 @@ import {
   bindPreloadedRunContext,
   bindFreshRunContext,
   bindFreshRunContextWithBlankPage,
+  bindPersistentRunContextWithBlankPage,
   LIVE_BROWSER_CLOSE_DELAY_MS,
 } from "../../src/runtime/index.js";
 
@@ -128,6 +129,43 @@ describe("run-bound BrowserContext", () => {
         runId: "run-1",
       }),
     ).rejects.toThrow(/without cookies or origin storage/i);
+  });
+
+  it("binds a persistent about:blank page with existing site state and preserves it on close", async () => {
+    const context = fakeContext();
+    const page = { url: vi.fn(() => "about:blank") };
+    context.pages.mockReturnValue([page] as never);
+    context.storageState.mockResolvedValue({
+      cookies: [{ domain: ".example.test", name: "session", value: "opaque" }],
+      origins: [{ origin: "https://example.test", localStorage: [] }],
+    } as never);
+
+    const session = await bindPersistentRunContextWithBlankPage(
+      context as never,
+      { caseId: "case-persistent", runId: "run-persistent" },
+      page as never,
+    );
+
+    expect(await session.page()).toBe(page);
+    await Promise.all([session.close(), session.close()]);
+    expect(context.clearCookies).not.toHaveBeenCalled();
+    expect(context.close).toHaveBeenCalledOnce();
+  });
+
+  it("allows a persistent context close to be retried after the driver rejects", async () => {
+    const context = fakeContext();
+    const page = { url: vi.fn(() => "about:blank") };
+    context.pages.mockReturnValue([page] as never);
+    context.close.mockRejectedValueOnce(new Error("still connected")).mockResolvedValueOnce(undefined);
+    const session = await bindPersistentRunContextWithBlankPage(
+      context as never,
+      { caseId: "case-retry", runId: "run-retry" },
+      page as never,
+    );
+
+    await expect(session.close()).rejects.toThrow("still connected");
+    await expect(session.close()).resolves.toBeUndefined();
+    expect(context.close).toHaveBeenCalledTimes(2);
   });
 
   it("keeps a configured live context open for 500ms before closing it", async () => {

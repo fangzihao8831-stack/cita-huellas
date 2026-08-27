@@ -5,13 +5,38 @@ import {
   createStableLiveBrowserLaunchOptions,
   STABLE_LIVE_BROWSER_PROFILE,
 } from "../../src/browser/index.js";
+import { CENTRAL_BROWSER_PROFILE } from "../../src/browser/profile/browser-profile.js";
 
 describe("stable live browser profile", () => {
+  it("exposes one central profile without changing the existing browser settings", () => {
+    expect(CENTRAL_BROWSER_PROFILE).toEqual({
+      id: "playwright-chromium-es-es-v1",
+      context: {
+        locale: "es-ES",
+        timezoneId: "Europe/Madrid",
+        viewport: null,
+      },
+      launch: {
+        headless: false,
+        args: [
+          "--start-maximized",
+          "--lang=es-ES",
+          "--disable-blink-features=AutomationControlled",
+        ],
+        ignoreDefaultArgs: ["--enable-automation"],
+      },
+    });
+  });
+
   it("uses visible Playwright Chromium instead of the user's installed Chrome", () => {
     expect(STABLE_LIVE_BROWSER_PROFILE.id).toBe("playwright-chromium-es-es-v1");
     expect(createStableLiveBrowserLaunchOptions()).toEqual({
       headless: false,
-      args: ["--start-maximized", "--lang=es-ES"],
+      args: [
+        "--start-maximized",
+        "--lang=es-ES",
+        "--disable-blink-features=AutomationControlled",
+      ],
       ignoreDefaultArgs: ["--enable-automation"],
     });
     expect(createStableLiveBrowserLaunchOptions()).not.toHaveProperty("channel");

@@ -5,17 +5,43 @@ export interface RetainedLiveBrowser {
 /** Keeps one finished live window visible while the next attempt runs. */
 export class LatestLiveBrowserRetention {
   #current: RetainedLiveBrowser | null = null;
+  #pending = new Set<RetainedLiveBrowser>();
+  #tail: Promise<void> = Promise.resolve();
 
-  public async retain(next: RetainedLiveBrowser): Promise<void> {
-    const previous = this.#current;
-    this.#current = next;
-    await previous?.close();
+  public retain(next: RetainedLiveBrowser): Promise<void> {
+    return this.#enqueue(async () => {
+      const previous = this.#current;
+      await previous?.close();
+      this.#current = next;
+    });
   }
 
-  public async close(): Promise<void> {
-    const current = this.#current;
-    this.#current = null;
-    await current?.close();
+  public close(): Promise<void> {
+    return this.#enqueue(async () => {
+      for (const pending of this.#pending) {
+        await pending.close();
+        this.#pending.delete(pending);
+      }
+      const current = this.#current;
+      await current?.close();
+      this.#current = null;
+    });
+  }
+
+  public adoptPending(owner: RetainedLiveBrowser): Promise<void> {
+    return this.#enqueue(async () => {
+      this.#pending.add(owner);
+    });
+  }
+
+  public get pendingCount(): number {
+    return this.#pending.size;
+  }
+
+  #enqueue(operation: () => Promise<void>): Promise<void> {
+    const result = this.#tail.then(operation);
+    this.#tail = result.catch(() => undefined);
+    return result;
   }
 }
 

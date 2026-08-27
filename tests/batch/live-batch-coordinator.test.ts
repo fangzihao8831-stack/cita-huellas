@@ -50,6 +50,91 @@ describe("LiveBatchCoordinator", () => {
     expect(result.confirmedApplicantIds).toEqual(["A"]);
   });
 
+  it("waits the global switch delay before another applicant starts on the next route", async () => {
+    const controller = new AbortController();
+    let now = 0;
+    const attemptTimes: number[] = [];
+    const routePool = new LiveNetworkRoutePool(
+      createLiveNetworkRoutes(["http://proxy.test:8080"], { includeDirect: true }),
+      {
+        clock: () => new Date(now),
+        cooldownMs: 300_000,
+        leaseIdFactory: (() => {
+          let sequence = 0;
+          return () => `global-delay-${++sequence}`;
+        })(),
+      },
+    );
+
+    await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 15_000,
+      routePool,
+      clock: () => new Date(now),
+      idlePollMs: 15_000,
+      sleep: async (milliseconds) => {
+        now += milliseconds;
+      },
+      runAttempt: async () => {
+        attemptTimes.push(now);
+        if (attemptTimes.length === 2) controller.abort();
+        return { outcome: "NO_SLOTS" };
+      },
+      disableApplicant: async () => undefined,
+    }).run([{ id: "A" }, { id: "B" }], controller.signal);
+
+    expect(attemptTimes).toEqual([0, 15_000]);
+  });
+
+  it("does not start another worker until the active attempt finishes plus the switch delay", async () => {
+    const controller = new AbortController();
+    let now = 0;
+    let firstCompletedAt = 0;
+    let finishFirst!: () => void;
+    const firstFinished = new Promise<void>((resolve) => {
+      finishFirst = resolve;
+    });
+    const attemptTimes: number[] = [];
+    const routePool = new LiveNetworkRoutePool(
+      createLiveNetworkRoutes(["http://proxy.test:8080"], { includeDirect: true }),
+      {
+        clock: () => new Date(now),
+        cooldownMs: 300_000,
+        leaseIdFactory: (() => {
+          let sequence = 0;
+          return () => `serialized-${++sequence}`;
+        })(),
+      },
+    );
+
+    const running = new LiveBatchCoordinator({
+      threads: 2,
+      cycleDelayMs: 15_000,
+      routePool,
+      clock: () => new Date(now),
+      idlePollMs: 15_000,
+      sleep: async (milliseconds) => {
+        now += milliseconds;
+      },
+      runAttempt: async () => {
+        attemptTimes.push(now);
+        if (attemptTimes.length === 1) {
+          await firstFinished;
+          firstCompletedAt = now;
+        }
+        else controller.abort();
+        return { outcome: "NO_SLOTS" };
+      },
+      disableApplicant: async () => undefined,
+    }).run([{ id: "A" }, { id: "B" }], controller.signal);
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(attemptTimes).toEqual([0]);
+    finishFirst();
+    await running;
+    expect(attemptTimes[1]).toBeGreaterThanOrEqual(firstCompletedAt + 15_000);
+  });
+
   it("treats a selected checkpoint stop as healthy and never disables the applicant", async () => {
     const controller = new AbortController();
     let disabled = 0;
@@ -76,8 +161,8 @@ describe("LiveBatchCoordinator", () => {
   });
 
   it("requeues ACTION_REQUIRED after the cycle delay instead of stopping the batch", async () => {
-    const routePool = pool(1);
     let now = 0;
+    const routePool = pool(1, () => new Date(now));
     const attemptTimes: number[] = [];
     const runAttempt = vi.fn(async () => {
       attemptTimes.push(now);
@@ -110,7 +195,7 @@ describe("LiveBatchCoordinator", () => {
     expect(attemptTimes).toEqual([0, 1_000]);
     expect(disableApplicant).toHaveBeenCalledOnce();
     expect(routePool.snapshot()[0]).toMatchObject({
-      state: "AVAILABLE",
+      state: "COOLDOWN",
       failureCount: 0,
     });
   });
@@ -149,7 +234,7 @@ describe("LiveBatchCoordinator", () => {
   });
 
   it("disables an applicant when the website confirms an existing appointment", async () => {
-    const routePool = pool(1);
+    const routePool = pool(1, () => new Date(0));
     const runAttempt = vi.fn(async () => ({
       outcome: "EXISTING_APPOINTMENT" as const,
     }));
@@ -171,7 +256,7 @@ describe("LiveBatchCoordinator", () => {
     expect(runAttempt).toHaveBeenCalledOnce();
     expect(disableApplicant).toHaveBeenCalledOnce();
     expect(routePool.snapshot()[0]).toMatchObject({
-      state: "AVAILABLE",
+      state: "COOLDOWN",
       failureCount: 0,
     });
   });
@@ -327,15 +412,16 @@ describe("LiveBatchCoordinator", () => {
     expect(peerAborted).toBe(true);
   });
 
-  it("puts a denied route on cooldown and immediately retries through the next route", async () => {
+  it("cools a completed route and waits the configured switch delay before the next route", async () => {
     const controller = new AbortController();
+    let now = 0;
     const routePool = new LiveNetworkRoutePool(
       createLiveNetworkRoutes(["http://proxy-one.test", "http://proxy-two.test"], {
         includeDirect: false,
       }),
       {
         cooldownMs: 120_000,
-        clock: () => new Date(0),
+        clock: () => new Date(now),
         leaseIdFactory: (() => {
           let sequence = 0;
           return () => `lease-${++sequence}`;
@@ -346,9 +432,13 @@ describe("LiveBatchCoordinator", () => {
 
     await new LiveBatchCoordinator({
       threads: 1,
-      cycleDelayMs: 60_000,
+      cycleDelayMs: 15_000,
       routePool,
-      clock: () => new Date(0),
+      clock: () => new Date(now),
+      idlePollMs: 15_000,
+      sleep: async (milliseconds) => {
+        now += milliseconds;
+      },
       runAttempt: async (_applicant, lease) => {
         attemptedRoutes.push(lease.route.id);
         if (attemptedRoutes.length === 1) return { outcome: "PAGE_REJECTED" };
@@ -359,15 +449,43 @@ describe("LiveBatchCoordinator", () => {
     }).run([{ id: "A" }], controller.signal);
 
     expect(attemptedRoutes).toEqual(["PROXY_1", "PROXY_2"]);
+    expect(now).toBe(15_000);
     expect(routePool.snapshot()[0]).toMatchObject({
       id: "PROXY_1",
       state: "COOLDOWN",
       failureCount: 1,
     });
   });
+
+  it("retries the same applicant after its NIE is shadow banned", async () => {
+    let attempts = 0;
+    const runAttempt = vi.fn(async () => {
+      attempts += 1;
+      return attempts === 1
+        ? {
+          outcome: "NIE_SHADOW_BANNED" as const,
+          shadowBanEvidence: {
+            operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
+            occurredAt: "26/08/2026 22:19:17",
+          },
+        }
+        : { outcome: "CONFIRMED" as const };
+    });
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool: pool(1),
+      runAttempt,
+      disableApplicant: vi.fn(async () => undefined),
+    }).run([{ id: "A" }]);
+
+    expect(runAttempt).toHaveBeenCalledTimes(2);
+    expect(result.confirmedApplicantIds).toEqual(["A"]);
+    expect(result.remainingApplicantIds).toEqual([]);
+  });
 });
 
-function pool(count: number): LiveNetworkRoutePool {
+function pool(count: number, clock?: () => Date): LiveNetworkRoutePool {
   const routes = createLiveNetworkRoutes(
     Array.from({ length: Math.max(0, count - 1) }, (_, index) =>
       `http://proxy-${index}.test:8080`
@@ -376,6 +494,8 @@ function pool(count: number): LiveNetworkRoutePool {
   );
   let lease = 0;
   return new LiveNetworkRoutePool(routes, {
+    cooldownMs: 1,
+    ...(clock === undefined ? {} : { clock }),
     leaseIdFactory: () => `lease-${++lease}`,
   });
 }

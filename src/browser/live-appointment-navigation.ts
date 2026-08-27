@@ -72,15 +72,26 @@ export type LiveNavigationErrorCode =
   | "RECEIPT_OVERSIZE"
   | "RECEIPT_FORMAT_INVALID"
   | "RECEIPT_FETCH_FAILED"
+  | "RECEIPT_POPUP_NOT_OPENED"
   | "INTERACTION_REQUIRED"
   | "RATE_LIMITED"
   | "BLOCKED"
+  | "UNHEALTHY_PAGE"
   | "PROCEDURE_UNAVAILABLE"
+  | "NIE_SHADOW_BANNED"
   | "NO_SLOTS";
+
+export interface NieShadowBanEvidence {
+  readonly operationCode: string;
+  readonly occurredAt: string;
+}
 
 /** Contains a bounded category only; page text and URLs are deliberately excluded. */
 export class LiveNavigationError extends Error {
-  public constructor(readonly code: LiveNavigationErrorCode) {
+  public constructor(
+    readonly code: LiveNavigationErrorCode,
+    readonly shadowBanEvidence?: NieShadowBanEvidence,
+  ) {
     super(code);
     this.name = "LiveNavigationError";
   }
@@ -171,11 +182,66 @@ export interface ReceiptFetchInput extends BoundNavigationInput {
 }
 
 interface NavigationBudget {
-  readonly deadlineAt: number;
+  deadlineAt: number;
   readonly now: () => number;
   readonly actions: BrowserActionSequence;
   transitions: number;
   officeSelectionSubmitted: boolean;
+  requestSequence: number;
+  navigationSequence: number;
+  criticalProxyFailure: boolean;
+  actionRequestSequence: number;
+  actionNavigationSequence: number;
+}
+
+export function extractNieShadowBanEvidence(
+  pageUrl: string,
+  bodyText: string,
+): NieShadowBanEvidence | null {
+  let path: string;
+  try {
+    path = new URL(pageUrl).pathname.toLocaleLowerCase("en");
+  } catch {
+    return null;
+  }
+  if (path !== "/icpplus/accitar") return null;
+  if (!/en este momento no hay citas disponibles/i.test(bodyText)) return null;
+  if (!/en breve,?\s+la oficina pondr[aá] a su disposici[oó]n nuevas citas/i.test(bodyText)) return null;
+  const match = bodyText.match(
+    /Cod\.\s*Oper\.:\s*([A-Za-z0-9]{16,80})(?![A-Za-z0-9])\s+(\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}:\d{2})(?!\d)/i,
+  );
+  if (match === null) return null;
+  if (!validSpanishTimestamp(match[2]!)) return null;
+  return { operationCode: match[1]!, occurredAt: match[2]! };
+}
+
+export async function readNieShadowBanEvidence(
+  pageUrl: string,
+  readers: readonly (() => Promise<string>)[],
+): Promise<NieShadowBanEvidence | null> {
+  for (const read of readers) {
+    try {
+      const evidence = extractNieShadowBanEvidence(pageUrl, await read());
+      if (evidence !== null) return evidence;
+    } catch {
+      // Try the next DOM-reading strategy. The page result remains authoritative.
+    }
+  }
+  return null;
+}
+
+function validSpanishTimestamp(value: string): boolean {
+  const match = value.match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})$/);
+  if (match === null) return false;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (year < 2000 || year > 2200 || hour > 23 || minute > 59 || second > 59) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
 interface PageObservation {
@@ -185,6 +251,16 @@ interface PageObservation {
   readonly explicitEmpty: boolean;
   readonly appointmentRecordCount: number;
   readonly documentReadyState: DocumentReadyState;
+  readonly diagnostics: PageDiagnostics;
+}
+
+interface PageDiagnostics {
+  readonly finalUrl: string;
+  readonly matchedText: readonly string[];
+  readonly cssFailureCount: number;
+  readonly jsErrorCount: number;
+  readonly rejectionPage: boolean;
+  readonly classification: PageState;
 }
 
 const PROVINCE: SemanticControlSpec = {
@@ -392,7 +468,7 @@ function requireRemaining(budget: NavigationBudget): number {
 }
 
 function boundTimeout(budget: NavigationBudget, requested: number): number {
-  return Math.max(1, Math.min(requireRemaining(budget), requested));
+  return Math.max(1, Math.floor(Math.min(requireRemaining(budget), requested)));
 }
 
 function isBrowserTimeout(value: unknown): boolean {
@@ -561,12 +637,13 @@ export class LiveAppointmentNavigator {
     this.#assertBinding(input);
     const page = await input.session.page();
     const budget = this.#budget();
-    const observation = await this.#navigateToOptions(
-      page,
-      input.bookingCase,
-      budget,
-      input.preloadedEntry ?? false,
-    );
+    const observation = await this.#withNetworkActivity(page, budget, () =>
+      this.#navigateToOptions(
+        page,
+        input.bookingCase,
+        budget,
+        input.preloadedEntry ?? false,
+      ));
     return {
       state: PageState.OPTIONS,
       fingerprint: observation.fingerprint,
@@ -588,7 +665,8 @@ export class LiveAppointmentNavigator {
     this.#assertBinding(input);
     const page = await input.session.page();
     const budget = this.#budget();
-    await this.#navigateToOptions(page, input.bookingCase, budget);
+    await this.#withNetworkActivity(page, budget, () =>
+      this.#navigateToOptions(page, input.bookingCase, budget));
     return this.#queryAuthoritativeFromOptions(
       page,
       input.session,
@@ -679,13 +757,27 @@ export class LiveAppointmentNavigator {
     if (control === null) {
       throw new LiveNavigationError("RECEIPT_ENTRY_NOT_UNIQUE");
     }
-    return this.#fetchReceiptPopup(
-      page,
-      control,
-      pageOrigin,
-      maxBytes,
-      input.locator,
-    );
+    try {
+      return await this.#fetchReceiptPopup(
+        page,
+        control,
+        pageOrigin,
+        maxBytes,
+        input.locator,
+      );
+    } catch (error) {
+      if (!(error instanceof LiveNavigationError) ||
+        error.code !== "RECEIPT_POPUP_NOT_OPENED") throw error;
+      const fallbackTarget = await this.#receiptWindowOpenTarget(control, pageOrigin);
+      if (fallbackTarget === null) throw error;
+      return this.#fetchReceiptTarget(
+        page,
+        fallbackTarget,
+        pageOrigin,
+        maxBytes,
+        input.locator,
+      );
+    }
   }
 
   #budget(): NavigationBudget {
@@ -700,7 +792,49 @@ export class LiveAppointmentNavigator {
       actions: this.#actions,
       transitions: 0,
       officeSelectionSubmitted: false,
+      requestSequence: 0,
+      navigationSequence: 0,
+      criticalProxyFailure: false,
+      actionRequestSequence: 0,
+      actionNavigationSequence: 0,
     };
+  }
+
+  async #withNetworkActivity<T>(
+    page: Page,
+    budget: NavigationBudget,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const onRequest = (): void => {
+      budget.requestSequence += 1;
+    };
+    const onFrameNavigated = (frame: import("playwright").Frame): void => {
+      if (frame !== page.mainFrame()) return;
+      budget.navigationSequence += 1;
+      budget.criticalProxyFailure = false;
+    };
+    const onRequestFailed = (request: import("playwright").Request): void => {
+      if (!this.#initialRequestUsesProxy) return;
+      if (!["document", "script", "stylesheet"].includes(request.resourceType())) return;
+      const code = safeErrorCode(request.failure()?.errorText);
+      if (
+        code !== undefined &&
+        code !== "ERR_ABORTED" &&
+        SAFE_NAVIGATION_ERROR_CODES.has(code)
+      ) {
+        budget.criticalProxyFailure = true;
+      }
+    };
+    page.on("request", onRequest);
+    page.on("framenavigated", onFrameNavigated);
+    page.on("requestfailed", onRequestFailed);
+    try {
+      return await operation();
+    } finally {
+      page.off("request", onRequest);
+      page.off("framenavigated", onFrameNavigated);
+      page.off("requestfailed", onRequestFailed);
+    }
   }
 
   #assertBinding(input: BoundNavigationInput): void {
@@ -713,6 +847,17 @@ export class LiveAppointmentNavigator {
       throw new LiveNavigationError("TRANSITION_LIMIT");
     }
     budget.transitions += 1;
+  }
+
+  async #clickStateAction(
+    page: Page,
+    locator: Locator,
+    budget: NavigationBudget,
+    timeout: number,
+  ): Promise<void> {
+    budget.actionRequestSequence = budget.requestSequence;
+    budget.actionNavigationSequence = budget.navigationSequence;
+    await budget.actions.click(page, locator, { timeout });
   }
 
   async #navigateToOptions(
@@ -792,19 +937,65 @@ export class LiveAppointmentNavigator {
       new Set([PageState.PROVINCE]),
       undefined,
     );
-    await this.#observePageChange(page, observation, "BEFORE", budget.transitions);
+    await this.#observePageChange(page, observation, "BEFORE", budget);
     while (observation.state !== PageState.OPTIONS) {
       const allowed = this.#allowedAfter(observation.state);
       if (allowed.length === 0) throw new LiveNavigationError("POSTCONDITION_FAILED");
       this.#consumeTransition(budget);
-      await this.#executeState(page, bookingCase, observation, budget);
-      observation = await this.#waitForState(
-        page,
-        budget,
-        new Set(allowed),
-        observation,
-      );
-      await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+      try {
+        await this.#executeState(page, bookingCase, observation, budget);
+      } catch (error) {
+        if (error instanceof LiveNavigationError) throw error;
+        if (remainingMs(budget) <= 1) {
+          throw new LiveNavigationError("DEADLINE_EXCEEDED");
+        }
+        const navigationCode = safeErrorCode(
+          error instanceof Error ? error.message : error,
+        );
+        if (navigationCode !== undefined && SAFE_PROXY_ERROR_CODES.has(navigationCode)) {
+          throw new LiveNavigationError("PROXY_TRANSPORT_ERROR");
+        }
+        throw error;
+      }
+      try {
+        observation = await this.#waitForState(
+          page,
+          budget,
+          new Set(allowed),
+          observation,
+        );
+      } catch (error) {
+        if (
+          error instanceof LiveNavigationError &&
+          error.code === "NO_PROGRESS" &&
+          this.#initialRequestUsesProxy &&
+          budget.criticalProxyFailure
+        ) {
+          throw new LiveNavigationError("PROXY_TRANSPORT_ERROR");
+        }
+        if (
+          error instanceof LiveNavigationError &&
+          error.code === "NO_PROGRESS" &&
+          budget.requestSequence === budget.actionRequestSequence &&
+          budget.navigationSequence === budget.actionNavigationSequence
+        ) {
+          const current = await this.#observe(page);
+          if (current.fingerprint === observation.fingerprint) {
+            await this.#executeState(page, bookingCase, current, budget);
+            observation = await this.#waitForState(
+              page,
+              budget,
+              new Set(allowed),
+              current,
+            );
+          } else {
+            throw error;
+          }
+        } else {
+          throw error;
+        }
+      }
+      await this.#observePageChange(page, observation, "AFTER", budget);
     }
     return observation;
   }
@@ -959,7 +1150,7 @@ export class LiveAppointmentNavigator {
           await this.#beforeProcedureSubmit?.(page, procedure);
         }
         const accept = await requireSemanticControl(page, ACCEPT, "province continue");
-        await budget.actions.click(page, accept, { timeout });
+        await this.#clickStateAction(page, accept, budget, timeout);
         if (office) budget.officeSelectionSubmitted = true;
         return;
       }
@@ -974,7 +1165,7 @@ export class LiveAppointmentNavigator {
         if (!procedure) throw new LiveNavigationError("PROCEDURE_UNAVAILABLE");
         await this.#beforeProcedureSubmit?.(page, procedure);
         const accept = await requireSemanticControl(page, ACCEPT, "procedure continue");
-        await budget.actions.click(page, accept, { timeout });
+        await this.#clickStateAction(page, accept, budget, timeout);
         return;
       }
       case PageState.OFFICE: {
@@ -1017,7 +1208,7 @@ export class LiveAppointmentNavigator {
           await this.#beforeProcedureSubmit?.(page, procedure);
         }
         const accept = await requireSemanticControl(page, ACCEPT, "office continue");
-        await budget.actions.click(page, accept, { timeout });
+        await this.#clickStateAction(page, accept, budget, timeout);
         budget.officeSelectionSubmitted = true;
         return;
       }
@@ -1031,7 +1222,7 @@ export class LiveAppointmentNavigator {
           "information continue",
           timeout,
         );
-        await budget.actions.click(page, control, { timeout });
+        await this.#clickStateAction(page, control, budget, timeout);
         return;
       }
       case PageState.ACCESS_BRANCH: {
@@ -1040,7 +1231,7 @@ export class LiveAppointmentNavigator {
           ACCESS_WITHOUT_CERTIFICATE,
           "access without certificate",
         );
-        await budget.actions.click(page, access, { timeout });
+        await this.#clickStateAction(page, access, budget, timeout);
         return;
       }
       case PageState.IDENTITY: {
@@ -1087,7 +1278,7 @@ export class LiveAppointmentNavigator {
           );
         }
         const accept = await requireSemanticControl(page, ACCEPT, "identity continue");
-        await budget.actions.click(page, accept, { timeout });
+        await this.#clickStateAction(page, accept, budget, timeout);
         return;
       }
       default:
@@ -1130,14 +1321,29 @@ export class LiveAppointmentNavigator {
         await page.waitForTimeout(Math.min(this.#pollIntervalMs, requireRemaining(budget)));
         continue;
       }
+      if (hasCapability(observation.capabilities, "rateLimitedPage")) {
+        await this.#observePageChange(page, observation, "AFTER", budget);
+        throw new LiveNavigationError("RATE_LIMITED");
+      }
+      if (observation.state === PageState.BLOCKED) {
+        await this.#observePageChange(page, observation, "AFTER", budget);
+        throw new LiveNavigationError("BLOCKED");
+      }
+      if (observation.state === PageState.INTERACTION_GATE) {
+        await this.#observePageChange(page, observation, "AFTER", budget);
+        throw new LiveNavigationError("INTERACTION_REQUIRED");
+      }
       if (
         observation.explicitEmpty ||
         observation.state === PageState.CONFIRMED ||
         observation.state === PageState.RECEIPT
       ) {
-        return this.#proofFromObservation(page, observation);
+        const proof = await this.#proofFromObservation(page, observation);
+        await this.#observePageChange(page, observation, "AFTER", budget);
+        return proof;
       }
       if (observation.state === PageState.AMBIGUOUS_PAGE) {
+        await this.#observePageChange(page, observation, "AFTER", budget);
         throw new LiveNavigationError("AMBIGUOUS_RESULT");
       }
       if (
@@ -1145,6 +1351,7 @@ export class LiveAppointmentNavigator {
         observation.state !== PageState.UNKNOWN &&
         observation.state !== PageState.OPTIONS
       ) {
+        await this.#observePageChange(page, observation, "AFTER", budget);
         throw new LiveNavigationError("UNRECOGNIZED_RESULT");
       }
       if (observation.fingerprint === previous) noProgress += 1;
@@ -1271,24 +1478,33 @@ export class LiveAppointmentNavigator {
         ) {
           return { ...observation, state: PageState.OFFICE };
         }
-        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        const shadowBanEvidence = await readNieShadowBanEvidence(page.url(), [
+          () => page.locator("body").innerText({
+            timeout: Math.min(1_000, requireRemaining(budget)),
+          }),
+          () => page.evaluate(() => document.body?.innerText ?? ""),
+        ]);
+        await this.#observePageChange(page, observation, "AFTER", budget);
+        if (shadowBanEvidence !== null) {
+          throw new LiveNavigationError("NIE_SHADOW_BANNED", shadowBanEvidence);
+        }
         throw new LiveNavigationError("NO_SLOTS");
       }
       if (observation.state === PageState.INTERACTION_GATE) {
-        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        await this.#observePageChange(page, observation, "AFTER", budget);
         throw new LiveNavigationError("INTERACTION_REQUIRED");
       }
       if (hasCapability(observation.capabilities, "rateLimitedPage")) {
-        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        await this.#observePageChange(page, observation, "AFTER", budget);
         throw new LiveNavigationError("RATE_LIMITED");
       }
       if (observation.state === PageState.BLOCKED) {
-        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        await this.#observePageChange(page, observation, "AFTER", budget);
         throw new LiveNavigationError("BLOCKED");
       }
       if (allowed.has(observation.state)) return observation;
       if (observation.state === PageState.AMBIGUOUS_PAGE) {
-        await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+        await this.#observePageChange(page, observation, "AFTER", budget);
         throw new LiveNavigationError("POSTCONDITION_FAILED");
       }
       // A slow server-rendered response can leave a committed document in the
@@ -1312,11 +1528,11 @@ export class LiveAppointmentNavigator {
         else noProgress = 0;
         previous = observation.fingerprint;
         if (noProgress >= this.#maxNoProgressPolls) {
-          await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+          await this.#observePageChange(page, observation, "AFTER", budget);
           throw new LiveNavigationError("NO_PROGRESS");
         }
         if (budget.now() - startedAt >= this.#transitionDwellMs) {
-          await this.#observePageChange(page, observation, "AFTER", budget.transitions);
+          await this.#observePageChange(page, observation, "AFTER", budget);
           throw new LiveNavigationError("DWELL_EXCEEDED");
         }
       }
@@ -1326,7 +1542,7 @@ export class LiveAppointmentNavigator {
 
   async #observe(page: Page): Promise<PageObservation> {
     const capabilities = await this.#capabilityExtractor.extract(page);
-    const state = this.#pageRecognizer.recognize(capabilities);
+    const recognizedState = this.#pageRecognizer.recognize(capabilities);
     const structural = await page.evaluate(() => {
       return {
         bodyText: document.body?.innerText ?? "",
@@ -1347,6 +1563,8 @@ export class LiveAppointmentNavigator {
     const explicitEmpty = EXPLICIT_EMPTY_PATTERNS.some((pattern) =>
       pattern.test(normalizedBody)
     );
+    const state = recognizedState;
+    const rejectionPage = hasCapability(capabilities, "blockedPage");
     const capabilityNames = CAPABILITY_NAMES.filter((name) =>
       hasCapability(capabilities, name)
     );
@@ -1364,6 +1582,14 @@ export class LiveAppointmentNavigator {
       explicitEmpty,
       appointmentRecordCount: structural.appointmentRecordCount,
       documentReadyState: structural.documentReadyState,
+      diagnostics: {
+        finalUrl: capabilities.path,
+        matchedText: capabilities.semanticText,
+        cssFailureCount: 0,
+        jsErrorCount: 0,
+        rejectionPage,
+        classification: state,
+      },
     };
   }
 
@@ -1371,16 +1597,24 @@ export class LiveAppointmentNavigator {
     page: Page,
     observation: PageObservation,
     phase: "BEFORE" | "AFTER",
-    transition: number,
+    budget: NavigationBudget,
   ): Promise<void> {
     if (!this.#pageChangeObserver) return;
-    await this.#pageChangeObserver.observe({
-      phase,
-      transition,
-      state: observation.state,
-      page,
-      capabilities: observation.capabilities,
-    });
+    const startedAt = budget.now();
+    try {
+      await this.#pageChangeObserver.observe({
+        phase,
+        transition: budget.transitions,
+        state: observation.state,
+        page,
+        capabilities: observation.capabilities,
+        diagnostics: observation.diagnostics,
+      });
+    } catch {
+      // Diagnostics are best-effort and must never replace a business result.
+    } finally {
+      budget.deadlineAt += Math.max(0, budget.now() - startedAt);
+    }
   }
 
   async #uniqueReceiptTarget(page: Page): Promise<URL | null> {
@@ -1421,6 +1655,24 @@ export class LiveAppointmentNavigator {
     if (!/^https?:$/.test(target.protocol) || target.username !== "" || target.password !== "") {
       throw new LiveNavigationError("RECEIPT_CROSS_ORIGIN");
     }
+    return target;
+  }
+
+  async #receiptWindowOpenTarget(
+    control: Locator,
+    origin: string,
+  ): Promise<URL | null> {
+    const value = await control.evaluate((element) => ({
+      id: element.id,
+      onclick: element.getAttribute("onclick") ?? "",
+      baseUrl: document.location.href,
+    }));
+    if (value.id !== "btnImprimir") return null;
+    const rawTarget = value.onclick.match(
+      /^(?:javascript:\s*)?window\.open\(\s*(['"])([^'"]+)\1\s*(?:,|\))/i,
+    )?.[2];
+    if (rawTarget === undefined) return null;
+    const target = this.#assertReceiptOrigin(new URL(rawTarget, value.baseUrl).href, origin);
     return target;
   }
 
@@ -1724,7 +1976,7 @@ export class LiveAppointmentNavigator {
       try {
         const timeout = new Promise<Page>((_resolve, reject) => {
           timer = setTimeout(
-            () => reject(new LiveNavigationError("RECEIPT_FETCH_FAILED")),
+            () => reject(new LiveNavigationError("RECEIPT_POPUP_NOT_OPENED")),
             this.#transitionDwellMs,
           );
         });
@@ -2102,6 +2354,7 @@ export class SanitizedErrorEvidenceCollector {
   readonly #page: Page | undefined;
   #httpStatus: number | null | undefined;
   #navigationError: string | undefined;
+  #proxyErrorCode: string | undefined;
   readonly #onResponse: (response: Response) => void;
   readonly #onRequestFailed: (request: Request) => void;
 
@@ -2114,9 +2367,20 @@ export class SanitizedErrorEvidenceCollector {
       ) {
         this.#httpStatus = response.status();
         this.#navigationError = undefined;
+        this.#proxyErrorCode = undefined;
       }
     };
     this.#onRequestFailed = (request) => {
+      if (
+        ["script", "stylesheet"].includes(request.resourceType()) &&
+        request.frame() === request.frame().page().mainFrame()
+      ) {
+        const proxyErrorCode = safeErrorCode(
+          request.failure()?.errorText,
+          SAFE_PROXY_ERROR_CODES,
+        );
+        if (proxyErrorCode !== undefined) this.#proxyErrorCode = proxyErrorCode;
+      }
       if (
         request.resourceType() === "document" &&
         request.frame() === request.frame().page().mainFrame()
@@ -2169,6 +2433,12 @@ export class SanitizedErrorEvidenceCollector {
       ...(input.navigationError === undefined
         ? { navigationError: this.#navigationError }
         : {}),
+    });
+  }
+
+  public captureStallErrorEvidence(): ErrorEvidence {
+    return SanitizedErrorEvidenceCollector.sanitize({
+      proxyErrorCode: this.#proxyErrorCode,
     });
   }
 

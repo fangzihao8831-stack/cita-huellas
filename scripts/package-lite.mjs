@@ -200,12 +200,12 @@ async function writeReleasePackage() {
       start: "node dist/scripts/cita.js",
       "status:live": "node dist/scripts/inspect-live-status.js",
       "network:setup": "node dist/scripts/configure-network-mode.js",
-      "verification:on":
-        "node dist/scripts/configure-verification-storage.js --on",
-      "verification:off":
-        "node dist/scripts/configure-verification-storage.js --off",
-      "verification:status":
-        "node dist/scripts/configure-verification-storage.js --status",
+      "debug:on": "node dist/scripts/configure-debug-mode.js --on",
+      "debug:off": "node dist/scripts/configure-debug-mode.js --off",
+      "debug:status": "node dist/scripts/configure-debug-mode.js --status",
+      "verification:on": "node dist/scripts/configure-debug-mode.js --on",
+      "verification:off": "node dist/scripts/configure-debug-mode.js --off",
+      "verification:status": "node dist/scripts/configure-debug-mode.js --status",
       "cancel:execute":
         "node dist/scripts/execute-cancellation.js",
     },

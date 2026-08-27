@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 
-import type { Browser, Page } from "playwright";
+import type { Page } from "playwright";
 
 import {
   TomaDeHuellasAdapter,
@@ -47,17 +47,18 @@ import {
 } from "../interaction/verification.js";
 import type { LiveNetworkRoute } from "../network/live-network-route.js";
 import {
-  prepareLiveProxyEnvironment,
-  type PreparedLiveProxyEnvironment,
-} from "../network/live-proxy-bridge.js";
+  DEFAULT_LIVE_NETWORK_SETTINGS,
+} from "../network/live-network-settings.js";
 import type {
   CommitConfirmationInput,
   DurableConfirmation,
 } from "../orchestration/types.js";
 import { JsonlPageChangeMonitor } from "../observability/page-change-monitor.js";
+import {
+  readDebugModeState,
+  type DebugModeState,
+} from "../observability/debug-mode.js";
 import { DiscordBookingNotifier } from "../notifications/discord-booking-notifier.js";
-import { loadDiscordNotificationConfig } from "../notifications/discord-config.js";
-import { DiscordWebhookClient } from "../notifications/discord-webhook-client.js";
 import {
   VerifiedPdfExporter,
   type PublishedPdfEvidence,
@@ -71,7 +72,6 @@ import {
   LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
   LIVE_BROWSER_TARGET_SETTLE_MS,
 } from "../runtime/browser-action-sequence.js";
-import { createIsolatedLiveRunContext } from "../runtime/run-browser-context.js";
 import {
   FinalSubmitDispatchError,
   type FinalSubmitCommand,
@@ -89,11 +89,16 @@ import {
 } from "../sms/index.js";
 import {
   DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
-  launchHeadedChromium,
+  openLiveBrowserRuntime,
+  type LiveBrowserPersistentProfileSettings,
 } from "./live-browser.js";
-import { liveHarContextOptions } from "../observability/live-har-capture.js";
+import type { LiveBrowserRuntimeOwner } from "../browser/profile/persistent-live-context.js";
+import {
+  liveHarContextOptions,
+} from "../observability/live-har-capture.js";
 import {
   keepLiveBrowserOpen,
+  LatestLiveBrowserRetention,
   latestLiveBrowserRetention,
 } from "./live-browser-retention.js";
 
@@ -106,9 +111,13 @@ export interface ApplicantAttemptExecutionInput {
   readonly workspaceRoot: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly clock: () => Date;
+  readonly profileSettings: PersistentProfileRuntimeSettings;
   readonly verificationModelEvalDir?: string;
   readonly verificationLog?: (message: string) => void;
   readonly runUntil?: RunUntilCheckpoint;
+  readonly onWebsiteConfirmed?: (confirmation: DurableConfirmation) => Promise<void>;
+  readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
+  readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
 }
 
 export type ApplicantAttemptExecution = (
@@ -127,6 +136,10 @@ export interface RunApplicantAttemptOptions {
   readonly clock?: () => Date;
   readonly runIdFactory?: () => string;
   readonly execute?: ApplicantAttemptExecution;
+  readonly profileSettings?: PersistentProfileRuntimeSettings;
+  readonly onWebsiteConfirmed?: (confirmation: DurableConfirmation) => Promise<void>;
+  readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
+  readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
 }
 
 export interface PublishApplicantConfirmationInput {
@@ -272,10 +285,13 @@ export async function runApplicantAttempt(
     nextRunAt: null,
     now,
   });
+  const workspaceRoot = options.workspaceRoot ?? process.cwd();
+  const debugModeState = await readApplicantAttemptDebugModeState(workspaceRoot);
   const execute = options.execute ?? ((input) => executeLiveApplicantAttempt(
     input,
     options.publicEntryUrl ?? PUBLIC_ENTRY_URL,
     options.procedureEntryUrl ?? ICPPLUS_ENTRY_URL,
+    debugModeState,
   ));
   const result = await execute({
     applicant,
@@ -283,15 +299,27 @@ export async function runApplicantAttempt(
     route,
     runId,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
-    workspaceRoot: options.workspaceRoot ?? process.cwd(),
+    workspaceRoot,
     environment: options.environment ?? process.env,
     clock,
+    profileSettings: options.profileSettings ?? {
+      persistentProfiles: DEFAULT_LIVE_NETWORK_SETTINGS.persistentProfiles,
+      maxPersistentProfiles: DEFAULT_LIVE_NETWORK_SETTINGS.maxPersistentProfiles,
+      onExitIpChange: DEFAULT_LIVE_NETWORK_SETTINGS.onExitIpChange,
+    },
     ...(options.verificationModelEvalDir === undefined
       ? {}
       : { verificationModelEvalDir: options.verificationModelEvalDir }),
     ...(options.verificationLog === undefined
       ? {}
       : { verificationLog: options.verificationLog }),
+    ...(options.onWebsiteConfirmed === undefined
+      ? {}
+      : { onWebsiteConfirmed: options.onWebsiteConfirmed }),
+    ...(options.onPostConfirmationFailure === undefined
+      ? {}
+      : { onPostConfirmationFailure: options.onPostConfirmationFailure }),
+    ...(options.onPdfPublished === undefined ? {} : { onPdfPublished: options.onPdfPublished }),
     ...(options.runUntil === undefined ? {} : { runUntil: options.runUntil }),
   });
   return batchResult(result);
@@ -301,17 +329,18 @@ async function executeLiveApplicantAttempt(
   input: ApplicantAttemptExecutionInput,
   publicEntryUrl: string,
   procedureEntryUrl: string,
+  debugModeState: DebugModeState,
 ): Promise<AdapterRunResult> {
   if (input.signal?.aborted) return stoppedResult();
-  let browser: Browser | null = null;
-  let session: Awaited<ReturnType<typeof createIsolatedLiveRunContext>> | null = null;
+  let session: RunBoundBrowserContext | null = null;
+  let runtime: LiveBrowserRuntimeOwner | null = null;
   let collector: SanitizedErrorEvidenceCollector | null = null;
   let dispatcher: InMemoryFinalSubmitDispatcher | null = null;
   let abortBeforeSubmit: (() => void) | null = null;
-  let preparedProxy: PreparedLiveProxyEnvironment | null = null;
   let pageChangeObserver: JsonlPageChangeMonitor | null = null;
   let smsSession: BarcelonaSmsSession | null = null;
   try {
+    await latestLiveBrowserRetention.close();
     const smsConfig = loadBarcelonaAutoFicationsConfig(
       input.bookingCase.provincePreference,
       input.environment,
@@ -328,22 +357,26 @@ async function executeLiveApplicantAttempt(
             }),
       });
     }
-    preparedProxy = await prepareLiveProxyEnvironment(
-      input.route.environment(input.environment),
-    );
-    browser = await launchHeadedChromium({}, preparedProxy.environment);
-    if (input.signal?.aborted) return stoppedResult();
     const harContextOptions = await liveHarContextOptions(
       input.workspaceRoot,
       input.runId,
       input.environment,
+      debugModeState,
     );
-    session = await createIsolatedLiveRunContext(
-      browser,
-      { caseId: input.bookingCase.caseId, runId: input.runId },
-      { ...DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS, ...harContextOptions },
-      { identityKey: applicantIdentityKey(input.applicant.id) },
-    );
+    const opened = await openLiveBrowserRuntime({
+      route: input.route,
+      environment: input.environment,
+      profileSettings: input.profileSettings,
+      binding: { caseId: input.bookingCase.caseId, runId: input.runId },
+      identityKey: applicantIdentityKey(input.applicant.id),
+      contextOptions: {
+        ...DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
+        ...harContextOptions,
+      },
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    session = opened.session;
+    runtime = opened.runtime;
     abortBeforeSubmit = () => {
       if (!dispatcher?.claimed) void session?.close().catch(() => undefined);
     };
@@ -358,22 +391,24 @@ async function executeLiveApplicantAttempt(
       targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS,
       targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
     });
-    pageChangeObserver = new JsonlPageChangeMonitor({
-      outputDirectory: resolve(input.workspaceRoot, "reports", "run-timelines"),
+    pageChangeObserver = await createRunTimelineMonitor({
+      workspaceRoot: input.workspaceRoot,
       caseId: input.bookingCase.caseId,
       runId: input.runId,
+      debugModeState,
     });
-    pageChangeObserver.start(page, {
-      routeId: input.route.id,
-      routeKind: input.route.kind,
-    });
+    pageChangeObserver = startRunTimelineMonitorBestEffort(
+      pageChangeObserver,
+      page,
+      { routeId: input.route.id, routeKind: input.route.kind },
+    );
     const navigator = new LiveAppointmentNavigator({
       publicEntryUrl,
       procedureEntryUrl,
       initialRequestUsesProxy: input.route.kind === "PROXY",
       actionSequence: actions,
       clock: input.clock,
-      pageChangeObserver,
+      ...(pageChangeObserver === null ? {} : { pageChangeObserver }),
     });
     await navigator.navigateToOptions({
       session,
@@ -413,6 +448,7 @@ async function executeLiveApplicantAttempt(
     });
     const verificationStorage = new VerificationStorage({
       workspaceRoot: input.workspaceRoot,
+      debugModeState,
     });
     const adapter = new TomaDeHuellasAdapter({
       session,
@@ -438,7 +474,7 @@ async function executeLiveApplicantAttempt(
           : { log: input.verificationLog }),
       }),
       confirmationProvider,
-      pageChangeObserver,
+      ...(pageChangeObserver === null ? {} : { pageChangeObserver }),
       ...(input.runUntil === undefined ? {} : { runUntil: input.runUntil }),
     });
     const adapterResult = await adapter.run({
@@ -459,19 +495,27 @@ async function executeLiveApplicantAttempt(
       ));
     }
     const pdfRoot = resolve(input.workspaceRoot, "output", "pdf");
-    await publishApplicantConfirmationBestEffort({
-      applicant: input.applicant,
-      bookingCase: input.bookingCase,
-      runId: input.runId,
-      session,
+    if (session === null) throw new Error("CONFIRMED_SESSION_MISSING");
+    const confirmedSession = session;
+    await persistConfirmationBeforePostProcessing({
       confirmation,
-      receipt: navigator,
-      exporter: new VerifiedPdfExporter(pdfRoot),
-      ...notificationFor(input.environment, pdfRoot),
-    }, input.verificationLog);
+      ...(input.onWebsiteConfirmed === undefined
+        ? {}
+        : { onWebsiteConfirmed: input.onWebsiteConfirmed }),
+      ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
+      postProcess: () => publishApplicantConfirmationBestEffort({
+        applicant: input.applicant,
+        bookingCase: input.bookingCase,
+        runId: input.runId,
+        session: confirmedSession,
+        confirmation,
+        receipt: navigator,
+        exporter: new VerifiedPdfExporter(pdfRoot),
+      }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished),
+    });
     return await recordTimelineResult(pageChangeObserver, adapterResult);
   } catch (error) {
-    await pageChangeObserver?.recordFailure(error);
+    await recordTimelineFailureBestEffort(pageChangeObserver, error);
     return await recordTimelineResult(pageChangeObserver, executionFailure(error));
   } finally {
     if (abortBeforeSubmit !== null) {
@@ -482,40 +526,135 @@ async function executeLiveApplicantAttempt(
     if (!keepLiveBrowserOpen(input.environment)) {
       await smsSession?.releaseIfUnused().catch(() => undefined);
     }
-    if (
-      keepLiveBrowserOpen(input.environment) &&
-      session !== null &&
-      browser !== null
-    ) {
-      const retainedSession = session;
-      const retainedBrowser = browser;
-      const retainedProxy = preparedProxy;
-      session = null;
-      browser = null;
-      preparedProxy = null;
-      await latestLiveBrowserRetention.retain({
-        close: async () => {
-          await retainedSession.close().catch(() => undefined);
-          await retainedBrowser.close().catch(() => undefined);
-          await retainedProxy?.close().catch(() => undefined);
-        },
-      });
-    } else {
-      await session?.close().catch(() => undefined);
-      await browser?.close().catch(() => undefined);
-      await preparedProxy?.close().catch(() => undefined);
-    }
+    await finalizeLiveApplicantRuntime({
+      runtime,
+      session,
+      keepOpen: keepLiveBrowserOpen(input.environment),
+      retention: latestLiveBrowserRetention,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
+    });
   }
+}
+
+export async function persistConfirmationBeforePostProcessing(input: {
+  readonly confirmation: DurableConfirmation;
+  readonly onWebsiteConfirmed?: (confirmation: DurableConfirmation) => Promise<void>;
+  readonly postProcess: () => Promise<void>;
+  readonly log?: (message: string) => void;
+}): Promise<void> {
+  try {
+    await input.onWebsiteConfirmed?.(input.confirmation);
+  } catch {
+    input.log?.("[post-confirmation] CONFIRMATION_STATUS_PERSIST_FAILED");
+  }
+  await input.postProcess();
+}
+
+export async function finalizeLiveApplicantRuntime(input: {
+  readonly runtime: LiveBrowserRuntimeOwner | null;
+  readonly session: RunBoundBrowserContext | null;
+  readonly keepOpen: boolean;
+  readonly retention?: LatestLiveBrowserRetention;
+  readonly signal?: AbortSignal;
+  readonly log?: (message: string) => void;
+}): Promise<void> {
+  const retention = input.retention ?? latestLiveBrowserRetention;
+  const owner = input.runtime ?? input.session;
+  if (owner === null) return;
+  try {
+    if (input.keepOpen && input.runtime !== null) await retention.retain(input.runtime);
+    else {
+      await waitBeforeBrowserClose(input.signal);
+      await owner.close();
+    }
+  } catch {
+    await retention.adoptPending(owner);
+    input.log?.("[browser-cleanup] PENDING_RETRY");
+  }
+}
+
+const BROWSER_RESULT_DISPLAY_MS = 2_000;
+
+async function waitBeforeBrowserClose(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  await new Promise<void>((resolveDelay) => {
+    const timer = setTimeout(finish, BROWSER_RESULT_DISPLAY_MS);
+    signal?.addEventListener("abort", finish, { once: true });
+    function finish(): void {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolveDelay();
+    }
+  });
 }
 
 export async function publishApplicantConfirmationBestEffort(
   input: PublishApplicantConfirmationInput,
   log?: (message: string) => void,
+  onFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>,
+  onPublished?: (published: PublishedPdfEvidence) => Promise<void>,
 ): Promise<void> {
+  const confirmedCase = recordAppointmentConfirmation(input.bookingCase, {
+    confirmationId: input.confirmation.locator,
+    source: input.confirmation.source,
+    confirmedAt: input.confirmation.confirmedAt,
+    appointmentAt: null,
+    procedure: input.confirmation.procedure,
+    office: input.confirmation.office,
+    appointmentDate: input.confirmation.date,
+    appointmentTime: input.confirmation.time,
+  });
+  let published: PublishedPdfEvidence;
   try {
-    await publishApplicantConfirmation(input);
+    const bytes = await input.receipt.fetchReceipt({
+      session: input.session,
+      bookingCase: confirmedCase,
+      runId: input.runId,
+      locator: input.confirmation.locator,
+    });
+    published = await input.exporter.publishWithEvidence({
+      caseId: input.bookingCase.caseId,
+      locator: input.confirmation.locator,
+      fullName: input.applicant.fullName,
+      appointmentDate: input.confirmation.date,
+      appointmentTime: input.confirmation.time,
+      office: input.confirmation.office,
+      procedure: input.confirmation.procedure,
+      mediaType: receiptMediaType(bytes),
+      bytes,
+      sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+      byteLength: bytes.length,
+    });
   } catch {
-    log?.("[post-confirmation] PDF_OR_DISCORD_FAILED");
+    log?.("[post-confirmation] PDF_EXPORT_FAILED");
+    void onFailure?.("PDF_EXPORT_FAILED").catch(() => undefined);
+    return;
+  }
+  if (onPublished !== undefined) {
+    try {
+      await onPublished(published);
+    } catch {
+      log?.("[post-confirmation] BOOKED_DISCORD_FAILED");
+      void onFailure?.("BOOKED_DISCORD_FAILED").catch(() => undefined);
+    }
+  }
+  if (input.notifier === undefined) return;
+  try {
+    await input.notifier.send({
+      fullName: input.applicant.fullName,
+      procedure: input.confirmation.procedure,
+      office: input.confirmation.office,
+      appointmentDate: input.confirmation.date,
+      appointmentTime: input.confirmation.time,
+      locator: input.confirmation.locator,
+      pdfUri: published.uri,
+      pdfSha256: published.sha256,
+      pdfByteLength: published.byteLength,
+    });
+  } catch {
+    log?.("[post-confirmation] BOOKED_DISCORD_FAILED");
+    void onFailure?.("BOOKED_DISCORD_FAILED").catch(() => undefined);
   }
 }
 
@@ -565,26 +704,6 @@ export async function publishApplicantConfirmation(
   return published;
 }
 
-function notificationFor(
-  environment: NodeJS.ProcessEnv,
-  pdfRoot: string,
-): { readonly notifier?: DiscordBookingNotifier } {
-  const config = loadDiscordNotificationConfig(environment);
-  if (!config.enabled) return {};
-  const client = new DiscordWebhookClient({
-    timeoutMs: config.webhookTimeoutMs,
-    maxRetries: config.webhookMaxRetries,
-    retryBaseMs: config.webhookRetryBaseMs,
-  });
-  return {
-    notifier: new DiscordBookingNotifier({
-      client,
-      webhookUrl: config.bookedWebhookUrl!,
-      pdfRoot,
-    }),
-  };
-}
-
 function receiptMediaType(
   bytes: Buffer,
 ): "application/pdf" | "text/html" {
@@ -611,6 +730,10 @@ function inMemoryDurability(
     checkpoint: async () => undefined,
     captureErrorEvidence: async () => {
       const evidence = collector.capture();
+      return actionableErrorEvidence(evidence) ? evidence : null;
+    },
+    captureStallErrorEvidence: async () => {
+      const evidence = collector.captureStallErrorEvidence();
       return actionableErrorEvidence(evidence) ? evidence : null;
     },
     transitionError: async (evidence) => {
@@ -725,20 +848,112 @@ async function runVerification(input: {
   }
 }
 
-async function recordTimelineResult(
+export async function recordTimelineResult(
   monitor: JsonlPageChangeMonitor | null,
   value: AdapterRunResult,
 ): Promise<AdapterRunResult> {
-  await monitor?.recordOutcome({
-    outcome: value.outcome,
-    state: value.finalState,
-    reason: value.reason ?? "NONE",
-  });
+  try {
+    await monitor?.recordOutcome({
+      outcome: value.outcome,
+      state: value.finalState,
+      reason: value.reason ?? "NONE",
+      ...(value.shadowBanEvidence === undefined
+        ? {}
+        : { shadowBanEvidence: value.shadowBanEvidence }),
+    });
+  } catch {
+    // Diagnostics are best effort and must not replace the appointment result.
+  }
   return value;
 }
 
+export type PersistentProfileRuntimeSettings =
+  LiveBrowserPersistentProfileSettings;
+
+export async function recordTimelineFailureBestEffort(
+  monitor: JsonlPageChangeMonitor | null,
+  error: unknown,
+): Promise<void> {
+  await monitor?.recordFailure(error).catch(() => undefined);
+}
+
+export function startRunTimelineMonitorBestEffort(
+  monitor: JsonlPageChangeMonitor | null,
+  page: Page,
+  route: { readonly routeId: string; readonly routeKind: "DIRECT" | "PROXY" },
+): JsonlPageChangeMonitor | null {
+  if (monitor === null) return null;
+  try {
+    monitor.start(page, route);
+    return monitor;
+  } catch {
+    void monitor.close().catch(() => undefined);
+    return null;
+  }
+}
+
+export async function runTimelineEnabled(
+  workspaceRoot: string,
+  debugModeState?: DebugModeState,
+): Promise<boolean> {
+  const debug = debugModeState ?? await readDebugModeState(workspaceRoot);
+  return debug.enabled;
+}
+
+export async function readApplicantAttemptDebugModeState(
+  workspaceRoot: string,
+): Promise<DebugModeState> {
+  try {
+    return await readDebugModeState(workspaceRoot);
+  } catch {
+    return Object.freeze({ configured: false, enabled: false });
+  }
+}
+
+export async function createRunTimelineMonitor(input: {
+  readonly workspaceRoot: string;
+  readonly caseId: string;
+  readonly runId: string;
+  readonly debugModeState?: DebugModeState;
+}): Promise<JsonlPageChangeMonitor | null> {
+  if (!await runTimelineEnabled(input.workspaceRoot, input.debugModeState)) {
+    return null;
+  }
+  return new JsonlPageChangeMonitor({
+    outputDirectory: resolve(input.workspaceRoot, "reports", "run-timelines"),
+    caseId: input.caseId,
+    runId: input.runId,
+  });
+}
+
 function executionFailure(error: unknown): AdapterRunResult {
+  if (error instanceof Error && error.message === "LIVE_BROWSER_OPEN_ABORTED") {
+    return stoppedResult();
+  }
+  if (
+    error instanceof Error &&
+    [
+      "PERSISTENT_PROFILE_IN_USE",
+      "PERSISTENT_PROFILE_CAPACITY_LOCKED",
+      "PERSISTENT_PROFILE_CAPACITY_REDUCTION_LOCKED",
+    ].includes(error.message)
+  ) {
+    return result(
+      RunOutcome.ACTION_REQUIRED,
+      PageState.UNKNOWN_PAGE,
+      "PERSISTENT_PROFILE_IN_USE",
+    );
+  }
   if (error instanceof LiveNavigationError) {
+    if (error.code === "NIE_SHADOW_BANNED") {
+      const evidence = error.shadowBanEvidence;
+      return result(
+        RunOutcome.NIE_SHADOW_BANNED,
+        PageState.NIE_SHADOW_BANNED,
+        error.code,
+        evidence,
+      );
+    }
     if (error.code === "NO_SLOTS") {
       return result(RunOutcome.NO_AVAILABILITY, PageState.NO_SLOTS, error.code);
     }
@@ -747,6 +962,9 @@ function executionFailure(error: unknown): AdapterRunResult {
     }
     if (error.code === "RATE_LIMITED") {
       return result(RunOutcome.RETRY_SCHEDULED, PageState.SITE_ERROR, error.code);
+    }
+    if (error.code === "UNHEALTHY_PAGE") {
+      return result(RunOutcome.FLOW_STALLED, PageState.SITE_ERROR, error.code);
     }
     if (error.code === "PROXY_TRANSPORT_ERROR") {
       return result(RunOutcome.FLOW_STALLED, PageState.SITE_ERROR, "PROXY_NO_RESPONSE");
@@ -773,8 +991,16 @@ function result(
   outcome: RunOutcome,
   finalState: PageState,
   reason: string,
+  shadowBanEvidence?: AdapterRunResult["shadowBanEvidence"],
 ): AdapterRunResult {
-  return { outcome, finalState, transitions: 0, lastMarker: null, reason };
+  return {
+    outcome,
+    finalState,
+    transitions: 0,
+    lastMarker: null,
+    reason,
+    ...(shadowBanEvidence === undefined ? {} : { shadowBanEvidence }),
+  };
 }
 
 function stoppedResult(): AdapterRunResult {
@@ -791,6 +1017,13 @@ function batchResult(value: AdapterRunResult): BatchAttemptResult {
     value.reason === "EXISTING_APPOINTMENT_DETECTED"
   ) return { outcome: "EXISTING_APPOINTMENT" };
   switch (value.outcome) {
+    case RunOutcome.NIE_SHADOW_BANNED:
+      return {
+        outcome: "NIE_SHADOW_BANNED",
+        ...(value.shadowBanEvidence === undefined
+          ? {}
+          : { shadowBanEvidence: value.shadowBanEvidence }),
+      };
     case RunOutcome.CONFIRMED:
       return { outcome: "CONFIRMED" };
     case RunOutcome.NO_AVAILABILITY:
@@ -815,6 +1048,10 @@ function batchResult(value: AdapterRunResult): BatchAttemptResult {
           ? { outcome: "TARGET_TIMEOUT" }
           : { outcome: "PAGE_REJECTED" };
     case RunOutcome.ACTION_REQUIRED:
+      if (value.reason === "PERSISTENT_PROFILE_IN_USE") {
+        return { outcome: "PROFILE_IN_USE" };
+      }
+      return { outcome: "ACTION_REQUIRED" };
     case RunOutcome.VALIDATION_ERROR:
     case RunOutcome.LIVE_INPUT_INVALID:
     case RunOutcome.LIVE_INPUT_MISSING:

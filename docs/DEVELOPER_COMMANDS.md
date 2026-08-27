@@ -21,7 +21,8 @@ npm start
 | `scripts/execute-cancellation.ts` | 接收预约号和申请人 ID，使用申请人资料进入网页取消。 |
 | `scripts/inspect-live-status.ts` | 查看 `applicant.local.json` 中有多少申请人启用或停用。 |
 | `scripts/configure-network-mode.ts` | 修改直连/代理模式、代理类型、并发和等待设置。 |
-| `scripts/configure-verification-storage.ts` | 控制是否临时保存验证码图片，方便调试 OCR。 |
+| `scripts/configure-debug-mode.ts` | 开启、关闭或查看统一 Debug 模式。 |
+| `scripts/configure-verification-storage.ts` | 旧命令兼容入口；现在与统一 Debug 模式使用同一个开关。 |
 | `scripts/recognize-verification.py` | 本地验证码模型入口，由 TypeScript 自动调用。 |
 | `scripts/package-lite.mjs` | 构建并验证 Windows 轻量发布包，不参与预约。 |
 
@@ -46,12 +47,12 @@ npm start
 3. `threads` 只控制不同申请人之间的并发；同一申请人由内存活动标记保证不并发。
 4. 同一申请人的 `targets` 按配置顺序串行处理。
 5. 为每次尝试占用一条直连或代理路线，尝试结束后释放、冷却或禁用。
-6. 启动 Playwright 下载的 Chromium，为每次尝试创建全新的空 BrowserContext。
+6. 启动 Playwright 下载的 Chromium：关闭持久档案时每次创建全新 BrowserContext；开启时使用已验证真实出口 IP 对应、串行锁定的档案。
 7. 进入公开网站并先查询已有预约。
 8. 选择省份、手续、Oficina 和最早符合条件的时间。
 9. 自动识别并填写验证码。
 10. 在确认页核对摘要，当前尝试最多点击一次最终提交。
-11. 网页明确确认后，尝试取得并验证 PDF，再发送可选 Discord 通知。
+11. 网页明确确认后，先把该申请人的同一条 Discord 状态消息改为成功，再取得并验证 PDF，通过 PATCH 把 PDF 附加到原消息。
 12. 将已确认申请人的 `enabled` 原子改为 `false`，避免再次预约。
 
 ## 并发和网络路线
@@ -76,13 +77,13 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 相关文件：
 
-- `src/app/interactive-chromium.ts`：直接启动 Playwright 下载的 Chromium，不查找系统 Google Chrome。
-- `src/browser/stealth-chromium.ts`：唯一的生产启动入口；合并默认 profile，并统一供预约、侦察和 PDF 渲染使用。
-- `src/browser/stable-live-profile.ts`：固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`，忽略 Playwright 的 `--enable-automation` 默认参数。
-- `src/browser/native-live-context.ts`：创建 Context，并拒绝覆盖身份字段。
-- `src/runtime/run-browser-context.ts`：绑定 run/case，拒绝导入 `storageState`。
+- `src/browser/profile/interactive-chromium.ts`：直接启动 Playwright 下载的 Chromium，不查找系统 Google Chrome。
+- `src/browser/profile/stealth-chromium.ts`：唯一的生产启动入口；合并默认 profile，并统一供预约、侦察和 PDF 渲染使用。
+- `src/browser/profile/stable-live-profile.ts`：固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`，忽略 Playwright 的 `--enable-automation` 默认参数。
+- `src/browser/profile/native-live-context.ts`：创建 Context，并拒绝覆盖身份字段。
+- `src/runtime/run-browser-context.ts`：创建运行 Context；持久档案启用时交给真实出口 IP 的档案注册表与独占锁管理。
 
-每次尝试都会得到新的 Context、Cookie、LocalStorage、IndexedDB 和会话。当前实现不随机伪造指纹，而是使用当前电脑真实的：
+当前实现不随机伪造指纹，而是使用当前电脑真实的：
 
 - 操作系统；
 - Playwright Chromium 版本；
@@ -91,7 +92,19 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 - 字体；
 - 插件。
 
-生产 Context 禁止覆盖 UA、Client Hints、屏幕、DPR、移动设备和触摸字段。同一 applicant 只通过 ID 的哈希稳定选择明暗主题；代理切换不会改变其余本机身份。
+生产 Context 禁止覆盖 UA、Client Hints、屏幕、DPR、移动设备和触摸字段；代理切换不会改变其余本机身份。
+
+### 持久档案规则
+
+网络配置默认值：`persistentProfiles: true`、`maxPersistentProfiles: 25`、`onExitIpChange: "switch-profile"`。
+
+- 档案只按**已验证的真实出口 IP**匹配，不按申请人、代理端口或路线匹配；相同 IP 复用同一份 Cookie、网站存储和 HTTP 磁盘缓存。
+- 启动时经两个 HTTPS IP 查询服务验证出口 IP，因此会增加少量网络流量。验证到新 IP 时，`switch-profile` 会切换到该 IP 原有档案或创建新档案；`stop` 会停止本次运行。
+- 同一物理档案同一时间只能被一个浏览器打开；正常结束必须 `context.close()`，关闭重开后仍可复用磁盘缓存。进程异常时操作系统释放独占锁。
+- `maxPersistentProfiles` 是全局可用档案槽位数。超过时只清理最久未使用且未锁定的档案；降低上限可能先触发安全 maintenance reset，避免删除正在使用的资料。
+- `persistentProfiles: false` 时每次都是 fresh Context，不保留 Cookie 或 HTTP 缓存。
+
+持久档案仅用于状态连续和减少重复静态资源下载；它不绕过验证码、限流、访问控制或网站的检测规则。
 
 浏览器由 Playwright 直接管理，正常关闭时同时结束对应的 Chromium 进程。
 
@@ -169,7 +182,7 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 程序不会使用截图代替 PDF。
 
-当前 `publishApplicantConfirmationBestEffort` 会记录但吞掉确认后的 PDF/Discord 错误。网页预约已经确认时，程序仍返回 `CONFIRMED` 并停用 applicant，以免重新预约。没有自动 PDF/Discord 恢复队列；看到 `PDF_OR_DISCORD_FAILED` 时必须人工核对网页、`output/pdf` 和 Discord。
+Discord 严格只使用 `DISCORD_WEBHOOK_URL`；旧的 `DISCORD_LIVE_WEBHOOK_URL` / `DISCORD_BOOKED_WEBHOOK_URL` 不再作为运行时回退，旧 `.env` 必须显式迁移到新键。每个申请人固定一条消息，运行状态、发现时段和网站确认都 PATCH 原消息；PDF 生成后以 multipart PATCH 附加到同一条消息。PDF 附加任务会持久保存并在重启后重试；失败时状态卡不会误报“PDF 已附加”。
 
 ## 取消预约
 
@@ -188,21 +201,47 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 ## 网页变化诊断
 
-正式流程会把不含输入值的 DOM 结构变化写到：
+程序现在使用统一的 Normal / Debug 模式：
 
-```text
-reports/page-changes/
+- **Normal（默认）**：不保存 HAR、Run Timeline、页面诊断截图、Console/PageError 原文或验证码图片，减少运行和磁盘开销；
+- **Debug**：一次开启上述全部本地诊断材料。
+
+使用命令：
+
+```powershell
+npm run debug:on
+npm run debug:off
+npm run debug:status
 ```
 
-网页出错时应实际查看：
+旧的 `npm run verification:on`、`verification:off` 和 `verification:status` 仍可使用，但只是上述 Debug 命令的兼容别名，不再单独控制验证码图片。Normal 模式下不会出现“验证码保存已开启但实际不保存”的状态。
 
-- 主文档请求的 HTTP 状态；
-- 当前 URL 路径；
-- 页面识别状态；
-- DOM 中新增和消失的控件；
-- 是否出现省份特有的 checkbox、按钮或额外确认页。
+命令把设置写入项目根目录的 `debug.local.json`。该文件已被 Git 忽略。每次 attempt 开始时读取一次设置；运行中修改模式不会改变已经启动的 attempt，需要重新开始一次运行。
 
-未知页面只记录诊断并停止当前尝试，不猜测按钮，也不点击最终提交。
+Debug 模式保存：
+
+| 目录 | 内容 |
+|---|---|
+| `reports/network-har/` | 完整 HAR，包括嵌入的请求和响应内容 |
+| `reports/run-timelines/` | 每个 attempt 的 `.jsonl` 时间线 |
+| `reports/run-timelines/*-screens/` | 允许截图的页面状态对应的全页截图 |
+| `reports/verification-samples/` | 验证码识别时使用的图片 |
+
+Run Timeline 包括：
+
+- 页面识别状态、当前路径和最终结果；
+- DOM 控件结构的哈希，以及新增和消失的控件；
+- 请求方法、资源类型、目标路径、状态码和响应类型等元数据；
+- 请求正文的长度和哈希，不在 Timeline 中保存正文原文；
+- Console warning/error 的可读原文、内容哈希和来源位置；
+- PageError 的错误名称、可读消息和可读堆栈；
+- 允许截图的页面状态对应的全页截图。
+
+Console 和 PageError 原文会过滤控制字符，并限制为最多约 4,000 个字符。截图会遮盖 `input`、`textarea`、`select` 和可编辑区域。被判定为敏感的页面状态不截图，并在时间线中标记 `SENSITIVE_STATE`。Run Timeline 不是完整 DOM 副本；需要查看请求或响应正文时使用对应 HAR。
+
+网页出错时，按同一个 attempt 对照 Timeline、截图和 HAR，重点查看页面状态、当前路径、最后的提交响应、Console/PageError，以及页面是否多出 checkbox、按钮或确认步骤。未知页面只记录诊断并停止当前尝试，不猜测按钮，也不点击最终提交。
+
+**隐私提醒：** `reports/` 只能作为本机调试资料。HAR 可能包含 Cookie、会话、申请资料和完整响应；Timeline、Console/PageError、截图和验证码图片也可能暴露身份或验证信息。截图遮盖输入框不代表整个文件已经脱敏。分享前必须逐项检查并删除或遮盖敏感值。
 
 ## 测试和发布
 

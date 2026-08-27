@@ -6,6 +6,21 @@ import {
 } from "../../src/network/index.js";
 
 describe("LiveNetworkRoutePool", () => {
+  it("treats a busy shared persistent profile as temporary without degrading its route", () => {
+    const pool = new LiveNetworkRoutePool(
+      createLiveNetworkRoutes([], { includeDirect: true }),
+      { cooldownMs: 1_000 },
+    );
+    const lease = pool.acquire()!;
+
+    pool.release(lease, "PROFILE_IN_USE");
+
+    expect(pool.snapshot().find(({ id }) => id === lease.route.id)).toMatchObject({
+      state: "AVAILABLE",
+      failureCount: 0,
+      cooldownUntil: null,
+    });
+  });
   it("never lends one route to two concurrent workers", () => {
     let lease = 0;
     const pool = new LiveNetworkRoutePool(
@@ -30,21 +45,59 @@ describe("LiveNetworkRoutePool", () => {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const acquired = pool.acquire()!;
       selected.push(acquired.route.id);
-      pool.release(acquired, "SUCCESS");
+      pool.release(acquired, "PROFILE_IN_USE");
     }
     expect(selected).toEqual(["DIRECT", "PROXY_1", "PROXY_2", "DIRECT"]);
   });
 
-  it("disables an unresponsive proxy for the rest of the run", () => {
+  it("cools every route after a completed attempt regardless of outcome", () => {
+    const pool = new LiveNetworkRoutePool(
+      createLiveNetworkRoutes(
+        ["http://one.test:8080", "http://two.test:8080"],
+        { includeDirect: true },
+      ),
+      {
+        clock: () => new Date(0),
+        cooldownMs: 300_000,
+        leaseIdFactory: (() => {
+          let sequence = 0;
+          return () => `completed-${++sequence}`;
+        })(),
+      },
+    );
+
+    pool.release(pool.acquire()!, "SUCCESS");
+    pool.release(pool.acquire()!, "NO_SLOTS");
+    pool.release(pool.acquire()!, "OTHER_FAILURE");
+
+    expect(pool.snapshot()).toEqual([
+      expect.objectContaining({ id: "DIRECT", state: "COOLDOWN" }),
+      expect.objectContaining({ id: "PROXY_1", state: "COOLDOWN" }),
+      expect.objectContaining({ id: "PROXY_2", state: "COOLDOWN" }),
+    ]);
+  });
+
+  it("cools an unresponsive proxy and makes it available again", () => {
+    let now = Date.parse("2026-07-25T10:00:00.000Z");
     const pool = new LiveNetworkRoutePool(
       createLiveNetworkRoutes(["http://proxy.test:8080"], { includeDirect: false }),
-      { leaseIdFactory: () => "lease" },
+      {
+        clock: () => new Date(now),
+        cooldownMs: 300_000,
+        leaseIdFactory: () => "lease",
+      },
     );
     const acquired = pool.acquire()!;
     pool.release(acquired, "PROXY_NO_RESPONSE");
-    expect(pool.snapshot()[0]).toMatchObject({ state: "DISABLED", failureCount: 1 });
+    expect(pool.snapshot()[0]).toMatchObject({
+      state: "COOLDOWN",
+      failureCount: 1,
+      cooldownUntil: "2026-07-25T10:05:00.000Z",
+    });
     expect(pool.acquire()).toBeNull();
-    expect(pool.hasPotentialRoute()).toBe(false);
+    expect(pool.hasPotentialRoute()).toBe(true);
+    now += 300_000;
+    expect(pool.acquire()?.route.id).toBe("PROXY_1");
   });
 
   it("cools a rejected route for exactly five minutes and restores it", () => {
@@ -66,7 +119,7 @@ describe("LiveNetworkRoutePool", () => {
     expect(pool.acquire()?.route.id).toBe("DIRECT");
   });
 
-  it("restores disabled proxies by fingerprint after proxy order changes", () => {
+  it("restores legacy disabled proxies as available after proxy order changes", () => {
     const firstRoutes = createLiveNetworkRoutes(
       ["http://one.test:8080", "http://two.test:8080"],
       { includeDirect: false },
@@ -75,19 +128,24 @@ describe("LiveNetworkRoutePool", () => {
       leaseIdFactory: () => "first-lease",
     });
     first.release(first.acquire()!, "PROXY_NO_RESPONSE");
+    const legacyState = first.snapshot().map((snapshot) =>
+      snapshot.id === "PROXY_1"
+        ? { ...snapshot, state: "DISABLED" as const, cooldownUntil: null }
+        : snapshot
+    );
     const restored = new LiveNetworkRoutePool(
       createLiveNetworkRoutes(
         ["http://two.test:8080", "http://one.test:8080"],
         { includeDirect: false },
       ),
       {
-        initialState: first.snapshot(),
+        initialState: legacyState,
         leaseIdFactory: () => "second-lease",
       },
     );
     expect(restored.snapshot()).toEqual([
       expect.objectContaining({ id: "PROXY_1", state: "AVAILABLE" }),
-      expect.objectContaining({ id: "PROXY_2", state: "DISABLED" }),
+      expect.objectContaining({ id: "PROXY_2", state: "AVAILABLE" }),
     ]);
   });
 

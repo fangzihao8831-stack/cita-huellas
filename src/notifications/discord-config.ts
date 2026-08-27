@@ -10,8 +10,7 @@ export const DISCORD_NOTIFICATION_DEFAULTS = Object.freeze({
 
 export interface DiscordNotificationConfig {
   readonly enabled: boolean;
-  readonly liveWebhookUrl?: string;
-  readonly bookedWebhookUrl?: string;
+  readonly webhookUrl?: string;
   readonly browserStuckMs: number;
   readonly browserRepeatMs: number;
   readonly webhookTimeoutMs: number;
@@ -93,13 +92,9 @@ export function loadDiscordNotificationConfig(
   environment: NodeJS.ProcessEnv = process.env,
 ): DiscordNotificationConfig {
   const enabled = booleanValue(environment, "DISCORD_NOTIFICATIONS_ENABLED", false);
-  const liveWebhookUrl = webhookUrl(environment, "DISCORD_LIVE_WEBHOOK_URL");
-  const bookedWebhookUrl = webhookUrl(environment, "DISCORD_BOOKED_WEBHOOK_URL");
-  if (enabled && liveWebhookUrl === undefined) {
-    throw new Error("DISCORD_LIVE_WEBHOOK_URL_REQUIRED");
-  }
-  if (enabled && bookedWebhookUrl === undefined) {
-    throw new Error("DISCORD_BOOKED_WEBHOOK_URL_REQUIRED");
+  const configuredWebhookUrl = webhookUrl(environment, "DISCORD_WEBHOOK_URL");
+  if (enabled && configuredWebhookUrl === undefined) {
+    throw new Error("DISCORD_WEBHOOK_URL_REQUIRED");
   }
 
   const browserStuckSeconds = integerValue(
@@ -140,8 +135,7 @@ export function loadDiscordNotificationConfig(
 
   return {
     enabled,
-    ...(liveWebhookUrl === undefined ? {} : { liveWebhookUrl }),
-    ...(bookedWebhookUrl === undefined ? {} : { bookedWebhookUrl }),
+    ...(configuredWebhookUrl === undefined ? {} : { webhookUrl: configuredWebhookUrl }),
     browserStuckMs: browserStuckSeconds * 1_000,
     browserRepeatMs: browserRepeatSeconds * 1_000,
     webhookTimeoutMs,

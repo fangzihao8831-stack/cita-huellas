@@ -11,6 +11,7 @@ export interface LocalApplicant {
   readonly nationality: string;
   readonly province: string;
   readonly procedure: string;
+  readonly randomize?: boolean;
   readonly targets?: readonly LocalApplicantTarget[];
 }
 
@@ -46,6 +47,9 @@ export function validateLocalApplicant(value: unknown): LocalApplicant {
     }
   }
   if (typeof candidate.enabled !== "boolean") throw new Error("invalid applicant field: enabled");
+  if (candidate.randomize !== undefined && typeof candidate.randomize !== "boolean") {
+    throw new Error("invalid applicant field: randomize");
+  }
   const targets = validateTargets(candidate.targets);
   const legacyProvince = typeof candidate.province === "string"
     ? candidate.province.trim()
@@ -55,6 +59,7 @@ export function validateLocalApplicant(value: unknown): LocalApplicant {
   }
   const normalized = structuredClone(candidate) as Record<string, unknown>;
   normalized.province = legacyProvince || targets![0]!.province;
+  normalized.randomize = candidate.randomize ?? false;
   if (targets !== undefined) normalized.targets = targets;
   return normalized as unknown as LocalApplicant;
 }

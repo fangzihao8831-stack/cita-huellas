@@ -75,12 +75,25 @@ describe("inferCapabilities", () => {
   it("recognizes a visibly rendered no-slots message", () => {
     const result = inferCapabilities(
       surface({
+        path: "/icpplustieb/accitar",
         bodyText: "En este momento no hay citas disponibles en esta sede.",
         visibleStatusTexts: [
           "En este momento no hay citas disponibles en esta sede.",
         ],
       }),
     );
+
+    expect(hasCapability(result, "noSlotsBody")).toBe(true);
+  });
+
+  it("recognizes the visible no-slots message without changing behavior by path", () => {
+    const result = inferCapabilities(surface({
+      path: "/icpplustieb/citar",
+      bodyText: "En este momento no hay citas disponibles en esta sede.",
+      visibleStatusTexts: [
+        "En este momento no hay citas disponibles en esta sede.",
+      ],
+    }));
 
     expect(hasCapability(result, "noSlotsBody")).toBe(true);
   });
@@ -115,6 +128,14 @@ describe("inferCapabilities", () => {
 
     expect(hasCapability(result, "blockedPage")).toBe(true);
     expect(JSON.stringify(result)).not.toContain(supportId);
+  });
+
+  it("detects a support ID even when the rejection heading is absent", () => {
+    const result = inferCapabilities(surface({
+      bodyText: "Please contact your administrator. Support ID: 987654321012345678",
+    }));
+
+    expect(hasCapability(result, "blockedPage")).toBe(true);
   });
 
   it("detects a too-many-requests page as rate limited", () => {

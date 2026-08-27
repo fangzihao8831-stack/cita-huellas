@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { parseRunUntilCheckpoint, type RunUntilCheckpoint } from "../src/adapters/run-until-policy.js";
 import { runApplicantAttempt } from "../src/app/applicant-attempt.js";
@@ -7,6 +8,10 @@ import { createLiveBatchReporter } from "../src/app/live-batch-reporter.js";
 import { createRunUntilBatchPolicy } from "../src/app/run-until-batch-policy.js";
 import { limitStartCases, parseStartCaseLimit } from "../src/app/start-case-limit.js";
 import { advanceLiveTarget } from "../src/app/live-target-cycle.js";
+import {
+  createActiveApplicantDocument,
+  type ActiveApplicantDocument,
+} from "../src/app/active-applicant-document.js";
 import {
   BatchAlreadyRunningError,
   acquireBatchRunLock,
@@ -22,10 +27,17 @@ import {
   liveNetworkModeUsesProxy,
 } from "../src/network/live-network-route.js";
 import { LiveNetworkRoutePool } from "../src/network/live-network-route-pool.js";
-import { parseLiveNetworkSettings } from "../src/network/live-network-settings.js";
+import {
+  parseLiveNetworkSettings,
+  type LiveNetworkSettings,
+} from "../src/network/live-network-settings.js";
 import type { LiveNetworkRouteLease } from "../src/network/live-network-route-pool.js";
 import { ApplicantStatusStore } from "../src/security/applicant-status-store.js";
+import { loadDiscordNotificationConfig } from "../src/notifications/discord-config.js";
+import { DiscordWebhookClient } from "../src/notifications/discord-webhook-client.js";
+import { DiscordRemoteStatus } from "../src/notifications/discord-remote-status.js";
 import { applicantCaseFingerprint } from "../src/security/applicant-case-fingerprint.js";
+import { nie } from "../src/security/spanishIds.js";
 import {
   applicantTargets,
   readLocalApplicants,
@@ -37,6 +49,7 @@ interface BatchApplicantRecord {
   readonly id: string;
   readonly applicant: LocalApplicant;
   readonly applicantFingerprint: string;
+  readonly activeDocument: ActiveApplicantDocument;
   readonly targets: readonly ApplicantTarget[];
   targetIndex: number;
   readonly targetCount: number;
@@ -71,7 +84,7 @@ try {
     "live",
     "batch-run.lock",
   ));
-  await runBatch(statusStore, runUntil);
+  await runBatch(statusStore, runUntil, localAppData);
 } catch (error) {
   reporter.failed(batchFailureReason(error));
   process.exitCode = 1;
@@ -82,6 +95,7 @@ try {
 async function runBatch(
   statusStore: ApplicantStatusStore,
   runUntil: RunUntilCheckpoint | null,
+  localAppData: string,
 ): Promise<void> {
   const caseLimit = parseStartCaseLimit(process.env.CITA_CASE_LIMIT);
   const source = await readLocalApplicants(sourcePath);
@@ -109,6 +123,7 @@ async function runBatch(
   const routes = createLiveNetworkRoutes(proxies, {
     includeDirect: liveNetworkModeIncludesDirect(settings.networkMode),
     proxyType: settings.proxyType,
+    maxProxies: 100,
   });
   const routePool = new LiveNetworkRoutePool(routes, {
     cooldownMs: settings.routeCooldownSeconds * 1_000,
@@ -120,12 +135,33 @@ async function runBatch(
       id: applicant.id,
       applicant,
       applicantFingerprint: applicantCaseFingerprint(applicant),
+      activeDocument: createActiveApplicantDocument(applicant.documentNumber, nie),
       targets,
       targetIndex: 0,
       targetCount: targets.length,
       targetEligibleAt: targets.map(() => 0),
     };
   });
+  const discord = createDiscordRemoteStatus(localAppData);
+  if (discord !== null) {
+    try {
+      await discord.initialize(enabled.map((applicant) => ({
+        id: applicant.id,
+        fullName: applicant.fullName,
+        documentNumber: applicant.documentNumber,
+      })));
+      await discord.heartbeat();
+    } catch (error) {
+      reporter.structuredLine(JSON.stringify({
+        phase: "DISCORD_STATUS",
+        event: "LOCAL_STATE_FAILED",
+        reason: error instanceof Error ? error.message : "DISCORD_STATE_FAILED",
+      }));
+    }
+  }
+  const heartbeat = discord === null ? null : setInterval(() => {
+    void discord.heartbeat();
+  }, 60_000);
 
   const abort = new AbortController();
   const stop = () => abort.abort();
@@ -137,7 +173,15 @@ async function runBatch(
       cycleDelayMs: settings.cycleDelaySeconds * 1_000,
       routePool,
       runAttempt: async (applicant, routeLease, signal) => {
-        const attempt = await runOne(applicant, routeLease, signal, runUntil);
+        const attempt = await runOne(
+          applicant,
+          routeLease,
+          signal,
+          runUntil,
+          settings,
+          discord,
+        );
+        applicant.activeDocument.recordAttemptOutcome(attempt.outcome);
         if (attempt.outcome === "STOPPED_AT_CHECKPOINT") {
           abort.abort("run-until stop completed");
         }
@@ -153,7 +197,28 @@ async function runBatch(
         ? ({ id, applicantFingerprint }) =>
           statusStore.disable(id, applicantFingerprint)
         : async () => undefined,
-      event: (event) => reporter.batchEvent(event),
+      event: (event) => {
+        reporter.batchEvent(event);
+        if (event.applicantId !== undefined) {
+          if (event.type === "ATTEMPT_STARTED") {
+            void discord?.attemptStarted(event.applicantId);
+          } else if (event.type === "ATTEMPT_FINISHED" && event.outcome !== undefined) {
+            void discord?.attemptFinished(
+              event.applicantId,
+              event.outcome,
+              settings.cycleDelaySeconds * 1_000,
+              event.shadowBanEvidence,
+            );
+          } else if (event.type === "APPLICANT_DISABLE_FAILED") {
+            void discord?.majorEvent(
+              event.applicantId,
+              "APPLICANT_DISABLE_FAILED",
+              "网站预约已经确认，但本机申请人状态更新失败。请勿重新预约，需要检查本机配置。",
+              { needsAction: true, dedupeKey: `disable-failed:${event.applicantId}` },
+            );
+          }
+        }
+      },
     });
     const result = await coordinator.run(applicants, abort.signal);
     writeBatchComplete({
@@ -163,7 +228,11 @@ async function runBatch(
       routesExhausted: result.routesExhausted,
       routes: routePool.snapshot(),
     });
+    await discord?.finishBatch(
+      result.stopped ? "预约程序已停止。" : "本轮预约程序已正常结束。",
+    );
   } finally {
+    if (heartbeat !== null) clearInterval(heartbeat);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
   }
@@ -174,22 +243,63 @@ async function runOne(
   routeLease: LiveNetworkRouteLease,
   signal: AbortSignal,
   runUntil: RunUntilCheckpoint | null,
+  settings: LiveNetworkSettings,
+  discord?: DiscordRemoteStatus | null,
 ): Promise<BatchAttemptResult> {
   const target = applicant.targets[applicant.targetIndex];
   if (target === undefined) throw new FatalBatchAttemptError("INVALID_TARGET_INDEX");
   try {
     return await runApplicantAttempt(
-      applicant.applicant,
+      applicant.activeDocument.forAttempt(applicant.applicant),
       target,
       routeLease.route,
       {
         signal,
         workspaceRoot: workspace,
         environment: process.env,
+        profileSettings: {
+          persistentProfiles: settings.persistentProfiles,
+          maxPersistentProfiles: settings.maxPersistentProfiles,
+          onExitIpChange: settings.onExitIpChange,
+        },
         ...(process.env.CAPTCHA_MODEL_EVAL_DIR === undefined
           ? {}
           : { verificationModelEvalDir: process.env.CAPTCHA_MODEL_EVAL_DIR }),
-        verificationLog: (line) => reporter.structuredLine(line),
+        verificationLog: (line) => {
+          reporter.structuredLine(line);
+          const step = discordStep(line);
+          if (step !== null) void discord?.observeStep(applicant.id, step);
+        },
+        onWebsiteConfirmed: async (confirmation) => {
+          await discord?.markConfirmed(
+            applicant.id,
+            `网站已明确确认预约（${confirmation.date} ${confirmation.time}）。请勿重新预约；PDF 回执正在处理。`,
+          );
+        },
+        onPdfPublished: async (published) => {
+          if (!published.uri.startsWith("file:")) throw new Error("DISCORD_PDF_URI_INVALID");
+          const filePath = fileURLToPath(published.uri);
+          await discord?.attachApplicantPdf(applicant.id, {
+            filePath,
+            fileName: basename(filePath),
+            sha256: published.sha256,
+            byteLength: published.byteLength,
+          });
+        },
+        onPostConfirmationFailure: async (failure) => {
+          const pdfFailure = failure === "PDF_EXPORT_FAILED";
+          await discord?.majorEvent(
+            applicant.id,
+            failure,
+            pdfFailure
+              ? "网站预约已经确认；只有 PDF 回执保存失败。请勿重新预约，需要人工登录网站下载回执。"
+              : "网站预约已经确认且 PDF 已保存；Discord 回执发送失败。请勿重新预约，请人工检查或补发回执。",
+            {
+              needsAction: pdfFailure,
+              dedupeKey: `${failure}:${applicant.id}`,
+            },
+          );
+        },
         ...(runUntil === null ? {} : { runUntil }),
       },
     );
@@ -197,6 +307,36 @@ async function runOne(
     if (error instanceof FatalBatchAttemptError) throw error;
     return { outcome: "OTHER_FAILURE" };
   }
+}
+
+function createDiscordRemoteStatus(localAppData: string): DiscordRemoteStatus | null {
+  const config = loadDiscordNotificationConfig(process.env);
+  if (!config.enabled) return null;
+  const client = new DiscordWebhookClient({
+    timeoutMs: config.webhookTimeoutMs,
+    maxRetries: config.webhookMaxRetries,
+    retryBaseMs: config.webhookRetryBaseMs,
+  });
+  return new DiscordRemoteStatus({
+    webhookUrl: config.webhookUrl!,
+    pdfRoot: resolve(workspace, "output", "pdf"),
+    statePath: join(localAppData, "cita-huellas-assistant", "discord", "remote-status.json"),
+    transport: client,
+  });
+}
+
+function discordStep(line: string): string | null {
+  if (line.startsWith("[verification]")) return "OCR";
+  try {
+    const value = JSON.parse(line) as { phase?: unknown; state?: unknown; event?: unknown };
+    if (value.phase === "AUTOFICATIONS_SMS") return "SMS";
+    if (value.phase === "NAVIGATION_STATE" && typeof value.state === "string") {
+      return value.state;
+    }
+  } catch {
+    // Only known structured progress is used; raw error text is never sent.
+  }
+  return null;
 }
 
 async function readProxyEntries(file: string | null): Promise<string[]> {

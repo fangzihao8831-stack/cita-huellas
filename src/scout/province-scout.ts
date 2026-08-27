@@ -9,9 +9,9 @@ import {
   type BlockedNavigationDiagnostic,
   type ReadOnlyNetworkGuard,
 } from "../browser/public-entry.js";
-import { createMaximizedPage } from "../browser/maximized-page.js";
-import { createNativeLiveBrowserContext } from "../browser/native-live-context.js";
-import { createStableLiveBrowserContextOptions } from "../browser/stable-live-profile.js";
+import { createMaximizedPage } from "../browser/profile/maximized-page.js";
+import { createNativeLiveBrowserContext } from "../browser/profile/native-live-context.js";
+import { createStableLiveBrowserContextOptions } from "../browser/profile/stable-live-profile.js";
 import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,

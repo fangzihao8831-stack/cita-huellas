@@ -1,6 +1,6 @@
 import type { Browser, LaunchOptions } from "playwright";
 
-import { launchStealthChromium } from "../browser/stealth-chromium.js";
+import { launchStealthChromium } from "./stealth-chromium.js";
 
 export interface InteractiveChromiumOptions {
   readonly preConnectDelayMs?: number;

@@ -11,7 +11,7 @@ A Windows-first TypeScript and Playwright application for running Spanish finger
 - Search provinces, procedures, offices, and available appointment times
 - Run applicants concurrently while keeping each applicant's targets sequential
 - Use direct connections or rotate authenticated HTTP/HTTPS and SOCKS5 proxies
-- Launch isolated Playwright Chromium contexts through one browser profile
+- Optionally reuse persistent browser profiles by verified egress IP
 - Capture and recognize CAPTCHAs with a local Python model
 - Stop at selectable checkpoints, including immediately before final submission
 - Detect existing appointments before creating another one
@@ -55,7 +55,8 @@ The application reads these files from the repository root:
 | `applicant.local.json` | Applicant identity, contact details, targets, and enabled state |
 | `network.local.json` | Network mode, proxy type, concurrency, cooldowns, and retry timing |
 | `proxies.local.txt` | Optional proxy list |
-| `verification.local.json` | Optional CAPTCHA-image storage settings |
+| `verification.local.json` | Optional legacy CAPTCHA output-directory setting; Debug mode controls whether images are saved |
+| `debug.local.json` | Local Normal/Debug mode setting managed by `npm run debug:*` |
 | `.env` | Discord and SMS-provider settings |
 
 These files are excluded by `.gitignore`. Do not commit them.
@@ -117,6 +118,24 @@ socks5://username:password@host:port
 
 Authenticated proxies are routed through a local bridge before Chromium. Proxy passwords are not added to Chromium command-line arguments.
 
+### Persistent browser profiles
+
+The network settings offer these defaults:
+
+```json
+{
+  "persistentProfiles": true,
+  "maxPersistentProfiles": 25,
+  "onExitIpChange": "switch-profile"
+}
+```
+
+With persistent profiles enabled, the application verifies the real egress IP through two HTTPS services before selecting a profile. The profile is keyed only by that verified IP: ports, routes, and applicants do not create separate profiles. The same IP reuses its Cookies and HTTP disk cache after a normal close and restart; a different IP switches to its own profile. Each physical profile is used serially, so two browser processes never open it at the same time.
+
+The IP checks add a small amount of network traffic. Persistent state improves continuity and can reduce repeated static downloads, but it does not bypass CAPTCHA, rate limits, access controls, or site detection.
+
+`maxPersistentProfiles` is the global number of usable profile slots. When a new IP needs a slot beyond the limit, the least-recently-used unlocked profile is removed. Reducing the limit may first require a safe maintenance reset when the active profiles cannot be removed. Set `persistentProfiles` to `false` to use a fresh profile for every attempt; that mode does not retain Cookies or HTTP cache.
+
 ### Environment variables
 
 Copy `.env.example` to `.env` and fill only the integrations you use:
@@ -151,14 +170,14 @@ Stopping before final submission does not click the final submit button or disab
 For every enabled applicant, the application:
 
 1. Assigns a direct or proxy route.
-2. Starts a fresh, isolated Chromium browser context.
+2. Starts a fresh context, or when persistent profiles are enabled, the serially locked profile for the verified egress IP.
 3. Checks for an existing appointment.
 4. Selects the configured province, procedure, office, and earliest matching time.
 5. Captures, recognizes, and fills the CAPTCHA.
 6. Verifies applicant details on the confirmation page.
 7. Submits at most once when the full-flow option is selected.
 8. Retrieves and validates the receipt PDF.
-9. Sends the optional confirmation notification.
+9. Updates the applicant's single optional Discord status message and attaches the verified PDF to that same message.
 10. Atomically changes the confirmed applicant to `enabled: false`.
 
 Verified PDFs are written to:
@@ -190,6 +209,39 @@ git ls-files .env applicant.local.json proxies.local.txt reports output tmp
 
 HAR files can contain session cookies and submitted form data. Never publish them.
 
+## Diagnostics and debug mode
+
+The application has two diagnostic modes:
+
+- **Normal mode (default):** does not save HAR files, run timelines, diagnostic screenshots, Console/PageError text, or CAPTCHA images.
+- **Debug mode:** saves all of those materials locally so a failed run can be investigated.
+
+Use these commands before starting the next run:
+
+```powershell
+npm run debug:on
+npm run debug:off
+npm run debug:status
+```
+
+The older `npm run verification:on`, `verification:off`, and `verification:status` commands remain as compatibility aliases for the same Debug switch. They no longer enable CAPTCHA-image capture independently.
+
+The setting is stored in the ignored local file `debug.local.json`. A running attempt keeps the mode it started with, so restart the attempt after changing the setting.
+
+Debug mode writes:
+
+| Directory | Contents |
+| --- | --- |
+| `reports/network-har/` | Full HAR with embedded request and response content |
+| `reports/run-timelines/` | JSONL timeline, page-state changes, network metadata, readable Console warnings/errors, and PageError messages/stacks |
+| `reports/run-timelines/*-screens/` | Full-page diagnostic screenshots for allowed page states |
+| `reports/verification-samples/` | CAPTCHA images used by the recognizer |
+
+Screenshot capture masks inputs, text areas, selects, and editable fields. States considered sensitive are not screenshotted. Console and PageError text is limited in length, but it is stored as readable text rather than only a fingerprint.
+
+> [!WARNING]
+> Debug artifacts are sensitive. HAR files can contain cookies, session identifiers, submitted forms, and complete responses. Timelines, page text, Console output, screenshots, and CAPTCHA images may also reveal personal or verification data. Keep `reports/` local, do not commit it, and remove or mask sensitive values before sharing any file.
+
 ## Development
 
 ```powershell
@@ -202,7 +254,9 @@ npm run build
 Additional commands:
 
 ```powershell
-npm run verification:status
+npm run debug:on
+npm run debug:off
+npm run debug:status
 npm run status:live
 npm run build:lite
 npm run package:lite

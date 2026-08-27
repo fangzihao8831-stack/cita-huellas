@@ -4,8 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   createNativeLiveBrowserContext,
   stableNativeContextPreferences,
-} from "../../src/browser/native-live-context.js";
-import { createMaximizedPage } from "../../src/browser/maximized-page.js";
+} from "../../src/browser/profile/native-live-context.js";
+import { createMaximizedPage } from "../../src/browser/profile/maximized-page.js";
 import { createIsolatedLiveRunContext } from "../../src/runtime/index.js";
 
 describe("native live browser context integration", () => {
@@ -127,6 +127,12 @@ describe("native live browser context integration", () => {
   });
 
   it("keeps safe preferences stable when one applicant changes target", async () => {
+    const nativeContext = await browser.newContext();
+    const nativePage = await nativeContext.newPage();
+    const nativeScheme = await nativePage.evaluate(() =>
+      matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+    );
+    await nativeContext.close();
     const schemes: string[] = [];
     for (const caseId of ["case-0", "case-3"]) {
       const session = await createIsolatedLiveRunContext(
@@ -143,20 +149,13 @@ describe("native live browser context integration", () => {
         await session.close();
       }
     }
-    expect(schemes).toEqual(["dark", "dark"]);
+    expect(schemes).toEqual([nativeScheme, nativeScheme]);
   });
 });
 
 describe("stable applicant browser preferences", () => {
-  it("keeps safe preferences stable per applicant while allowing applicants to differ", () => {
-    expect(stableNativeContextPreferences("applicant-a")).toEqual({
-      colorScheme: "dark",
-    });
-    expect(stableNativeContextPreferences("applicant-a")).toEqual({
-      colorScheme: "dark",
-    });
-    expect(stableNativeContextPreferences("applicant-c")).toEqual({
-      colorScheme: "light",
-    });
+  it("does not replace the host color scheme per applicant", () => {
+    expect(stableNativeContextPreferences("applicant-a")).toEqual({});
+    expect(stableNativeContextPreferences("applicant-c")).toEqual({});
   });
 });

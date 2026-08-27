@@ -14,6 +14,9 @@ export interface LiveNetworkSettings {
   readonly threads: number;
   readonly routeCooldownSeconds: number;
   readonly cycleDelaySeconds: number;
+  readonly persistentProfiles: boolean;
+  readonly maxPersistentProfiles: number;
+  readonly onExitIpChange: "switch-profile" | "stop";
 }
 
 export const DEFAULT_LIVE_NETWORK_SETTINGS: LiveNetworkSettings = Object.freeze({
@@ -23,6 +26,9 @@ export const DEFAULT_LIVE_NETWORK_SETTINGS: LiveNetworkSettings = Object.freeze(
   threads: 1,
   routeCooldownSeconds: 300,
   cycleDelaySeconds: 300,
+  persistentProfiles: true,
+  maxPersistentProfiles: 25,
+  onExitIpChange: "switch-profile",
 });
 
 const ALLOWED_KEYS = new Set([
@@ -33,6 +39,9 @@ const ALLOWED_KEYS = new Set([
   "threads",
   "routeCooldownSeconds",
   "cycleDelaySeconds",
+  "persistentProfiles",
+  "maxPersistentProfiles",
+  "onExitIpChange",
 ]);
 
 export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
@@ -77,6 +86,20 @@ export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
     1,
     86_400,
   );
+  const persistentProfiles = parseBooleanSetting(
+    record.persistentProfiles,
+    DEFAULT_LIVE_NETWORK_SETTINGS.persistentProfiles,
+  );
+  const maxPersistentProfiles = parseIntegerSetting(
+    record.maxPersistentProfiles,
+    DEFAULT_LIVE_NETWORK_SETTINGS.maxPersistentProfiles,
+    1,
+    1_000,
+  );
+  const onExitIpChange = parseOnExitIpChange(
+    record.onExitIpChange,
+    DEFAULT_LIVE_NETWORK_SETTINGS.onExitIpChange,
+  );
   return Object.freeze({
     networkMode,
     proxyType,
@@ -84,6 +107,9 @@ export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
     threads,
     routeCooldownSeconds,
     cycleDelaySeconds,
+    persistentProfiles,
+    maxPersistentProfiles,
+    onExitIpChange,
   });
 }
 
@@ -91,13 +117,16 @@ export function serializeLiveNetworkSettings(
   settings: LiveNetworkSettings,
 ): Readonly<Record<string, unknown>> {
   return {
-    _说明: "threads 控制同时运行的浏览器数量；代理每行一个写在 proxies.local.txt。",
+    _说明: "threads 控制同时运行的浏览器数量；routeCooldownSeconds 是单个 Route 冷却时间；cycleDelaySeconds 是切换到下一个 Route 前的等待时间；代理每行一个写在 proxies.local.txt。",
     networkMode: formatLiveNetworkMode(settings.networkMode),
     proxyType: formatLiveProxyType(settings.proxyType),
     proxyFile: settings.proxyFile,
     threads: settings.threads,
     routeCooldownSeconds: settings.routeCooldownSeconds,
     cycleDelaySeconds: settings.cycleDelaySeconds,
+    persistentProfiles: settings.persistentProfiles,
+    maxPersistentProfiles: settings.maxPersistentProfiles,
+    onExitIpChange: settings.onExitIpChange,
   };
 }
 
@@ -122,6 +151,21 @@ function parseIntegerSetting(
     selected < minimum ||
     selected > maximum
   ) invalidConfig();
+  return selected;
+}
+
+function parseBooleanSetting(value: unknown, fallback: boolean): boolean {
+  const selected = value === undefined ? fallback : value;
+  if (typeof selected !== "boolean") invalidConfig();
+  return selected;
+}
+
+function parseOnExitIpChange(
+  value: unknown,
+  fallback: LiveNetworkSettings["onExitIpChange"],
+): LiveNetworkSettings["onExitIpChange"] {
+  const selected = value === undefined ? fallback : value;
+  if (selected !== "switch-profile" && selected !== "stop") invalidConfig();
   return selected;
 }
 

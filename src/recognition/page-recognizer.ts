@@ -83,6 +83,13 @@ export class PageRecognizer {
       return PageState.UNKNOWN_PAGE;
     }
 
+    if (
+      hasCapability(capabilities, "interactionGate") &&
+      hasCapability(capabilities, "slotList")
+    ) {
+      return PageState.INTERACTION_GATE;
+    }
+
     const decisive = [
       hasCapability(capabilities, "noSlotsBody") ? PageState.NO_SLOTS : null,
       hasCapability(capabilities, "interactionGate")

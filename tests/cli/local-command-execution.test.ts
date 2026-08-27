@@ -60,14 +60,35 @@ describe("unified start command execution", () => {
       ],
     });
     expect(resolveExistingCommandInvocation(
-      "verification:off",
+      "debug:off",
       [],
       options,
     )).toEqual({
       executable: "C:\\Program Files\\nodejs\\node.exe",
       arguments: [
-        "C:\\release\\dist\\scripts\\configure-verification-storage.js",
+        "C:\\release\\dist\\scripts\\configure-debug-mode.js",
         "--off",
+      ],
+    });
+  });
+
+  it("keeps old verification commands as aliases for the unified debug mode", () => {
+    const options = {
+      platform: "win32" as const,
+      cwd: "C:\\release",
+      runtimeDirectory: "C:\\release\\dist\\scripts",
+      nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
+    };
+
+    expect(resolveExistingCommandInvocation(
+      "verification:on",
+      [],
+      options,
+    )).toEqual({
+      executable: "C:\\Program Files\\nodejs\\node.exe",
+      arguments: [
+        "C:\\release\\dist\\scripts\\configure-debug-mode.js",
+        "--on",
       ],
     });
   });
@@ -84,6 +105,14 @@ describe("unified start command execution", () => {
     expect(existingCommandOutputPolicy("cancel:execute")).toEqual({
       stdout: "FORWARD",
       stderr: "FORWARD",
+    });
+    expect(existingCommandOutputPolicy("debug:status")).toEqual({
+      stdout: "FORWARD",
+      stderr: "DISCARD",
+    });
+    expect(existingCommandOutputPolicy("verification:status")).toEqual({
+      stdout: "FORWARD",
+      stderr: "DISCARD",
     });
   });
 });

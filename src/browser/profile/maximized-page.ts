@@ -14,20 +14,36 @@ function ensurePageWindowMaximized(page: Page): Promise<void> {
   if (existing) return existing;
   const task = maximizeChromiumPageWindow(page);
   maximizationTasks.set(page, task);
-  return task;
+  return task.catch((error: unknown) => {
+    if (maximizationTasks.get(page) === task) {
+      maximizationTasks.delete(page);
+    }
+    throw error;
+  });
 }
 
 export async function createMaximizedPage(
   context: BrowserContext,
 ): Promise<Page> {
   const page = await context.newPage();
-  await ensurePageWindowMaximized(page);
-  return page;
+  try {
+    await ensurePageWindowMaximized(page);
+    return page;
+  } catch (error) {
+    await page.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+export function maximizePageWindow(page: Page): Promise<void> {
+  return ensurePageWindowMaximized(page);
 }
 
 export function installMaximizedPageWindows(context: BrowserContext): void {
   context.on("page", (page) => {
-    void ensurePageWindowMaximized(page).catch(() => undefined);
+    void ensurePageWindowMaximized(page).catch(async () => {
+      await page.close().catch(() => undefined);
+    });
   });
 }
 
@@ -46,7 +62,7 @@ async function maximizeChromiumPageWindow(page: Page): Promise<void> {
   const context = page.context();
   if (typeof context.newCDPSession !== "function") return;
   const browser = context.browser();
-  if (browser === null || browser.browserType().name() !== "chromium") return;
+  if (browser !== null && browser.browserType().name() !== "chromium") return;
 
   const session = await context.newCDPSession(page);
   try {

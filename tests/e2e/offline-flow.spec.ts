@@ -172,7 +172,14 @@ test("review handler confirms appointment data and appointment email but leaves 
 
 test("Barcelona sanitized fixture is recognized as NO_SLOTS", async ({ page }) => {
   await serveFixtures(page);
-  await page.goto("http://fixture.local/barcelona/no-slots.html");
+  await page.route("http://fixture.local/icpplustieb/accitar", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: await readFile(resolve(fixtureRoot, "barcelona/no-slots.html")),
+    });
+  });
+  await page.goto("http://fixture.local/icpplustieb/accitar");
   expect(await recognize(page)).toBe(PageState.NO_SLOTS);
 });
 
@@ -212,6 +219,21 @@ test("page change monitor records value-free structural differences", async ({ p
       state: PageState.PROCEDURE,
       page,
       capabilities: after,
+      diagnostics: {
+        finalUrl: "/icpplus/procedure",
+        matchedText: ["no hay citas disponibles"],
+        cssFailureCount: 4,
+        jsErrorCount: 2,
+        rejectionPage: false,
+        classification: PageState.SITE_ERROR,
+      },
+    });
+    await monitor.observe({
+      phase: "AFTER",
+      transition: 2,
+      state: PageState.PROCEDURE,
+      page,
+      capabilities: after,
     });
     await monitor.recordOutcome({
       outcome: "RETRYABLE",
@@ -229,7 +251,7 @@ test("page change monitor records value-free structural differences", async ({ p
     const report = await readFile(resolve(directory, timeline!), "utf8");
     const records = report.trim().split("\n").map((line) => JSON.parse(line));
     const pageStates = records.filter(({ event }) => event === "PAGE_STATE");
-    expect(pageStates).toHaveLength(2);
+    expect(pageStates).toHaveLength(3);
     expect(pageStates[1].changed).toBe(true);
     expect(pageStates[1].added.length + pageStates[1].removed.length)
       .toBeGreaterThan(0);
@@ -240,6 +262,12 @@ test("page change monitor records value-free structural differences", async ({ p
       outcome: "RETRYABLE",
       state: PageState.PROCEDURE,
       reason: "RATE_LIMITED",
+      finalUrl: after.path,
+      matchedText: after.semanticText,
+      cssFailureCount: 0,
+      jsErrorCount: 0,
+      rejectionPage: false,
+      classification: PageState.PROCEDURE,
     }));
     expect(records).toContainEqual(expect.objectContaining({
       event: "ATTEMPT_ERROR",

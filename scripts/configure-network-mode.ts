@@ -70,6 +70,10 @@ const settings: LiveNetworkSettings = Object.freeze({
   ...existing,
   networkMode: mode,
   proxyType,
+  persistentProfiles: arguments_.persistentProfiles ?? existing.persistentProfiles,
+  maxPersistentProfiles:
+    arguments_.maxPersistentProfiles ?? existing.maxPersistentProfiles,
+  onExitIpChange: arguments_.onExitIpChange ?? existing.onExitIpChange,
 });
 const contents = `${JSON.stringify(serializeLiveNetworkSettings(settings), null, 2)}\n`;
 
@@ -135,10 +139,16 @@ async function askForProxyType(): Promise<LiveProxyType> {
 function parseArguments(values: readonly string[]): {
   readonly mode: LiveNetworkMode | null;
   readonly proxyType: LiveProxyType | null;
+  readonly persistentProfiles: boolean | null;
+  readonly maxPersistentProfiles: number | null;
+  readonly onExitIpChange: LiveNetworkSettings["onExitIpChange"] | null;
   readonly configFile: string;
 } {
   let mode: LiveNetworkMode | null = null;
   let proxyType: LiveProxyType | null = null;
+  let persistentProfiles: boolean | null = null;
+  let maxPersistentProfiles: number | null = null;
+  let onExitIpChange: LiveNetworkSettings["onExitIpChange"] | null = null;
   let configFile = "network.local.json";
   for (const value of values) {
     if (value.startsWith("--mode=")) {
@@ -147,6 +157,21 @@ function parseArguments(values: readonly string[]): {
     } else if (value.startsWith("--proxy-type=")) {
       if (proxyType !== null) throw new Error("DUPLICATE_PROXY_TYPE");
       proxyType = parseLiveProxyType(value.slice("--proxy-type=".length));
+    } else if (value.startsWith("--persistent-profiles=")) {
+      if (persistentProfiles !== null) throw new Error("DUPLICATE_PERSISTENT_PROFILES");
+      persistentProfiles = parsePersistentProfiles(
+        value.slice("--persistent-profiles=".length),
+      );
+    } else if (value.startsWith("--max-persistent-profiles=")) {
+      if (maxPersistentProfiles !== null) throw new Error("DUPLICATE_MAX_PERSISTENT_PROFILES");
+      maxPersistentProfiles = parseMaxPersistentProfiles(
+        value.slice("--max-persistent-profiles=".length),
+      );
+    } else if (value.startsWith("--on-exit-ip-change=")) {
+      if (onExitIpChange !== null) throw new Error("DUPLICATE_ON_EXIT_IP_CHANGE");
+      onExitIpChange = parseOnExitIpChange(
+        value.slice("--on-exit-ip-change=".length),
+      );
     } else if (value.startsWith("--config=")) {
       const candidate = value.slice("--config=".length).trim();
       if (!candidate) throw new Error("INVALID_NETWORK_CONFIG_FILE");
@@ -155,7 +180,36 @@ function parseArguments(values: readonly string[]): {
       throw new Error("UNKNOWN_ARGUMENT");
     }
   }
-  return { mode, proxyType, configFile };
+  return {
+    mode,
+    proxyType,
+    persistentProfiles,
+    maxPersistentProfiles,
+    onExitIpChange,
+    configFile,
+  };
+}
+
+function parsePersistentProfiles(value: string): boolean {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  throw new Error("INVALID_PERSISTENT_PROFILES");
+}
+
+function parseMaxPersistentProfiles(value: string): number {
+  if (!/^\d+$/.test(value)) throw new Error("INVALID_MAX_PERSISTENT_PROFILES");
+  const maximum = Number(value);
+  if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > 1_000) {
+    throw new Error("INVALID_MAX_PERSISTENT_PROFILES");
+  }
+  return maximum;
+}
+
+function parseOnExitIpChange(
+  value: string,
+): LiveNetworkSettings["onExitIpChange"] {
+  if (value === "switch-profile" || value === "stop") return value;
+  throw new Error("INVALID_ON_EXIT_IP_CHANGE");
 }
 
 function workspacePath(value: string): string {
@@ -202,6 +256,9 @@ async function loadExistingSettings(path: string): Promise<LiveNetworkSettings> 
       networkMode: record.networkMode,
       proxyType: record.proxyType,
       proxyFile: record.proxyFile,
+      persistentProfiles: record.persistentProfiles,
+      maxPersistentProfiles: record.maxPersistentProfiles,
+      onExitIpChange: record.onExitIpChange,
     });
   }
   return parseLiveNetworkSettings(value);
@@ -226,6 +283,9 @@ async function migrateInlineProxies(
     networkMode: value.networkMode,
     proxyType: value.proxyType,
     proxyFile,
+    persistentProfiles: value.persistentProfiles,
+    maxPersistentProfiles: value.maxPersistentProfiles,
+    onExitIpChange: value.onExitIpChange,
   });
 }
 

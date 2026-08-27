@@ -55,6 +55,15 @@ const SEMANTIC_MARKERS: readonly Marker[] = [
     canonical: "servicio no disponible",
     patterns: ["servicio no disponible", "service unavailable", "error interno"],
   },
+  {
+    canonical: "request rejected",
+    patterns: [
+      "the requested url was rejected",
+      "requested url was rejected",
+      "request rejected",
+      "support id",
+    ],
+  },
 ];
 
 const PUBLIC_PATH_SEGMENTS = new Set([
@@ -312,7 +321,7 @@ export function inferCapabilities(surface: PageSurface): PageCapabilities {
     result = add(result, "interactionGate", "text:interaction-gate");
   }
   if (
-    /\b(request(?:ed)? url was rejected|request rejected|access denied)\b/.test(
+    /\b(request(?:ed)? url was rejected|request rejected|access denied|support id)\b/.test(
       corpus,
     )
   ) {

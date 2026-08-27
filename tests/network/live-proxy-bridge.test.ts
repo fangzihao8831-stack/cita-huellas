@@ -108,4 +108,20 @@ describe("authenticated browser proxy bridge", () => {
     }, { anonymizeProxy })).rejects.toThrow("LIVE_PROXY_CONFIGURATION_INVALID");
     expect(anonymizeProxy).not.toHaveBeenCalled();
   });
+
+  it("allows unauthenticated SOCKS5 and rejects only partial credentials", async () => {
+    const anonymizeProxy = vi.fn(async () => "http://127.0.0.1:30001");
+    const closeAnonymizedProxy = vi.fn(async () => true);
+    const prepared = await prepareLiveProxyEnvironment({
+      CITA_PROXY_URL: "socks5://127.0.0.1:1080",
+    }, { anonymizeProxy, closeAnonymizedProxy });
+    expect(anonymizeProxy).toHaveBeenCalledWith("socks5://127.0.0.1:1080");
+    await prepared.close();
+
+    await expect(prepareLiveProxyEnvironment({
+      CITA_PROXY_URL: "socks5://user@127.0.0.1:1080",
+    }, { anonymizeProxy, closeAnonymizedProxy })).rejects.toThrow(
+      "LIVE_PROXY_CONFIGURATION_INVALID",
+    );
+  });
 });

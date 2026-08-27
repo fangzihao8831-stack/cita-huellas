@@ -10,7 +10,7 @@ import type {
   WebSocketRoute,
 } from "playwright";
 
-import { launchStealthChromium } from "./stealth-chromium.js";
+import { launchStealthChromium } from "./profile/stealth-chromium.js";
 
 import type {
   OpenEntryResult,

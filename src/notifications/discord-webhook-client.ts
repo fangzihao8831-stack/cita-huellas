@@ -176,6 +176,65 @@ export class DiscordWebhookClient {
     }));
   }
 
+  async postJson(webhookUrl: string, payload: DiscordWebhookPayload): Promise<void> {
+    await this.sendJson(webhookUrl, payload);
+  }
+
+  async createJson(
+    webhookUrl: string,
+    payload: DiscordWebhookPayload,
+  ): Promise<{ readonly id: string }> {
+    const serialized = serializePayload(payload);
+    const response = await this.send(webhookUrl, () => ({
+      method: "POST",
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: serialized,
+    }));
+    try {
+      const value = await response.json() as { readonly id?: unknown };
+      if (typeof value.id !== "string" || !/^\d+$/.test(value.id)) throw new Error();
+      return { id: value.id };
+    } catch {
+      throw new Error("DISCORD_MESSAGE_ID_INVALID");
+    }
+  }
+
+  async editJson(
+    webhookUrl: string,
+    messageId: string,
+    payload: DiscordWebhookPayload,
+  ): Promise<void> {
+    if (!/^\d+$/.test(messageId)) throw new Error("DISCORD_MESSAGE_ID_INVALID");
+    const serialized = serializePayload(payload);
+    const url = new URL(webhookUrl);
+    url.pathname = `${url.pathname}/messages/${messageId}`;
+    await this.send(url.toString(), () => ({
+      method: "PATCH",
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: serialized,
+    }), false);
+  }
+
+  async editPdf(
+    webhookUrl: string,
+    messageId: string,
+    payload: DiscordWebhookPayload,
+    attachment: DiscordPdfAttachment,
+  ): Promise<void> {
+    if (!/^\d+$/.test(messageId)) throw new Error("DISCORD_MESSAGE_ID_INVALID");
+    const serialized = serializePayload(payload);
+    const blob = pdfBlob(attachment);
+    const fileName = attachment.fileName.trim();
+    const url = new URL(webhookUrl);
+    url.pathname = `${url.pathname}/messages/${messageId}`;
+    await this.send(url.toString(), () => {
+      const form = new FormData();
+      form.append("payload_json", serialized);
+      form.append("files[0]", blob, fileName);
+      return { method: "PATCH", body: form };
+    }, false);
+  }
+
   async sendPdf(
     webhookUrl: string,
     payload: DiscordWebhookPayload,
@@ -217,11 +276,12 @@ export class DiscordWebhookClient {
   private async send(
     webhookUrl: string,
     createRequest: () => RequestInit,
-  ): Promise<void> {
+    addWait = true,
+  ): Promise<Response> {
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
       let response: Response;
       try {
-        response = await this.request(webhookUrl, createRequest);
+        response = await this.requestWithWait(webhookUrl, createRequest, addWait);
       } catch {
         if (attempt === this.maxRetries) {
           throw new DiscordWebhookError("DISCORD_WEBHOOK_NETWORK_ERROR", attempt + 1);
@@ -230,7 +290,7 @@ export class DiscordWebhookClient {
         continue;
       }
 
-      if (response.ok) return;
+      if (response.ok) return response;
 
       const retryable = response.status === 429
         || (response.status >= 500 && response.status <= 599);
@@ -249,6 +309,25 @@ export class DiscordWebhookClient {
       await this.sleepImplementation(
         explicitDelay ?? this.backoffMilliseconds(attempt),
       );
+    }
+    throw new Error("DISCORD_WEBHOOK_UNREACHABLE");
+  }
+
+  private async requestWithWait(
+    webhookUrl: string,
+    createRequest: () => RequestInit,
+    addWait: boolean,
+  ): Promise<Response> {
+    if (addWait) return await this.request(webhookUrl, createRequest);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      return await this.fetchImplementation(webhookUrl, {
+        ...createRequest(),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeout);
     }
   }
 }

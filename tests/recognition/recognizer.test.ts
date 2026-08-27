@@ -74,6 +74,28 @@ describe("PageRecognizer", () => {
     expect(recognizer.recognize(capabilities)).toBe(PageState.NO_SLOTS);
   });
 
+  it("keeps an actionable CAPTCHA slot page in the interaction workflow when a stale no-slots notice is also visible", () => {
+    let capabilities = markCapability(
+      emptyCapabilities(),
+      "slotList",
+      "control:slot-control",
+    );
+    capabilities = markCapability(
+      capabilities,
+      "interactionGate",
+      "text:interaction-gate",
+    );
+    capabilities = markCapability(
+      capabilities,
+      "noSlotsBody",
+      "text:no-slots",
+    );
+
+    expect(recognizer.recognize(capabilities)).toBe(
+      PageState.INTERACTION_GATE,
+    );
+  });
+
   it("recognizes a receipt page separately from confirmation", () => {
     let capabilities = markCapability(
       emptyCapabilities(),

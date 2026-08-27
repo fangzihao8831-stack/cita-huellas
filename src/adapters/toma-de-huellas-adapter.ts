@@ -1,5 +1,6 @@
 import type { Page } from "playwright";
 
+import { readNieShadowBanEvidence } from "../browser/live-appointment-navigation.js";
 import type { BookingCase } from "../domain/index.js";
 import { AppointmentIntent, PageState, RunOutcome } from "../domain/index.js";
 import type { ErrorEvidence } from "../errors/index.js";
@@ -65,6 +66,7 @@ export interface AdapterDurabilityRuntime {
   heartbeat(): Promise<void>;
   checkpoint(checkpoint: PersistedCheckpoint): Promise<void>;
   captureErrorEvidence(): Promise<ErrorEvidence | null>;
+  captureStallErrorEvidence?(): Promise<ErrorEvidence | null>;
   transitionError(evidence: ErrorEvidence): Promise<AdapterRunResult>;
   loadCheckpoint?(): Promise<PersistedCheckpoint | null>;
   transitionAdapterActionRequired?(
@@ -125,6 +127,10 @@ export interface AdapterRunResult {
   readonly transitions: number;
   readonly lastMarker: string | null;
   readonly reason?: string;
+  readonly shadowBanEvidence?: {
+    readonly operationCode: string;
+    readonly occurredAt: string;
+  };
 }
 
 class AdapterDeadlineError extends Error {}
@@ -434,10 +440,11 @@ export class TomaDeHuellasAdapter {
           async () => adaptCapabilities(page, await this.#extractor.extract(page)),
           wallDeadlineAt,
         );
-        const beforeState = recognizeAdapterState(
+        const recognizedBeforeState = recognizeAdapterState(
           this.#recognizer,
           beforeCapabilities,
         );
+        const beforeState = recognizedBeforeState;
         await this.#observePageChange({
           phase: "BEFORE",
           transition,
@@ -640,15 +647,16 @@ export class TomaDeHuellasAdapter {
           () => observePostActionPage(page, this.#extractor, this.#recognizer),
           wallDeadlineAt,
         );
+        const afterState = after.state;
         await this.#observePageChange({
           phase: "AFTER",
           transition: transition + 1,
-          state: after.state,
+          state: afterState,
           page,
           capabilities: after.capabilities,
         });
         const postActionRunUntilStop = this.#runUntilStop(
-          after.state,
+          afterState,
           transition + 1,
           action.marker,
         );
@@ -666,7 +674,7 @@ export class TomaDeHuellasAdapter {
           );
         }
         const afterError = await this.#terminalError(
-          after.state,
+          afterState,
           transition + 1,
           action.marker,
           wallDeadlineAt,
@@ -793,6 +801,23 @@ export class TomaDeHuellasAdapter {
     wallDeadlineAt: number,
   ): Promise<AdapterRunResult | null> {
     if (state === PageState.NO_SLOTS) {
+      const shadowBanEvidence = await this.#bounded(
+        () => readNieShadowBanEvidence(page.url(), [
+          () => page.locator("body").innerText({ timeout: 1_000 }),
+          () => page.evaluate(() => document.body?.innerText ?? ""),
+        ]),
+        wallDeadlineAt,
+      );
+      if (shadowBanEvidence !== null) {
+        return {
+          outcome: RunOutcome.NIE_SHADOW_BANNED,
+          finalState: PageState.NIE_SHADOW_BANNED,
+          transitions,
+          lastMarker,
+          reason: "NIE_SHADOW_BANNED",
+          shadowBanEvidence,
+        };
+      }
       return {
         outcome: RunOutcome.RETRY_SCHEDULED,
         finalState: state,
@@ -944,6 +969,21 @@ export class TomaDeHuellasAdapter {
     lastMarker: string | null,
     reason: string,
   ): Promise<AdapterRunResult> {
+    const terminalDeadlineAt = Date.now() + 5_000;
+    const stallEvidence = this.#durability?.captureStallErrorEvidence === undefined
+      ? null
+      : await this.#bounded(
+          () => this.#durability!.captureStallErrorEvidence!(),
+          terminalDeadlineAt,
+        ).catch(() => null);
+    if (stallEvidence !== null) {
+      return this.#errorTransition(
+        stallEvidence,
+        transitions,
+        lastMarker,
+        terminalDeadlineAt,
+      );
+    }
     const input: AdapterTerminalTransitionInput = {
       finalState: state,
       transitions,

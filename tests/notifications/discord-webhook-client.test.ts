@@ -16,6 +16,44 @@ function response(status: number, body: string | null = null, headers?: HeadersI
 }
 
 describe("DiscordWebhookClient", () => {
+  it("creates and edits persistent webhook messages", async () => {
+    const requests: Array<{ url: string; method: string }> = [];
+    const client = new DiscordWebhookClient({
+      fetch: async (input, init) => {
+        requests.push({ url: String(input), method: init?.method ?? "GET" });
+        return new Response(init?.method === "PATCH" ? "" : JSON.stringify({ id: "123" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await expect(client.createJson(WEBHOOK_URL, { content: "status" }))
+      .resolves.toEqual({ id: "123" });
+    await client.editJson(WEBHOOK_URL, "123", { content: "updated" });
+    expect(requests[0]).toEqual({ url: `${WEBHOOK_URL}?wait=true`, method: "POST" });
+    expect(requests[1]).toEqual({ url: `${WEBHOOK_URL}/messages/123`, method: "PATCH" });
+  });
+
+  it("edits one webhook message with a PDF using multipart PATCH", async () => {
+    let request: RequestInit | undefined;
+    let requestUrl = "";
+    const client = new DiscordWebhookClient({
+      fetch: async (input, init) => {
+        requestUrl = String(input);
+        request = init;
+        return new Response("", { status: 200 });
+      },
+    });
+    await client.editPdf(WEBHOOK_URL, "321", { embeds: [] }, {
+      fileName: "receipt.pdf",
+      data: Buffer.from("%PDF-test\n%%EOF"),
+    });
+    expect(requestUrl).toBe(`${WEBHOOK_URL}/messages/321`);
+    expect(request?.method).toBe("PATCH");
+    const form = request?.body as FormData;
+    expect(form.get("payload_json")).toBe(JSON.stringify({ embeds: [] }));
+    expect((form.get("files[0]") as File).name).toBe("receipt.pdf");
+  });
   it("sends JSON messages with the Discord content type", async () => {
     const requests: RequestInit[] = [];
     const targets: string[] = [];

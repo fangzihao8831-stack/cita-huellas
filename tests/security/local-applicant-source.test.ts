@@ -18,8 +18,29 @@ describe("readLocalApplicants", () => {
     }));
 
     await expect(readLocalApplicants(source)).resolves.toEqual({
-      applicants: [applicant("A")],
+      applicants: [{ ...applicant("A"), randomize: false }],
     });
+  });
+
+  it("defaults randomize to false and accepts an explicit boolean", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cita-applicants-randomize-"));
+    const source = join(root, "applicant.local.json");
+    await writeFile(source, JSON.stringify({ applicants: [applicant("A")] }));
+    await expect(readLocalApplicants(source)).resolves.toMatchObject({
+      applicants: [{ randomize: false }],
+    });
+    await writeFile(source, JSON.stringify({
+      applicants: [{ ...applicant("A"), randomize: true }],
+    }));
+    await expect(readLocalApplicants(source)).resolves.toMatchObject({
+      applicants: [{ randomize: true }],
+    });
+    await writeFile(source, JSON.stringify({
+      applicants: [{ ...applicant("A"), randomize: "yes" }],
+    }));
+    await expect(readLocalApplicants(source)).rejects.toThrow(
+      /invalid applicant field: randomize/i,
+    );
   });
 
   it("rejects an applicant with a missing required field", async () => {

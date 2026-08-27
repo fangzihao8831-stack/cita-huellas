@@ -1,16 +1,18 @@
 import type { BrowserContextOptions, LaunchOptions } from "playwright";
 
+import { CENTRAL_BROWSER_PROFILE } from "./browser-profile.js";
+
 /**
  * Stable launch, locale and timezone defaults. Playwright supplies the
  * Chromium version while OS, screen, GPU, fonts, and plugins stay native.
  */
 export const STABLE_LIVE_BROWSER_PROFILE = Object.freeze({
-  id: "playwright-chromium-es-es-v1",
-  locale: "es-ES",
-  timezoneId: "Europe/Madrid",
-  viewport: null,
-  launchArgs: ["--start-maximized", "--lang=es-ES"] as const,
-  ignoredAutomationArgs: ["--enable-automation"] as const,
+  id: CENTRAL_BROWSER_PROFILE.id,
+  locale: CENTRAL_BROWSER_PROFILE.context.locale,
+  timezoneId: CENTRAL_BROWSER_PROFILE.context.timezoneId,
+  viewport: CENTRAL_BROWSER_PROFILE.context.viewport,
+  launchArgs: CENTRAL_BROWSER_PROFILE.launch.args,
+  ignoredAutomationArgs: CENTRAL_BROWSER_PROFILE.launch.ignoreDefaultArgs,
 });
 
 export type StableLiveBrowserContextExtras = Omit<
@@ -27,7 +29,7 @@ export type StableLiveBrowserContextExtras = Omit<
 
 export function createStableLiveBrowserLaunchOptions(): LaunchOptions {
   return {
-    headless: false,
+    headless: CENTRAL_BROWSER_PROFILE.launch.headless,
     args: [...STABLE_LIVE_BROWSER_PROFILE.launchArgs],
     ignoreDefaultArgs: [...STABLE_LIVE_BROWSER_PROFILE.ignoredAutomationArgs],
   };

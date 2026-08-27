@@ -4,6 +4,9 @@ import { resolve } from "node:path";
 export interface SafeConfigurationSummary {
   readonly networkMode: string | null;
   readonly proxyConfigured: boolean;
+  readonly persistentProfiles: boolean | null;
+  readonly maxPersistentProfiles: number | null;
+  readonly onExitIpChange: "switch-profile" | "stop" | null;
   readonly verificationStorageEnabled: boolean;
 }
 
@@ -18,6 +21,9 @@ export async function loadLocalConfigurationSummary(
     networkMode: safeMode(network.networkMode),
     proxyConfigured:
       typeof network.proxyFile === "string" && network.proxyFile.trim().length > 0,
+    persistentProfiles: safeBoolean(network.persistentProfiles),
+    maxPersistentProfiles: safeMaxPersistentProfiles(network.maxPersistentProfiles),
+    onExitIpChange: safeOnExitIpChange(network.onExitIpChange),
     verificationStorageEnabled: verification.enabled === true,
   });
 }
@@ -49,6 +55,23 @@ function safeMode(value: unknown): string | null {
     default:
       return null;
   }
+}
+
+function safeBoolean(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+function safeMaxPersistentProfiles(value: unknown): number | null {
+  return typeof value === "number" &&
+      Number.isSafeInteger(value) &&
+      value >= 1 &&
+      value <= 1_000
+    ? value
+    : null;
+}
+
+function safeOnExitIpChange(value: unknown): "switch-profile" | "stop" | null {
+  return value === "switch-profile" || value === "stop" ? value : null;
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

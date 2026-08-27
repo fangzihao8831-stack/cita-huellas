@@ -5,13 +5,15 @@ import {
   type Socket,
 } from "node:net";
 
-import { chromium, type Browser } from "playwright";
+import { chromium, type Browser, type Request, type Response } from "playwright";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   LiveAppointmentNavigator,
   LiveNavigationError,
   SanitizedErrorEvidenceCollector,
+  extractNieShadowBanEvidence,
+  readNieShadowBanEvidence,
 } from "../../src/browser/live-appointment-navigation.js";
 import {
   AppointmentIntent,
@@ -32,6 +34,54 @@ import {
 } from "../../src/receipt/verified-pdf-exporter.js";
 
 let browser: Browser;
+
+describe("NIE shadow-ban evidence", () => {
+  it("extracts the operation code only from the Solicitar result URL", () => {
+    const body = `Información\nEn este momento no hay citas disponibles.\nEn breve, la Oficina pondrá a su disposición nuevas citas.\nCod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17`;
+    expect(extractNieShadowBanEvidence(
+      "https://icp.administracionelectronica.gob.es/icpplus/acCitar",
+      body,
+    )).toEqual({
+      operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
+      occurredAt: "26/08/2026 22:19:17",
+    });
+    expect(extractNieShadowBanEvidence(
+      "https://icp.administracionelectronica.gob.es/icpplus/index.html",
+      body,
+    )).toBeNull();
+  });
+
+  it("rejects ordinary no-slots and malformed operation timestamps", () => {
+    const url = "https://icp.administracionelectronica.gob.es/icpplus/acCitar";
+    expect(extractNieShadowBanEvidence(
+      url,
+      "En este momento no hay citas disponibles.",
+    )).toBeNull();
+    expect(extractNieShadowBanEvidence(
+      url,
+      "En este momento no hay citas disponibles. En breve, la Oficina pondrá a su disposición nuevas citas. Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 31/02/2026 22:19:17",
+    )).toBeNull();
+    expect(extractNieShadowBanEvidence(
+      url,
+      "En este momento no hay citas disponibles. En breve, la Oficina pondrá a su disposición nuevas citas. Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:1799",
+    )).toBeNull();
+  });
+
+  it("falls back to a direct DOM read when the layout-dependent body read times out", async () => {
+    const body = `Información\nEn este momento no hay citas disponibles.\nEn breve, la Oficina pondrá a su disposición nuevas citas.\nCod. Oper.: CD3BE8ED3E06585203A73CEC68A50819mol1 27/08/2026 11:19:36`;
+
+    await expect(readNieShadowBanEvidence(
+      "https://icp.administracionelectronica.gob.es/icpplus/acCitar",
+      [
+        async () => { throw new Error("innerText timed out"); },
+        async () => body,
+      ],
+    )).resolves.toEqual({
+      operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
+      occurredAt: "27/08/2026 11:19:36",
+    });
+  });
+});
 
 beforeAll(async () => {
   try {
@@ -121,7 +171,13 @@ function appointmentRecord(locator: string): string {
   `;
 }
 
-type ResultMode = "empty" | "unique" | "multiple";
+type ResultMode =
+  | "empty"
+  | "unique"
+  | "multiple"
+  | "rejected"
+  | "unhealthy"
+  | "unhealthy-empty";
 
 interface FlowCounts {
   directory: number;
@@ -321,6 +377,20 @@ async function appointmentFlowServer(options: {
     }
     if (url.pathname === "/existing") {
       counts.consult += 1;
+      if (options.result === "rejected") {
+        response.end(`<main><h1>Request Rejected</h1>
+          <p>The requested URL was rejected.</p><p>Support ID: 987654321012345678</p></main>`);
+        return;
+      }
+      if (options.result === "unhealthy" || options.result === "unhealthy-empty") {
+        response.end(`<main><p>${
+          options.result === "unhealthy-empty"
+            ? "No existen citas concertadas."
+            : "Unexpected response"
+        }</p>
+          <script>missingConsultRuntime();</script></main>`);
+        return;
+      }
       if (options.result === "empty") {
         response.end(`
           <main data-existing-appointment-empty>
@@ -836,22 +906,26 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
     }
   }, 10_000);
 
-  it("submits the available office once before accepting a mixed office/no-slots page", async () => {
-    let entryRequests = 0;
-    const server = await localServer((request, response) => {
-      const url = new URL(request.url ?? "/", "http://fixture.invalid");
-      response.setHeader("content-type", "text/html; charset=utf-8");
-      if (url.pathname === "/entry") {
-        entryRequests += 1;
-        response.end(`<main>
+  it.each(["off", "fast", "slow", "throwing"] as const)(
+    "preserves NO_SLOTS on a mixed office page when diagnostics are %s",
+    async (diagnosticsMode) => {
+      const diagnosticsEnabled = diagnosticsMode !== "off";
+      let diagnosticNow = 0;
+      let entryRequests = 0;
+      const server = await localServer((request, response) => {
+        const url = new URL(request.url ?? "/", "http://fixture.invalid");
+        response.setHeader("content-type", "text/html; charset=utf-8");
+        if (url.pathname === "/entry") {
+          entryRequests += 1;
+          response.end(`<main>
           <label for="province">Provincia</label>
           <select id="province"><option value="ASTURIAS">ASTURIAS</option></select>
           <button onclick="location.href='/procedure'">Aceptar</button>
         </main>`);
-        return;
-      }
-      if (url.pathname === "/procedure") {
-        response.end(`<main>
+          return;
+        }
+        if (url.pathname === "/procedure") {
+          response.end(`<main>
           <h1>Cita previa extranjeria</h1>
           <p>Selecciona Oficina:</p>
           <select id="office" onchange="setProcedure()">
@@ -882,52 +956,63 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
             }
           </script>
         </main>`);
-        return;
-      }
-      if (url.pathname === "/information") {
-        response.end(`<main><h1>Informacion</h1><button onclick="location.href='/identity'">Entrar</button></main>`);
-        return;
-      }
-      if (url.pathname === "/identity") {
-        response.end(`<main>
+          return;
+        }
+        if (url.pathname === "/information") {
+          response.end(`<main><h1>Informacion</h1><button onclick="location.href='/identity'">Entrar</button></main>`);
+          return;
+        }
+        if (url.pathname === "/identity") {
+          response.end(`<main>
           <label for="documentNumber">NIE</label><input id="documentNumber">
           <label for="fullName">Nombre completo</label><input id="fullName">
           <button onclick="location.href='/options'">Aceptar</button>
         </main>`);
-        return;
-      }
-      response.end(`<main><button>Solicitar cita</button><button>Consultar cita</button></main>`);
-    });
-    const record = bookingCase(AppointmentIntent.CREATE_NEW);
-    record.acceptableOffices = [];
-    const session = await freshSession(record, "run-same-page-office-fallback");
-    const observedStates: PageState[] = [];
-    try {
-      const result = navigator(`${server.origin}/entry`, {
-        randomOfficeIndex: () => 0,
-        pageChangeObserver: {
-          observe: async ({ state }) => {
-            observedStates.push(state);
-          },
-        },
-      }).navigateToOptions({
-        session,
-        bookingCase: record,
-        runId: "run-same-page-office-fallback",
+          return;
+        }
+        response.end(`<main><button>Solicitar cita</button><button>Consultar cita</button></main>`);
       });
-      await expect(result).rejects.toMatchObject({ code: "NO_SLOTS" });
-      expect(entryRequests).toBe(1);
-      expect(observedStates).toContain(PageState.OFFICE);
-      expect(
-        await (await session.page()).evaluate(() =>
-          (window as typeof window & { continueCount: number }).continueCount
-        ),
-      ).toBe(1);
-    } finally {
-      await session.close();
-      await server.close();
-    }
-  });
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      record.acceptableOffices = [];
+      const runId = `run-same-page-office-fallback-${diagnosticsMode}`;
+      const session = await freshSession(record, runId);
+      const observedStates: PageState[] = [];
+      try {
+        const result = navigator(`${server.origin}/entry`, {
+          randomOfficeIndex: () => 0,
+          monotonicNow: () => diagnosticNow,
+          ...(diagnosticsEnabled
+            ? {
+                pageChangeObserver: {
+                  observe: async ({ state }) => {
+                    observedStates.push(state);
+                    if (diagnosticsMode === "slow") diagnosticNow += 20_000;
+                    if (diagnosticsMode === "throwing") {
+                      throw new Error("diagnostic observer failed");
+                    }
+                  },
+                },
+              }
+            : {}),
+        }).navigateToOptions({
+          session,
+          bookingCase: record,
+          runId,
+        });
+        await expect(result).rejects.toMatchObject({ code: "NO_SLOTS" });
+        expect(entryRequests).toBe(1);
+        expect(observedStates.length > 0).toBe(diagnosticsEnabled);
+        expect(
+          await (await session.page()).evaluate(() =>
+            (window as typeof window & { continueCount: number }).continueCount
+          ),
+        ).toBe(1);
+      } finally {
+        await session.close();
+        await server.close();
+      }
+    },
+  );
 
   it("uses only Consultar cita, proves explicit empty, and resets CREATE_NEW in the same context", async () => {
     const server = await appointmentFlowServer({ result: "empty" });
@@ -1260,17 +1345,347 @@ describe("LiveAppointmentNavigator bounds and binding", { timeout: 15_000 }, () 
     }
   });
 
-  it("surfaces a rejected-request page immediately as BLOCKED", async () => {
+  it.each([false, true])(
+    "surfaces a rejected-request page as BLOCKED when diagnostics are %s",
+    async (diagnosticsEnabled) => {
+      const server = await localServer((_request, response) => {
+        response.setHeader("content-type", "text/html; charset=utf-8");
+        response.end(
+          "<main><h1>Request Rejected</h1><p>The requested URL was rejected.</p><p>Your support ID is 987654321012345678</p></main>",
+        );
+      });
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      const runId = `run-blocked-page-${diagnosticsEnabled}`;
+      const session = await freshSession(record, runId);
+      const observedStates: PageState[] = [];
+      try {
+        await expect(navigator(`${server.origin}/entry`, {
+          deadlineMs: 1_000,
+          transitionDwellMs: 500,
+          pollIntervalMs: 10,
+          maxNoProgressPolls: 2,
+          ...(diagnosticsEnabled
+            ? {
+                pageChangeObserver: {
+                  observe: async ({ state }) => {
+                    observedStates.push(state);
+                  },
+                },
+              }
+            : {}),
+        }).navigateToOptions({
+          session,
+          bookingCase: record,
+          runId,
+        })).rejects.toMatchObject({ code: "BLOCKED" });
+        if (diagnosticsEnabled) {
+          expect(observedStates).toContain(PageState.BLOCKED);
+        }
+      } finally {
+        await session.close();
+        await server.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "preserves the existing SITE_ERROR stall behavior when diagnostics are %s",
+    async (diagnosticsEnabled) => {
+      const server = await localServer((_request, response) => {
+        response.setHeader("content-type", "text/html; charset=utf-8");
+        response.end("<main><p>Servicio no disponible</p></main>");
+      });
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      const runId = `run-site-error-${diagnosticsEnabled}`;
+      const session = await freshSession(record, runId);
+      const observedStates: PageState[] = [];
+      try {
+        await expect(navigator(`${server.origin}/entry`, {
+          deadlineMs: 1_000,
+          transitionDwellMs: 500,
+          pollIntervalMs: 10,
+          maxNoProgressPolls: 1,
+          pageRecognizer: {
+            recognize: () => PageState.SITE_ERROR,
+          },
+          ...(diagnosticsEnabled
+            ? {
+                pageChangeObserver: {
+                  observe: async ({ state }) => {
+                    observedStates.push(state);
+                  },
+                },
+              }
+            : {}),
+        }).navigateToOptions({
+          session,
+          bookingCase: record,
+          runId,
+        })).rejects.toMatchObject({ code: "NO_PROGRESS" });
+        if (diagnosticsEnabled) {
+          expect(observedStates).toContain(PageState.SITE_ERROR);
+        }
+      } finally {
+        await session.close();
+        await server.close();
+      }
+    },
+  );
+
+  it.each([
+    ["rejected", "BLOCKED", PageState.BLOCKED],
+  ] as const)(
+    "classifies an authoritative %s response without downgrading it",
+    async (resultMode, code, classification) => {
+      const server = await appointmentFlowServer({ result: resultMode });
+      const record = bookingCase(AppointmentIntent.RECOVER_EXISTING);
+      const session = await freshSession(record, `run-authoritative-${resultMode}`);
+      const diagnostics: NonNullable<Parameters<NonNullable<
+        ConstructorParameters<typeof LiveAppointmentNavigator>[0]["pageChangeObserver"]
+      >["observe"]>[0]["diagnostics"]>[] = [];
+      try {
+        await expect(navigator(`${server.origin}/pagina/index/directorio/icpplus`, {
+          procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+          pageChangeObserver: {
+            observe: async (observation) => {
+              if (observation.diagnostics) diagnostics.push(observation.diagnostics);
+            },
+          },
+        }).runAuthoritativeBaseline({
+          session,
+          bookingCase: record,
+          runId: `run-authoritative-${resultMode}`,
+        })).rejects.toMatchObject({ code });
+        expect(diagnostics.at(-1)).toMatchObject({ classification });
+      } finally {
+        await session.close();
+        await server.close();
+      }
+    },
+  );
+
+  it("does not let one pageerror override an authoritative empty result", async () => {
+    const server = await appointmentFlowServer({ result: "unhealthy-empty" });
+    const record = bookingCase(AppointmentIntent.RECOVER_EXISTING);
+    const session = await freshSession(record, "run-authoritative-pageerror-empty");
+    try {
+      const result = await navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        { procedureEntryUrl: `${server.origin}/icpplus/index.html` },
+      ).runAuthoritativeBaseline({
+        session,
+        bookingCase: record,
+        runId: "run-authoritative-pageerror-empty",
+      });
+
+      expect(result).toMatchObject({
+        kind: "AUTHORITATIVE",
+        proof: { explicitEmpty: true },
+      });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("retries one inert click when no request, navigation, or DOM change follows", async () => {
     const server = await localServer((_request, response) => {
       response.setHeader("content-type", "text/html; charset=utf-8");
-      response.end(
-        "<main><h1>Request Rejected</h1><p>The requested URL was rejected.</p><p>Your support ID is 987654321012345678</p></main>",
-      );
+      response.end(`<main>
+        <label for="province">Provincia</label>
+        <select id="province" onchange="fetch('/dependency')">
+          <option value="">Seleccione</option><option value="ASTURIAS">ASTURIAS</option>
+        </select>
+        <button onclick="window.clickCount=(window.clickCount||0)+1">Aceptar</button>
+      </main>`);
     });
     const record = bookingCase(AppointmentIntent.CREATE_NEW);
-    const session = await freshSession(record, "run-blocked-page");
+    const session = await freshSession(record, "run-inert-click-retry");
     try {
       await expect(navigator(`${server.origin}/entry`, {
+        deadlineMs: 2_000,
+        transitionDwellMs: 300,
+        pollIntervalMs: 20,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-inert-click-retry",
+      })).rejects.toMatchObject({ code: "NO_PROGRESS" });
+      expect(await (await session.page()).evaluate(() =>
+        (window as typeof window & { clickCount?: number }).clickCount
+      )).toBe(2);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("classifies a failed critical script followed by an inert click as proxy transport", async () => {
+    const server = await localServer((request, response) => {
+      const path = new URL(request.url ?? "/", "http://fixture.invalid").pathname;
+      if (path === "/critical.js") {
+        response.destroy();
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<main>
+        <script src="/critical.js"></script>
+        <label for="province">Provincia</label>
+        <select id="province"><option value="ASTURIAS">ASTURIAS</option></select>
+        <button>Aceptar</button>
+      </main>`);
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-critical-script-failure");
+    try {
+      await expect(navigator(`${server.origin}/entry`, {
+        initialRequestUsesProxy: true,
+        deadlineMs: 2_000,
+        transitionDwellMs: 300,
+        pollIntervalMs: 20,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-critical-script-failure",
+      })).rejects.toMatchObject({ code: "PROXY_TRANSPORT_ERROR" });
+      expect(await (await session.page()).evaluate(() =>
+        (window as typeof window & { clickCount?: number }).clickCount
+      )).toBeUndefined();
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("records the final authoritative empty page in diagnostics", async () => {
+    const server = await appointmentFlowServer({ result: "empty" });
+    const record = bookingCase(AppointmentIntent.RECOVER_EXISTING);
+    const session = await freshSession(record, "run-authoritative-empty-diagnostics");
+    const observedStates: PageState[] = [];
+    try {
+      const result = await navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        {
+          procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+          pageChangeObserver: {
+            observe: async ({ state }) => {
+              observedStates.push(state);
+            },
+          },
+        },
+      ).runAuthoritativeBaseline({
+        session,
+        bookingCase: record,
+        runId: "run-authoritative-empty-diagnostics",
+      });
+
+      expect(result).toMatchObject({
+        kind: "AUTHORITATIVE",
+        proof: { explicitEmpty: true },
+      });
+      expect(observedStates.at(-1)).toBe(PageState.UNKNOWN_PAGE);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("materializes a confirmed proof before final diagnostics can change the page", async () => {
+    const server = await appointmentFlowServer({ result: "unique" });
+    const record = bookingCase(AppointmentIntent.RECOVER_EXISTING);
+    const session = await freshSession(record, "run-confirmed-proof-before-diagnostics");
+    try {
+      const result = await navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        {
+          procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+          pageChangeObserver: {
+            observe: async ({ page, state }) => {
+              if (state === PageState.CONFIRMED) {
+                await page.setContent("<main><p>diagnostic observer changed the page</p></main>");
+              }
+            },
+          },
+        },
+      ).runAuthoritativeBaseline({
+        session,
+        bookingCase: record,
+        runId: "run-confirmed-proof-before-diagnostics",
+      });
+
+      expect(result).toMatchObject({
+        kind: "AUTHORITATIVE",
+        proof: {
+          state: PageState.CONFIRMED,
+          candidates: [{ locator: "FIXTURE-LOCATOR-1" }],
+        },
+      });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("does not install full page-health listeners in normal navigation", async () => {
+    const server = await appointmentFlowServer({ result: "empty" });
+    const record = bookingCase(AppointmentIntent.RECOVER_EXISTING);
+    const session = await freshSession(record, "run-normal-listeners");
+    const page = await session.page();
+    const listenerCount = (event: string): number => (
+      page as typeof page & { listenerCount(name: string): number }
+    ).listenerCount(event);
+    const before = {
+      request: listenerCount("request"),
+      response: listenerCount("response"),
+      requestfailed: listenerCount("requestfailed"),
+      pageerror: listenerCount("pageerror"),
+      framenavigated: listenerCount("framenavigated"),
+    };
+    try {
+      await navigator(`${server.origin}/pagina/index/directorio/icpplus`, {
+        procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+      }).runAuthoritativeBaseline({
+        session,
+        bookingCase: record,
+        runId: "run-normal-listeners",
+      });
+
+      expect({
+        request: listenerCount("request"),
+        response: listenerCount("response"),
+        requestfailed: listenerCount("requestfailed"),
+        pageerror: listenerCount("pageerror"),
+        framenavigated: listenerCount("framenavigated"),
+      }).toEqual(before);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("does not let diagnostic script or stylesheet failures override visible NO_SLOTS", async () => {
+    const server = await localServer((request, response) => {
+      const path = new URL(request.url ?? "/", "http://fixture.invalid").pathname;
+      if (path === "/broken.css") {
+        response.destroy();
+        return;
+      }
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<!doctype html><html><head>
+        <link rel="stylesheet" href="/broken.css">
+        <link rel="stylesheet" href="/broken.css?2">
+        <link rel="stylesheet" href="/broken.css?3">
+      </head><body><main>
+        <p>En este momento no hay citas disponibles en esta sede.</p>
+        <script>missingRuntime();</script>
+      </main></body></html>`);
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-unhealthy-citar");
+    try {
+      await expect(navigator(`${server.origin}/icpplustieb/citar`, {
         deadlineMs: 1_000,
         transitionDwellMs: 500,
         pollIntervalMs: 10,
@@ -1278,8 +1693,8 @@ describe("LiveAppointmentNavigator bounds and binding", { timeout: 15_000 }, () 
       }).navigateToOptions({
         session,
         bookingCase: record,
-        runId: "run-blocked-page",
-      })).rejects.toMatchObject({ code: "BLOCKED" });
+        runId: "run-unhealthy-citar",
+      })).rejects.toMatchObject({ code: "NO_SLOTS" });
     } finally {
       await session.close();
       await server.close();
@@ -1566,6 +1981,47 @@ describe("receipt browser fetch", () => {
       // hidden DOM click or duplicate GET is needed.
       expect(pdfRequests).toBe(1);
       expect(page.context().pages()).toEqual([page]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("fetches the known same-origin print target when the confirmation page blocks its inline window.open handler", async () => {
+    let printRequests = 0;
+    const server = await localServer((request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      if (request.url === "/printjustificante") {
+        printRequests += 1;
+        response.end(`<!doctype html><html lang="es"><body><main>
+          <h1>Justificante de la cita</h1>
+          <p>Nº de Justificante de cita: FIXTURE-LOCATOR-1</p>
+        </main></body></html>`);
+        return;
+      }
+      response.setHeader("content-security-policy", "script-src 'none'");
+      response.end(`<!doctype html><html lang="es"><body><main>
+        <h3>CITA CONFIRMADA</h3>
+        <a id="descargarCodigo" style="display:none"></a>
+        <table><tr><td>Nº de Justificante de cita: FIXTURE-LOCATOR-1</td></tr></table>
+        <input id="btnImprimir" type="button" value="Imprimir"
+          onclick="javascript:window.open('printjustificante', 'noimporta', 'width=590, height=500, scrollbars=YES')">
+      </main></body></html>`);
+    });
+    const record = confirmedCase();
+    const session = await freshSession(record);
+    try {
+      await (await session.page()).goto(`${server.origin}/confirmed`);
+
+      const receipt = await navigator(`${server.origin}/entry`).fetchReceipt({
+        session,
+        bookingCase: record,
+        runId: "run-browser-fixture",
+        locator: "FIXTURE-LOCATOR-1",
+      });
+
+      expect(receipt.toString("utf8")).toContain("FIXTURE-LOCATOR-1");
+      expect(printRequests).toBe(1);
     } finally {
       await session.close();
       await server.close();
@@ -2097,6 +2553,63 @@ describe("SanitizedErrorEvidenceCollector", () => {
       collector.dispose();
       await session.close();
       await server.close();
+    }
+  });
+
+  it("reports an exhausted fractional navigation budget as DEADLINE_EXCEEDED", async () => {
+    const server = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<main>
+        <label for="province">Provincia</label>
+        <select id="province"><option value="ASTURIAS">ASTURIAS</option></select>
+        <button>Aceptar</button>
+      </main>`);
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-fractional-budget");
+    let reads = 0;
+    try {
+      await expect(navigator(`${server.origin}/entry`, {
+        deadlineMs: 10,
+        transitionDwellMs: 50,
+        monotonicNow: () => reads++ < 4 ? 0 : 9.5,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-fractional-budget",
+      })).rejects.toMatchObject({ code: "DEADLINE_EXCEEDED" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("captures a bounded proxy code when a subresource fails through the proxy", async () => {
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record);
+    const page = await session.page();
+    const collector = new SanitizedErrorEvidenceCollector(page);
+    try {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "script",
+        failure: () => ({ errorText: "net::ERR_TUNNEL_CONNECTION_FAILED" }),
+        frame: () => page.mainFrame(),
+      } as unknown as Request);
+
+      expect(collector.capture()).toEqual({});
+      expect(collector.captureStallErrorEvidence()).toEqual({
+        proxyErrorCode: "ERR_TUNNEL_CONNECTION_FAILED",
+      });
+
+      (page as unknown as { emit(event: string, response: Response): void }).emit("response", {
+        request: () => ({ resourceType: () => "document" }),
+        frame: () => page.mainFrame(),
+        status: () => 200,
+      } as unknown as Response);
+      expect(collector.captureStallErrorEvidence()).toEqual({});
+    } finally {
+      collector.dispose();
+      await session.close();
     }
   });
 });

@@ -20,6 +20,7 @@ export interface BatchApplicant {
 export type BatchAttemptOutcome =
   | "CONFIRMED"
   | "NO_SLOTS"
+  | "NIE_SHADOW_BANNED"
   | "PROXY_NO_RESPONSE"
   | "PAGE_REJECTED"
   | "RATE_LIMITED"
@@ -27,11 +28,16 @@ export type BatchAttemptOutcome =
   | "ACTION_REQUIRED"
   | "EXISTING_APPOINTMENT"
   | "STOPPED_AT_CHECKPOINT"
+  | "PROFILE_IN_USE"
   | "OTHER_FAILURE";
 
 export interface BatchAttemptResult {
   readonly outcome: BatchAttemptOutcome;
   readonly nextEligibleAt?: number;
+  readonly shadowBanEvidence?: {
+    readonly operationCode: string;
+    readonly occurredAt: string;
+  };
 }
 
 export interface LiveBatchEvent {
@@ -46,6 +52,7 @@ export interface LiveBatchEvent {
   readonly applicantId?: string;
   readonly routeId?: string;
   readonly outcome?: BatchAttemptOutcome;
+  readonly shadowBanEvidence?: BatchAttemptResult["shadowBanEvidence"];
 }
 
 export interface LiveBatchCoordinatorOptions<TApplicant extends BatchApplicant> {
@@ -117,6 +124,8 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
   readonly #idlePollMs: number;
   readonly #checkpoint: (snapshot: LiveBatchCheckpoint) => Promise<void>;
   #sequence = 0;
+  #nextAttemptStartAt = 0;
+  #attemptStartTail: Promise<void> = Promise.resolve();
 
   public constructor(options: LiveBatchCoordinatorOptions<TApplicant>) {
     this.#threads = positiveInteger(options.threads, "threads");
@@ -229,6 +238,13 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         continue;
       }
 
+      const releaseAttemptTurn = await this.#acquireAttemptTurn(signal);
+      if (releaseAttemptTurn === null) {
+        this.#routePool.release(routeLease, "NO_COOLDOWN");
+        state.leased = false;
+        return;
+      }
+
       this.#event({
         type: "ATTEMPT_STARTED",
         workerId,
@@ -237,15 +253,20 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
       });
       let result: BatchAttemptResult;
       try {
-        result = await this.#runAttempt(state.applicant, routeLease, signal);
-      } catch (error) {
-        if (error instanceof FatalBatchAttemptError) {
-          this.#routePool.release(routeLease, "OTHER_FAILURE");
-          state.leased = false;
-          await this.#saveCheckpoint(states);
-          throw error;
+        try {
+          result = await this.#runAttempt(state.applicant, routeLease, signal);
+        } catch (error) {
+          if (error instanceof FatalBatchAttemptError) {
+            this.#routePool.release(routeLease, "OTHER_FAILURE");
+            state.leased = false;
+            await this.#saveCheckpoint(states);
+            throw error;
+          }
+          result = { outcome: "OTHER_FAILURE" };
         }
-        result = { outcome: "OTHER_FAILURE" };
+      } finally {
+        this.#delayFollowingAttemptStarts();
+        releaseAttemptTurn();
       }
       this.#routePool.release(routeLease, routeDisposition(result.outcome));
       this.#event({
@@ -254,6 +275,9 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         applicantId: state.applicant.id,
         routeId: routeLease.route.id,
         outcome: result.outcome,
+        ...(result.shadowBanEvidence === undefined
+          ? {}
+          : { shadowBanEvidence: result.shadowBanEvidence }),
       });
 
       if (signal.aborted) {
@@ -300,11 +324,8 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
   ): void {
     state.leased = false;
     state.sequence = this.#sequence++;
-    state.nextEligibleAt = result.nextEligibleAt ?? (
-      immediateRetry(result.outcome)
-        ? this.#now()
-        : this.#now() + this.#cycleDelayMs
-    );
+    state.nextEligibleAt = result.nextEligibleAt ??
+      this.#now() + this.#cycleDelayMs;
   }
 
   #takeApplicant(
@@ -353,6 +374,39 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
     const next = this.#routePool.nextCooldownExpiry();
     if (next === null) return this.#idlePollMs;
     return Math.max(1, Math.min(this.#idlePollMs, next - this.#now()));
+  }
+
+  async #acquireAttemptTurn(signal: AbortSignal): Promise<(() => void) | null> {
+    if (this.#cycleDelayMs === 0) return signal.aborted ? null : () => undefined;
+    let releaseTurn!: () => void;
+    const turn = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const previous = this.#attemptStartTail;
+    this.#attemptStartTail = previous.then(() => turn);
+    await previous;
+    try {
+      while (!signal.aborted) {
+        const wait = this.#nextAttemptStartAt - this.#now();
+        if (wait <= 0) {
+          this.#nextAttemptStartAt = this.#now() + this.#cycleDelayMs;
+          return releaseTurn;
+        }
+        await this.#sleep(Math.max(1, Math.min(this.#idlePollMs, wait)));
+      }
+    } catch (error) {
+      releaseTurn();
+      throw error;
+    }
+    releaseTurn();
+    return null;
+  }
+
+  #delayFollowingAttemptStarts(): void {
+    this.#nextAttemptStartAt = Math.max(
+      this.#nextAttemptStartAt,
+      this.#now() + this.#cycleDelayMs,
+    );
   }
 
   #now(): number {
@@ -423,18 +477,13 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
 function routeDisposition(outcome: BatchAttemptOutcome): LiveNetworkRouteDisposition {
   if (
     outcome === "CONFIRMED" ||
+    outcome === "NIE_SHADOW_BANNED" ||
     outcome === "ACTION_REQUIRED" ||
-    outcome === "EXISTING_APPOINTMENT" ||
-    outcome === "STOPPED_AT_CHECKPOINT"
+    outcome === "EXISTING_APPOINTMENT"
   ) return "SUCCESS";
+  if (outcome === "STOPPED_AT_CHECKPOINT") return "NO_COOLDOWN";
+  if (outcome === "PROFILE_IN_USE") return "PROFILE_IN_USE";
   return outcome;
-}
-
-function immediateRetry(outcome: BatchAttemptOutcome): boolean {
-  return outcome === "PROXY_NO_RESPONSE" ||
-    outcome === "PAGE_REJECTED" ||
-    outcome === "RATE_LIMITED" ||
-    outcome === "TARGET_TIMEOUT";
 }
 
 function positiveInteger(value: number, field: string): number {

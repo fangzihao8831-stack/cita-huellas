@@ -1,0 +1,490 @@
+import { EventEmitter } from "node:events";
+import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, test } from "vitest";
+
+import { JsonlPageChangeMonitor } from "../../src/observability/page-change-monitor.js";
+import { emptyCapabilities } from "../../src/recognition/capabilities.js";
+
+class FakePage extends EventEmitter {
+  public screenshotCount = 0;
+  public screenshotError: Error | null = null;
+  public currentUrl = "https://example.test/icpplus/index.html?secret=hidden";
+  public documentVersion = 0;
+
+  public mainFrame(): object {
+    return this;
+  }
+
+  public url(): string {
+    return this.currentUrl;
+  }
+
+  public isClosed(): boolean {
+    return false;
+  }
+
+  public evaluate(): Promise<{ path: string; elements: never[] }> {
+    return Promise.resolve({ path: "/citar", elements: [] });
+  }
+
+  public content(): Promise<string> {
+    return Promise.resolve(`<main data-version="${this.documentVersion}"></main>`);
+  }
+
+  public locator(): object {
+    return {};
+  }
+
+  public screenshot(): Promise<void> {
+    this.screenshotCount += 1;
+    if (this.screenshotError !== null) return Promise.reject(this.screenshotError);
+    return Promise.resolve();
+  }
+}
+
+async function readTimeline(directory: string): Promise<Record<string, unknown>[]> {
+  const file = (await readdir(directory)).find((name) => name.endsWith(".jsonl"));
+  if (!file) throw new Error("timeline file was not written");
+  return (await readFile(join(directory, file), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+describe("JsonlPageChangeMonitor diagnostics", () => {
+  test("records page errors without changing the business classification", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+
+    page.emit("pageerror", new Error("runtime failed"));
+
+    await monitor.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 1,
+      state: "NO_SLOTS" as never,
+      capabilities: emptyCapabilities({ path: "/citar" }),
+      diagnostics: {
+        finalUrl: "/citar",
+        matchedText: [],
+        cssFailureCount: 0,
+        jsErrorCount: 0,
+        rejectionPage: false,
+        classification: "NO_SLOTS" as never,
+      },
+    });
+    await monitor.close();
+    const pageState = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "PAGE_STATE",
+    );
+    expect(pageState?.diagnostics).toMatchObject({
+      jsErrorCount: 1,
+      classification: "NO_SLOTS",
+    });
+  });
+
+  test("ignores a late stylesheet error response from the previous document", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+    const oldRequests = Array.from({ length: 3 }, (_, index) => ({
+      resourceType: () => "stylesheet",
+      method: () => "GET",
+      url: () => `https://example.test/old-${index}.css`,
+      postData: () => null,
+      headers: () => ({}),
+    }));
+    for (const request of oldRequests) page.emit("request", request);
+    page.emit("framenavigated", page);
+    for (const request of oldRequests) {
+      page.emit("response", {
+        request: () => request,
+        url: request.url,
+        status: () => 403,
+        headers: () => ({}),
+      });
+    }
+
+    await monitor.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 1,
+      state: "NO_SLOTS" as never,
+      capabilities: emptyCapabilities({ path: "/citar" }),
+    });
+    await monitor.close();
+    const pageState = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "PAGE_STATE",
+    );
+    expect(pageState?.diagnostics).toMatchObject({ cssFailureCount: 0 });
+  });
+
+  test.each(["net::ERR_BLOCKED_BY_CLIENT", "net::ERR_FAILED"])(
+    "records stylesheet transport failure %s without changing classification",
+    async (failure) => {
+      const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+      const page = new FakePage();
+      const monitor = new JsonlPageChangeMonitor({
+        outputDirectory,
+        caseId: "case",
+        runId: "run",
+      });
+      monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+
+      for (let index = 0; index < 3; index += 1) {
+        const request = {
+          resourceType: () => "stylesheet",
+          failure: () => ({ errorText: failure }),
+          method: () => "GET",
+          url: () => `https://example.test/style-${index}.css`,
+          postData: () => null,
+          headers: () => ({}),
+        };
+        page.emit("request", request);
+        page.emit("requestfailed", request);
+      }
+
+      await monitor.observe({
+        page: page as never,
+        phase: "AFTER",
+        transition: 1,
+        state: "NO_SLOTS" as never,
+        capabilities: emptyCapabilities({ path: "/citar" }),
+      });
+      await monitor.close();
+      const pageState = (await readTimeline(outputDirectory)).find(
+        (entry) => entry.event === "PAGE_STATE",
+      );
+      expect(pageState?.diagnostics).toMatchObject({
+        cssFailureCount: 3,
+        classification: "NO_SLOTS",
+      });
+    },
+  );
+
+  test("records repeated HTTP stylesheet errors without changing classification", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+
+    for (let index = 0; index < 3; index += 1) {
+      const request = {
+        resourceType: () => "stylesheet",
+        method: () => "GET",
+        url: () => `https://example.test/style-${index}.css`,
+        postData: () => null,
+        headers: () => ({}),
+      };
+      page.emit("request", request);
+      page.emit("response", {
+        request: () => request,
+        url: () => `https://example.test/style-${index}.css`,
+        status: () => 403,
+        headers: () => ({}),
+      });
+    }
+
+    await monitor.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 1,
+      state: "NO_SLOTS" as never,
+      capabilities: emptyCapabilities({ path: "/citar" }),
+    });
+    await monitor.close();
+    const pageState = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "PAGE_STATE",
+    );
+    expect(pageState?.diagnostics).toMatchObject({
+      cssFailureCount: 3,
+      classification: "NO_SLOTS",
+    });
+  });
+
+  test("records readable console warning text and source location with its hash", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+
+    page.emit("console", {
+      type: () => "warning",
+      text: () => "Appointment validation failed: session expired",
+      location: () => ({
+        url: "https://example.test/assets/app.js?token=secret",
+        lineNumber: 42,
+        columnNumber: 7,
+      }),
+    });
+    await monitor.close();
+
+    const record = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "CONSOLE",
+    );
+    expect(record).toMatchObject({
+      level: "warning",
+      source: {
+        origin: "https://example.test",
+        path: "/assets/app.js",
+        lineNumber: 42,
+        columnNumber: 7,
+      },
+    });
+    expect(record).not.toHaveProperty("message");
+    expect(record?.messageHash).toMatch(/^sha256:/);
+  });
+
+  test("records readable bounded page error details with its hash", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+    const error = new Error(`Submission crashed ${"x".repeat(10_000)}`);
+    error.stack = "Error: Submission crashed\n    at submit (https://example.test/app.js:9:3)";
+
+    page.emit("pageerror", error);
+    await monitor.close();
+
+    const record = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "PAGE_ERROR",
+    );
+    expect(record).not.toHaveProperty("message");
+    expect(record).not.toHaveProperty("stack");
+    expect(record?.messageHash).toMatch(/^sha256:/);
+  });
+
+  test("captures the current page and latest network failure when an attempt fails", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-failure-snapshot",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+    const request = {
+      resourceType: () => "document",
+      failure: () => ({ errorText: "net::ERR_TUNNEL_CONNECTION_FAILED" }),
+      method: () => "POST",
+      url: () => "https://example.test/icpplus/index.html?token=secret",
+      postData: () => "secret-body",
+      headers: () => ({}),
+    };
+    page.emit("request", request);
+    page.emit("requestfailed", request);
+
+    await monitor.observe({
+      page: page as never,
+      phase: "BEFORE",
+      transition: 1,
+      state: "PROVINCE" as never,
+      capabilities: emptyCapabilities({ path: "/icpplus/index.html" }),
+    });
+    page.screenshotCount = 0;
+
+    await monitor.recordFailure(Object.assign(new Error("navigation failed"), {
+      code: "NAVIGATION_FAILED",
+    }));
+    await monitor.close();
+
+    const failure = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "ATTEMPT_ERROR",
+    );
+    expect(page.screenshotCount).toBe(1);
+    expect(failure).toMatchObject({
+      errorCode: "NAVIGATION_FAILED",
+      finalUrl: "/icpplus/index.html",
+      networkFailure: {
+        method: "POST",
+        resourceType: "document",
+        path: "/icpplus/index.html",
+        failure: "net::ERR_TUNNEL_CONNECTION_FAILED",
+      },
+    });
+    expect(failure?.screenshot).toMatch(/-screens\/failure-\d+\.png$/);
+  });
+
+  test("does not save a failure screenshot after entering a sensitive state", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-sensitive-failure",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+    await monitor.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 2,
+      state: "IDENTITY" as never,
+      capabilities: emptyCapabilities({ path: "/icpplustieb/acentrada" }),
+    });
+    page.screenshotCount = 0;
+
+    await monitor.recordFailure(new Error("failed after applicant data was shown"));
+    await monitor.close();
+
+    const failure = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "ATTEMPT_ERROR",
+    );
+    expect(page.screenshotCount).toBe(0);
+    expect(failure?.screenshot).toBeNull();
+  });
+
+  test("does not save a failure screenshot when the page navigated after the safe observation", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-navigation-after-observation",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+    await monitor.observe({
+      page: page as never,
+      phase: "BEFORE",
+      transition: 1,
+      state: "PROVINCE" as never,
+      capabilities: emptyCapabilities({ path: "/icpplus/index.html" }),
+    });
+    page.screenshotCount = 0;
+    page.currentUrl = "https://example.test/icpplustieb/acentrada?token=secret";
+
+    await monitor.recordFailure(new Error("failure contains X1234567A token=secret"));
+    await monitor.close();
+    const failure = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "ATTEMPT_ERROR",
+    );
+    expect(page.screenshotCount).toBe(0);
+    expect(failure?.screenshot).toBeNull();
+    expect(JSON.stringify(failure)).not.toContain("X1234567A");
+    expect(JSON.stringify(failure)).not.toContain("token=secret");
+  });
+
+  test("does not save a failure screenshot when same-url content changed after observation", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-same-url-sensitive-change",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+    await monitor.observe({
+      page: page as never,
+      phase: "BEFORE",
+      transition: 1,
+      state: "PROVINCE" as never,
+      capabilities: emptyCapabilities({ path: "/icpplus/index.html" }),
+    });
+    page.screenshotCount = 0;
+    page.documentVersion = 1;
+
+    await monitor.recordFailure(new Error("same URL now contains sensitive data"));
+    await monitor.close();
+    const failure = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "ATTEMPT_ERROR",
+    );
+    expect(page.screenshotCount).toBe(0);
+    expect(failure?.screenshot).toBeNull();
+  });
+
+  test("does not attach a previous document network failure to a later attempt error", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-stale-network-failure",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+    const request = {
+      resourceType: () => "script",
+      failure: () => ({ errorText: "net::ERR_TUNNEL_CONNECTION_FAILED" }),
+      method: () => "GET",
+      url: () => "https://example.test/old.js",
+      postData: () => null,
+      headers: () => ({}),
+    };
+    page.emit("request", request);
+    page.emit("requestfailed", request);
+    page.emit("framenavigated", page);
+
+    await monitor.recordFailure(new Error("later failure"));
+    await monitor.close();
+    const failure = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "ATTEMPT_ERROR",
+    );
+    expect(failure?.networkFailure).toBeNull();
+  });
+
+  test("continues when a diagnostic screenshot cannot be saved", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    page.screenshotError = new Error("screenshot write failed");
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+
+    await expect(monitor.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 1,
+      state: "NO_SLOTS" as never,
+      capabilities: emptyCapabilities({ path: "/citar" }),
+    })).resolves.toBeUndefined();
+    await expect(monitor.close()).resolves.toBeUndefined();
+  });
+
+  test("continues when timeline and console records cannot be written", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const blockingFile = join(workspace, "blocked");
+    await writeFile(blockingFile, "not a directory");
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory: join(blockingFile, "timeline"),
+      caseId: "case",
+      runId: "run",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+
+    page.emit("console", {
+      type: () => "warning",
+      text: () => "diagnostic warning",
+      location: () => ({ url: "", lineNumber: 0, columnNumber: 0 }),
+    });
+
+    await expect(monitor.close()).resolves.toBeUndefined();
+  });
+});

@@ -9,12 +9,15 @@ export type LiveNetworkRouteState =
   | "DISABLED";
 
 export type LiveNetworkRouteDisposition =
+  | "NO_COOLDOWN"
   | "SUCCESS"
   | "NO_SLOTS"
+  | "NIE_SHADOW_BANNED"
   | "PROXY_NO_RESPONSE"
   | "PAGE_REJECTED"
   | "RATE_LIMITED"
   | "TARGET_TIMEOUT"
+  | "PROFILE_IN_USE"
   | "OTHER_FAILURE";
 
 export interface LiveNetworkRouteLease {
@@ -79,11 +82,9 @@ export class LiveNetworkRoutePool {
       const keepCooldown = restored?.state === "COOLDOWN" &&
         restoredCooldown !== null && Number.isFinite(restoredCooldown) &&
         restoredCooldown > this.#now();
-      const keepDisabled = restored?.state === "DISABLED" && route.kind === "PROXY";
       return {
         route,
-        state: keepDisabled ? "DISABLED" as const
-          : keepCooldown ? "COOLDOWN" as const
+        state: keepCooldown ? "COOLDOWN" as const
           : "AVAILABLE" as const,
         cooldownUntil: keepCooldown ? restoredCooldown : null,
         failureCount:
@@ -123,29 +124,16 @@ export class LiveNetworkRoutePool {
       throw new Error("STALE_NETWORK_ROUTE_LEASE");
     }
     selected.leaseId = null;
-    if (disposition === "SUCCESS" || disposition === "NO_SLOTS") {
+    if (disposition === "PROFILE_IN_USE" || disposition === "NO_COOLDOWN") {
       selected.state = "AVAILABLE";
       selected.cooldownUntil = null;
       return;
     }
-    selected.failureCount += 1;
-    if (disposition === "PROXY_NO_RESPONSE" && selected.route.kind === "PROXY") {
-      selected.state = "DISABLED";
-      selected.cooldownUntil = null;
-      return;
+    if (disposition !== "SUCCESS" && disposition !== "NO_SLOTS") {
+      selected.failureCount += 1;
     }
-    if (
-      disposition === "PAGE_REJECTED" ||
-      disposition === "RATE_LIMITED" ||
-      disposition === "TARGET_TIMEOUT" ||
-      disposition === "PROXY_NO_RESPONSE"
-    ) {
-      selected.state = "COOLDOWN";
-      selected.cooldownUntil = this.#now() + this.#cooldownMs;
-      return;
-    }
-    selected.state = "AVAILABLE";
-    selected.cooldownUntil = null;
+    selected.state = "COOLDOWN";
+    selected.cooldownUntil = this.#now() + this.#cooldownMs;
   }
 
   public snapshot(): readonly LiveNetworkRouteSnapshot[] {

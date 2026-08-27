@@ -2,6 +2,9 @@ export type ExistingCommand =
   | "start"
   | "status:live"
   | "network:setup"
+  | "debug:on"
+  | "debug:off"
+  | "debug:status"
   | "verification:on"
   | "verification:off"
   | "verification:status"
@@ -147,9 +150,9 @@ async function runSettingsMenu(
       dependencies.write,
     );
     dependencies.write("1. 设置网络方式");
-    dependencies.write("2. 开启验证码临时保存");
-    dependencies.write("3. 关闭验证码临时保存");
-    dependencies.write("4. 查看验证码保存状态");
+    dependencies.write("2. 开启 Debug 模式（保存全部调试资料）");
+    dependencies.write("3. 关闭 Debug 模式（正常运行）");
+    dependencies.write("4. 查看 Debug 模式状态");
     dependencies.write("5. 返回主菜单");
 
     const choice = (await dependencies.ask("请选择（1-5）：")).trim();
@@ -157,11 +160,11 @@ async function runSettingsMenu(
     if (choice === "1") {
       await runNetworkSettingsMenu(dependencies);
     } else if (choice === "2") {
-      await runCommand(dependencies, "verification:on");
+      await runCommand(dependencies, "debug:on");
     } else if (choice === "3") {
-      await runCommand(dependencies, "verification:off");
+      await runCommand(dependencies, "debug:off");
     } else if (choice === "4") {
-      await runCommand(dependencies, "verification:status");
+      await runCommand(dependencies, "debug:status");
     } else {
       dependencies.write("请输入 1 到 5。");
     }
@@ -200,6 +203,11 @@ async function runNetworkSettingsMenu(
           dependencies.write("请输入 1 或 2。");
         }
       }
+      arguments_.push(
+        `--persistent-profiles=${await askForPersistentProfiles(dependencies)}`,
+        `--max-persistent-profiles=${await askForMaxPersistentProfiles(dependencies)}`,
+        `--on-exit-ip-change=${await askForExitIpChangePolicy(dependencies)}`,
+      );
       await runCommand(
         dependencies,
         "network:setup",
@@ -208,6 +216,51 @@ async function runNetworkSettingsMenu(
       return;
     }
     dependencies.write("请输入 0 到 5。");
+  }
+}
+
+async function askForPersistentProfiles(
+  dependencies: ChineseCliDependencies,
+): Promise<boolean> {
+  dependencies.write("\n=== 持久浏览器档案 ===");
+  dependencies.write("1. 开启（按已验证的真实出口 IP 复用网站状态与 HTTP 缓存）");
+  dependencies.write("2. 关闭（每次使用全新档案）");
+  while (true) {
+    const choice = (await dependencies.ask("请选择（1-2）：")).trim();
+    if (choice === "1") return true;
+    if (choice === "2") return false;
+    dependencies.write("请输入 1 或 2。");
+  }
+}
+
+async function askForMaxPersistentProfiles(
+  dependencies: ChineseCliDependencies,
+): Promise<number> {
+  while (true) {
+    const value = (await dependencies.ask(
+      "请输入全局持久档案上限（1-1000）：",
+    )).trim();
+    if (/^\d+$/.test(value)) {
+      const maximum = Number(value);
+      if (Number.isSafeInteger(maximum) && maximum >= 1 && maximum <= 1_000) {
+        return maximum;
+      }
+    }
+    dependencies.write("请输入 1 到 1000 的整数。");
+  }
+}
+
+async function askForExitIpChangePolicy(
+  dependencies: ChineseCliDependencies,
+): Promise<"switch-profile" | "stop"> {
+  dependencies.write("\n=== 出口 IP 变化时 ===");
+  dependencies.write("1. 切换到该真实出口 IP 的档案（推荐）");
+  dependencies.write("2. 停止本次运行");
+  while (true) {
+    const choice = (await dependencies.ask("请选择（1-2）：")).trim();
+    if (choice === "1") return "switch-profile";
+    if (choice === "2") return "stop";
+    dependencies.write("请输入 1 或 2。");
   }
 }
 
@@ -270,6 +323,9 @@ function renderSafeConfigurationSummary(
   write("当前配置摘要：");
   write(`- 网络模式：${safeNetworkMode(summary.networkMode)}`);
   write(`- 代理：${booleanStatus(summary.proxyConfigured, "已配置", "未配置")}`);
+  write(`- 持久档案：${booleanStatus(summary.persistentProfiles, "开启", "关闭")}`);
+  write(`- 档案上限：${safePersistentProfileLimit(summary.maxPersistentProfiles)}`);
+  write(`- 出口 IP 变化：${safeExitIpChangePolicy(summary.onExitIpChange)}`);
   write(
     `- 验证码临时保存：${booleanStatus(
       summary.verificationStorageEnabled,
@@ -300,6 +356,21 @@ function booleanStatus(
   if (value === true) return enabled;
   if (value === false) return disabled;
   return "未知";
+}
+
+function safePersistentProfileLimit(value: unknown): string {
+  return typeof value === "number" &&
+      Number.isSafeInteger(value) &&
+      value >= 1 &&
+      value <= 1_000
+    ? String(value)
+    : "未配置";
+}
+
+function safeExitIpChangePolicy(value: unknown): string {
+  if (value === "switch-profile") return "切换档案";
+  if (value === "stop") return "停止";
+  return "未配置";
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

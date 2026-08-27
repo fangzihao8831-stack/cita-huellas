@@ -14,6 +14,10 @@ import {
 } from "node:path";
 
 import type { VerificationResult } from "./verification.js";
+import {
+  readDebugModeState,
+  type DebugModeState,
+} from "../observability/debug-mode.js";
 
 const DEFAULT_VERIFICATION_STORAGE_CONFIG =
   "verification.local.json";
@@ -31,6 +35,7 @@ export interface VerificationStorageOptions {
   readonly configFile?: string;
   readonly clock?: () => Date;
   readonly idFactory?: () => string;
+  readonly debugModeState?: DebugModeState;
 }
 
 export interface StoredVerification {
@@ -49,6 +54,7 @@ export class VerificationStorage {
   readonly #configPath: string;
   readonly #clock: () => Date;
   readonly #idFactory: () => string;
+  readonly #debugModeState: DebugModeState | undefined;
 
   public constructor(options: VerificationStorageOptions) {
     this.#workspaceRoot = resolve(options.workspaceRoot);
@@ -59,6 +65,7 @@ export class VerificationStorage {
     );
     this.#clock = options.clock ?? (() => new Date());
     this.#idFactory = options.idFactory ?? randomUUID;
+    this.#debugModeState = options.debugModeState;
   }
 
   public async settings(): Promise<VerificationStorageSettings> {
@@ -96,25 +103,37 @@ export class VerificationStorage {
   public async store(
     result: VerificationResult,
   ): Promise<StoredVerification | null> {
-    const settings = await this.settings();
-    if (!settings.enabled) return null;
+    const debug = this.#debugModeState ?? await readDebugModeState(this.#workspaceRoot);
+    if (!debug.enabled) return null;
+    try {
+      let settings: VerificationStorageSettings;
+      try {
+        settings = await this.settings();
+      } catch (error) {
+        if (!isInvalidLegacySettings(error)) throw error;
+        settings = DEFAULT_SETTINGS;
+      }
 
-    const directory = pathInsideWorkspace(
-      this.#workspaceRoot,
-      settings.directory,
-      "verification storage directory",
-    );
-    const timestamp = safeTimestamp(this.#clock());
-    const id = safeIdentifier(this.#idFactory());
-    const filePath = resolve(directory, `verification-${timestamp}-${id}.png`);
-    pathInsideWorkspace(directory, filePath, "verification image");
+      const directory = pathInsideWorkspace(
+        this.#workspaceRoot,
+        settings.directory,
+        "verification storage directory",
+      );
+      const timestamp = safeTimestamp(this.#clock());
+      const id = safeIdentifier(this.#idFactory());
+      const filePath = resolve(directory, `verification-${timestamp}-${id}.png`);
+      pathInsideWorkspace(directory, filePath, "verification image");
 
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await writeFile(filePath, result.image, {
-      flag: "wx",
-      mode: 0o600,
-    });
-    return { filePath, bytes: result.image.length };
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await writeFile(filePath, result.image, {
+        flag: "wx",
+        mode: 0o600,
+      });
+      return { filePath, bytes: result.image.length };
+    } catch (error) {
+      void error;
+      return null;
+    }
   }
 }
 
@@ -215,4 +234,12 @@ async function writeSettingsAtomically(
 
 function isNodeError(value: unknown): value is NodeJS.ErrnoException {
   return value instanceof Error;
+}
+
+function isInvalidLegacySettings(value: unknown): boolean {
+  return value instanceof SyntaxError ||
+    (value instanceof Error && (
+      value.message === "INVALID_VERIFICATION_STORAGE_CONFIG" ||
+      value.message === "INVALID_VERIFICATION_STORAGE_DIRECTORY"
+    ));
 }

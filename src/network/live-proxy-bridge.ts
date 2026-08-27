@@ -1,5 +1,3 @@
-import { lookup } from "node:dns/promises";
-
 import {
   anonymizeProxy as anonymizeProxyChain,
   closeAnonymizedProxy as closeAnonymizedProxyChain,
@@ -57,9 +55,13 @@ export async function prepareLiveProxyEnvironment(
   } catch {
     throw new Error("LIVE_PROXY_CONFIGURATION_INVALID");
   }
-  if (!upstream.username && !upstream.password) return prepared(environment);
-  if (!upstream.username || !upstream.password) {
+  const hasUsername = upstream.username.length > 0;
+  const hasPassword = upstream.password.length > 0;
+  if (hasUsername !== hasPassword) {
     throw new Error("LIVE_PROXY_CONFIGURATION_INVALID");
+  }
+  if (!hasUsername && upstream.protocol !== "socks5:") {
+    return prepared(environment);
   }
   if (
     (dependencies.anonymizeProxy === undefined) !==
@@ -80,7 +82,7 @@ export async function prepareLiveProxyEnvironment(
         await closeAnonymizedProxyChain(localProxy, true);
       };
     } else {
-      const bridge = await startLocallyResolvedSocks5Bridge(rawProxy);
+      const bridge = await startAuthenticatedSocks5Bridge(rawProxy);
       localProxy = bridge.url;
       closeBridge = bridge.close;
     }
@@ -124,24 +126,15 @@ function isUsableProxyPort(value: string): boolean {
   return /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65_535;
 }
 
-async function startLocallyResolvedSocks5Bridge(
+async function startAuthenticatedSocks5Bridge(
   upstreamProxyUrl: string,
 ): Promise<{ readonly url: string; close(): Promise<void> }> {
   const server = new Server({
     host: "127.0.0.1",
     port: 0,
-    prepareRequestFunction: async ({ request, hostname, port, isHttp }) => {
-      const { address } = await lookup(hostname, { family: 4 });
-      if (isHttp) {
-        if (!request.url) throw new Error("TARGET_URL_REQUIRED");
-        const target = new URL(request.url);
-        target.hostname = address;
-        request.url = target.href;
-      } else {
-        request.url = `${address}:${port}`;
-      }
-      return { upstreamProxyUrl };
-    },
+    // proxy-chain passes the original hostname to the upstream SOCKS proxy;
+    // resolving here would leak DNS and could select a route-inconsistent IP.
+    prepareRequestFunction: async () => ({ upstreamProxyUrl }),
   });
   await server.listen();
   return {

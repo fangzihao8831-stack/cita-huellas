@@ -11,7 +11,20 @@ import type {
 } from "playwright";
 
 import type { PageState } from "../domain/index.js";
-import { templatePagePath, type PageCapabilities } from "../recognition/index.js";
+import {
+  hasCapability,
+  templatePagePath,
+  type PageCapabilities,
+} from "../recognition/index.js";
+
+interface PageDiagnostics {
+  readonly finalUrl: string;
+  readonly matchedText: readonly string[];
+  readonly cssFailureCount: number;
+  readonly jsErrorCount: number;
+  readonly rejectionPage: boolean;
+  readonly classification: PageState;
+}
 
 export interface PageChangeObservation {
   readonly phase: "BEFORE" | "AFTER";
@@ -19,6 +32,7 @@ export interface PageChangeObservation {
   readonly state: PageState;
   readonly page: Page;
   readonly capabilities: PageCapabilities;
+  readonly diagnostics?: PageDiagnostics;
 }
 
 export interface PageChangeObserver {
@@ -34,6 +48,10 @@ export interface RunTimelineOutcome {
   readonly outcome: string;
   readonly state: PageState;
   readonly reason: string;
+  readonly shadowBanEvidence?: {
+    readonly operationCode: string;
+    readonly occurredAt: string;
+  };
 }
 
 interface PageStructure {
@@ -61,6 +79,22 @@ function safeRequestTarget(value: string): { origin: string; path: string } {
     return {
       origin: url.origin,
       path: templatePagePath(url.pathname),
+    };
+  } catch {
+    return { origin: "{invalid}", path: "{invalid}" };
+  }
+}
+
+function safeSourceTarget(value: string): { origin: string; path: string } {
+  try {
+    const url = new URL(value);
+    return {
+      origin: url.origin,
+      path: url.pathname
+        .split("/")
+        .map((part) => safeToken(part) ?? "")
+        .join("/")
+        .slice(0, 500),
     };
   } catch {
     return { origin: "{invalid}", path: "{invalid}" };
@@ -151,6 +185,7 @@ async function captureStructure(
 
 /** Records a privacy-safe run timeline without changing the appointment flow. */
 export class JsonlPageChangeMonitor implements PageChangeObserver {
+  readonly #persist: boolean;
   readonly #outputPath: string;
   readonly #screenshotsDirectory: string;
   readonly #screenshotReference: string;
@@ -162,9 +197,18 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
   #sequence = 0;
   #observerErrors = 0;
   #closed = false;
+  #lastDiagnostics: PageChangeObservation["diagnostics"];
+  #lastObservedPageUrl: string | null = null;
+  #lastObservedContentHash: string | null = null;
+  #documentGeneration = 0;
+  #cssFailureCount = 0;
+  #jsErrorCount = 0;
+  #lastNetworkFailure: Record<string, unknown> | null = null;
+  readonly #requestGeneration = new WeakMap<Request, number>();
 
   readonly #onRequest = (request: Request): void => {
     try {
+      this.#requestGeneration.set(request, this.#documentGeneration);
       const body = request.postData() ?? "";
       const headers = request.headers();
       this.#enqueue({
@@ -185,6 +229,11 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
   readonly #onResponse = (response: Response): void => {
     try {
       const headers = response.headers();
+      if (
+        this.#requestGeneration.get(response.request()) === this.#documentGeneration &&
+        response.request().resourceType() === "stylesheet" &&
+        response.status() >= 400
+      ) this.#cssFailureCount += 1;
       this.#enqueue({
         event: "RESPONSE",
         method: response.request().method(),
@@ -203,13 +252,25 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
 
   readonly #onRequestFailed = (request: Request): void => {
     try {
-      this.#enqueue({
+      if (
+        this.#requestGeneration.get(request) === this.#documentGeneration &&
+        request.resourceType() === "stylesheet"
+      ) this.#cssFailureCount += 1;
+      const failure = {
         event: "REQUEST_FAILED",
         method: request.method(),
         resourceType: request.resourceType(),
         ...safeRequestTarget(request.url()),
         failure: safeToken(request.failure()?.errorText ?? null),
-      });
+      };
+      this.#lastNetworkFailure = {
+        method: failure.method,
+        resourceType: failure.resourceType,
+        origin: failure.origin,
+        path: failure.path,
+        failure: failure.failure,
+      };
+      this.#enqueue(failure);
     } catch (error) {
       this.#recordObserverError("REQUEST_FAILED", error);
     }
@@ -218,6 +279,10 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
   readonly #onFrameNavigated = (frame: Frame): void => {
     try {
       if (this.#page === null || frame !== this.#page.mainFrame()) return;
+      this.#documentGeneration += 1;
+      this.#cssFailureCount = 0;
+      this.#jsErrorCount = 0;
+      this.#lastNetworkFailure = null;
       this.#enqueue({
         event: "MAIN_FRAME_NAVIGATED",
         ...safeRequestTarget(frame.url()),
@@ -230,10 +295,19 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
   readonly #onConsole = (message: ConsoleMessage): void => {
     try {
       if (message.type() !== "error" && message.type() !== "warning") return;
+      const text = message.text();
+      const location = message.location();
       this.#enqueue({
         event: "CONSOLE",
         level: message.type(),
-        messageHash: digest(message.text()),
+        messageHash: digest(text),
+        source: location.url === ""
+          ? null
+          : {
+              ...safeSourceTarget(location.url),
+              lineNumber: location.lineNumber,
+              columnNumber: location.columnNumber,
+            },
       });
     } catch (error) {
       this.#recordObserverError("CONSOLE", error);
@@ -242,6 +316,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
 
   readonly #onPageError = (error: Error): void => {
     try {
+      this.#jsErrorCount += 1;
       this.#enqueue({
         event: "PAGE_ERROR",
         errorName: safeToken(error.name),
@@ -256,7 +331,9 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
     readonly outputDirectory: string;
     readonly caseId: string;
     readonly runId: string;
+    readonly persist?: boolean;
   }) {
+    this.#persist = options.persist ?? true;
     const runRef = digest(`${options.caseId}\u0000${options.runId}`).slice(7);
     this.#runRef = runRef;
     this.#outputPath = resolve(options.outputDirectory, `${runRef}.jsonl`);
@@ -284,6 +361,30 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
 
   public async observe(input: PageChangeObservation): Promise<void> {
     try {
+      const diagnostics = input.diagnostics === undefined
+        ? {
+            finalUrl: input.capabilities.path,
+            matchedText: input.capabilities.semanticText,
+            cssFailureCount: this.#cssFailureCount,
+            jsErrorCount: this.#jsErrorCount,
+            rejectionPage: hasCapability(input.capabilities, "blockedPage"),
+            classification: input.state,
+          }
+        : {
+            ...input.diagnostics,
+            cssFailureCount: Math.max(
+              input.diagnostics.cssFailureCount,
+              this.#cssFailureCount,
+            ),
+            jsErrorCount: Math.max(
+              input.diagnostics.jsErrorCount,
+              this.#jsErrorCount,
+            ),
+          };
+      this.#lastDiagnostics = diagnostics;
+      this.#lastObservedPageUrl = input.page.url();
+      this.#lastObservedContentHash = digest(await input.page.content());
+      if (!this.#persist) return;
       const current = await captureStructure(input.page, input.capabilities);
       const previousElements = new Set(this.#previous?.elements ?? []);
       const currentElements = new Set(current.elements);
@@ -317,6 +418,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
         capabilities: current.capabilities,
         screenshot,
         screenshotSkipped: screenshot === null ? "SENSITIVE_STATE" : null,
+        diagnostics,
       };
       this.#previous = current;
       this.#enqueue(record);
@@ -327,7 +429,16 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
   }
 
   public async recordOutcome(input: RunTimelineOutcome): Promise<void> {
-    this.#enqueue({ event: "OUTCOME", ...input });
+    this.#enqueue({
+      event: "OUTCOME",
+      ...input,
+      finalUrl: this.#lastDiagnostics?.finalUrl ?? null,
+      matchedText: this.#lastDiagnostics?.matchedText ?? [],
+      cssFailureCount: this.#lastDiagnostics?.cssFailureCount ?? 0,
+      jsErrorCount: this.#lastDiagnostics?.jsErrorCount ?? 0,
+      rejectionPage: this.#lastDiagnostics?.rejectionPage ?? false,
+      classification: this.#lastDiagnostics?.classification ?? input.state,
+    });
     await this.#write;
   }
 
@@ -336,6 +447,41 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       ? error as Error & { readonly code?: unknown }
       : null;
     const code = candidate?.code ?? candidate?.message;
+    let screenshot: string | null = null;
+    let finalUrl: string | null = this.#lastDiagnostics?.finalUrl ?? null;
+    const failureState = this.#lastDiagnostics?.classification;
+    let currentContentHash: string | null = null;
+    if (this.#page !== null && !this.#page.isClosed()) {
+      try {
+        currentContentHash = digest(await this.#page.content());
+      } catch {
+        currentContentHash = null;
+      }
+    }
+    if (
+      this.#page !== null &&
+      !this.#page.isClosed() &&
+      failureState !== undefined &&
+      screenshotAllowed(failureState) &&
+      this.#page.url() === this.#lastObservedPageUrl &&
+      currentContentHash !== null &&
+      currentContentHash === this.#lastObservedContentHash
+    ) {
+      finalUrl = safeRequestTarget(this.#page.url()).path;
+      const screenshotName = `failure-${String(this.#sequence + 1).padStart(3, "0")}.png`;
+      screenshot = `${this.#screenshotReference}/${screenshotName}`;
+      try {
+        await mkdir(this.#screenshotsDirectory, { recursive: true });
+        await this.#page.screenshot({
+          path: resolve(this.#screenshotsDirectory, screenshotName),
+          fullPage: true,
+          animations: "disabled",
+          mask: [this.#page.locator("input, textarea, select, [contenteditable=true]")],
+        });
+      } catch {
+        screenshot = null;
+      }
+    }
     this.#enqueue({
       event: "ATTEMPT_ERROR",
       errorName: safeToken(candidate?.name ?? typeof error),
@@ -344,6 +490,9 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
           ? code
           : null,
       messageHash: digest(candidate?.message ?? String(error)),
+      finalUrl,
+      networkFailure: this.#lastNetworkFailure,
+      screenshot,
     });
     await this.#write;
   }
@@ -367,6 +516,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
   }
 
   #enqueue(record: Readonly<Record<string, unknown>>): void {
+    if (!this.#persist) return;
     const envelope = {
       schemaVersion: 2,
       sequence: this.#sequence += 1,

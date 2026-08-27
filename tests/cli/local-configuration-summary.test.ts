@@ -17,7 +17,7 @@ describe("本地配置安全摘要", () => {
     );
   });
 
-  it("只返回网络和验证码状态，不带代理地址或任意敏感字段", async () => {
+  it("只返回网络、持久档案和验证码状态，不带代理地址或任意敏感字段", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "cita-cli-"));
     directories.push(workspace);
     await writeFile(
@@ -25,6 +25,9 @@ describe("本地配置安全摘要", () => {
       JSON.stringify({
         networkMode: "smart-auto",
         proxyFile: "proxies.local.txt",
+        persistentProfiles: true,
+        maxPersistentProfiles: 25,
+        onExitIpChange: "switch-profile",
         applicantDocument: "X1234567Z",
         webhookUrl: "https://example.test/private-token",
       }),
@@ -43,10 +46,32 @@ describe("本地配置安全摘要", () => {
     expect(summary).toEqual({
       networkMode: "SMART_AUTO",
       proxyConfigured: true,
+      persistentProfiles: true,
+      maxPersistentProfiles: 25,
+      onExitIpChange: "switch-profile",
       verificationStorageEnabled: true,
     });
     expect(JSON.stringify(summary)).not.toContain("X1234567Z");
     expect(JSON.stringify(summary)).not.toContain("private-token");
     expect(JSON.stringify(summary)).not.toContain("private-contact-name");
+  });
+
+  it("对无效持久档案字段安全降级", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "cita-cli-"));
+    directories.push(workspace);
+    await writeFile(
+      join(workspace, "network.local.json"),
+      JSON.stringify({
+        persistentProfiles: "true",
+        maxPersistentProfiles: 1_001,
+        onExitIpChange: "continue",
+      }),
+    );
+
+    await expect(loadLocalConfigurationSummary(workspace)).resolves.toMatchObject({
+      persistentProfiles: null,
+      maxPersistentProfiles: null,
+      onExitIpChange: null,
+    });
   });
 });

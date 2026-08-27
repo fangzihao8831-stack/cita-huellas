@@ -160,9 +160,9 @@ export function contextOptionsForProfile(index: number): BrowserContextOptions {
 
 当前生产实现只有一条身份策略：
 
-- [`src/app/interactive-chromium.ts`](../src/app/interactive-chromium.ts) 直接启动 Playwright 下载的 Chromium，不再查找或启动系统 Google Chrome。
-- [`src/browser/stable-live-profile.ts`](../src/browser/stable-live-profile.ts) 固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`。
-- [`src/browser/native-live-context.ts`](../src/browser/native-live-context.ts) 创建 Context，并拒绝 UA、Client Hints、screen、viewport、DPR、mobile 和 touch 覆盖。
+- [`src/browser/profile/interactive-chromium.ts`](../src/browser/profile/interactive-chromium.ts) 直接启动 Playwright 下载的 Chromium，不再查找或启动系统 Google Chrome。
+- [`src/browser/profile/stable-live-profile.ts`](../src/browser/profile/stable-live-profile.ts) 固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`。
+- [`src/browser/profile/native-live-context.ts`](../src/browser/profile/native-live-context.ts) 创建 Context，并拒绝 UA、Client Hints、screen、viewport、DPR、mobile 和 touch 覆盖。
 - [`src/runtime/run-browser-context.ts`](../src/runtime/run-browser-context.ts) 每次调用 `browser.newContext()`，拒绝导入 `storageState`，并按 applicant ID 稳定选择明暗主题。
 
 每次的新 Context 只负责 Cookie、LocalStorage、IndexedDB 和会话隔离。浏览器、宿主 OS、屏幕、DPR、字体、GPU 和插件保持当前电脑的真实值；项目不再把这种隔离称为“随机指纹”。

@@ -107,6 +107,10 @@ function humanBatchEvent(event: LiveBatchEvent): string {
         ? "已在选择的步骤停止。"
         : event.outcome === "NO_SLOTS"
         ? "暂时没有可预约时段。"
+        : event.outcome === "NIE_SHADOW_BANNED"
+        ? "NIE 已自动更换，稍后将继续预约。"
+        : event.outcome === "PROXY_NO_RESPONSE"
+        ? "代理连接失败，关键网页资源未加载，已切换下一条路线。"
         : "本次尝试未完成，稍后会继续。";
     case "APPLICANT_DISABLED":
       return "已完成一项预约。";
