@@ -3,7 +3,10 @@ import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseRunUntilCheckpoint, type RunUntilCheckpoint } from "../src/adapters/run-until-policy.js";
-import { runApplicantAttempt } from "../src/app/applicant-attempt.js";
+import {
+  runApplicantAttempt,
+  type RunApplicantAttemptOptions,
+} from "../src/app/applicant-attempt.js";
 import { createLiveBatchReporter } from "../src/app/live-batch-reporter.js";
 import { createRunUntilBatchPolicy } from "../src/app/run-until-batch-policy.js";
 import { limitStartCases, parseStartCaseLimit } from "../src/app/start-case-limit.js";
@@ -33,6 +36,14 @@ import {
 } from "../src/network/live-network-settings.js";
 import type { LiveNetworkRouteLease } from "../src/network/live-network-route-pool.js";
 import { ApplicantStatusStore } from "../src/security/applicant-status-store.js";
+import {
+  AppointmentStatusStore,
+  createAppointmentStatusRecord,
+  withAppointmentConfirmation,
+  withDiscordStatus,
+  withPdfStatus,
+  type AppointmentStatusRecord,
+} from "../src/booking/appointment-status-store.js";
 import { loadDiscordNotificationConfig } from "../src/notifications/discord-config.js";
 import { DiscordWebhookClient } from "../src/notifications/discord-webhook-client.js";
 import { DiscordRemoteStatus } from "../src/notifications/discord-remote-status.js";
@@ -54,6 +65,25 @@ interface BatchApplicantRecord {
   targetIndex: number;
   readonly targetCount: number;
   readonly targetEligibleAt: number[];
+  readonly durableConfirmation: DurableConfirmationRuntimeState;
+}
+
+export interface DurableConfirmationRuntimeState {
+  appointmentStatus: AppointmentStatusRecord | null;
+  persistenceFailed: boolean;
+}
+
+export interface DurableConfirmationHandlers {
+  readonly onWebsiteConfirmed: NonNullable<
+    RunApplicantAttemptOptions["onWebsiteConfirmed"]
+  >;
+  readonly onPdfPublished: NonNullable<
+    RunApplicantAttemptOptions["onPdfPublished"]
+  >;
+  readonly onPostConfirmationFailure: NonNullable<
+    RunApplicantAttemptOptions["onPostConfirmationFailure"]
+  >;
+  readonly canDisableApplicant: () => boolean;
 }
 
 const workspace = process.cwd();
@@ -68,32 +98,44 @@ let reporter = createLiveBatchReporter({
   ...reporterOutput,
 });
 
-let batchLock: Awaited<ReturnType<typeof acquireBatchRunLock>> | null = null;
-try {
-  loadWorkspaceEnvironment(join(workspace, ".env"));
-  reporter = createLiveBatchReporter({
-    environment: process.env,
-    ...reporterOutput,
-  });
-  const localAppData = requireEnvironment("LOCALAPPDATA");
-  const runUntil = parseRunUntilCheckpoint(process.env.CITA_RUN_UNTIL);
-  const statusStore = new ApplicantStatusStore(sourcePath);
-  batchLock = await acquireBatchRunLock(join(
-    localAppData,
-    "cita-huellas-assistant",
-    "live",
-    "batch-run.lock",
-  ));
-  await runBatch(statusStore, runUntil, localAppData);
-} catch (error) {
-  reporter.failed(batchFailureReason(error));
-  process.exitCode = 1;
-} finally {
-  await batchLock?.release();
+export async function main(): Promise<void> {
+  let batchLock: Awaited<ReturnType<typeof acquireBatchRunLock>> | null = null;
+  try {
+    loadWorkspaceEnvironment(join(workspace, ".env"));
+    reporter = createLiveBatchReporter({
+      environment: process.env,
+      ...reporterOutput,
+    });
+    const localAppData = requireEnvironment("LOCALAPPDATA");
+    const runUntil = parseRunUntilCheckpoint(process.env.CITA_RUN_UNTIL);
+    const statusStore = new ApplicantStatusStore(sourcePath);
+    const appointmentStatusStore = new AppointmentStatusStore(join(
+      localAppData,
+      "cita-huellas-assistant",
+      "live",
+    ));
+    batchLock = await acquireBatchRunLock(join(
+      localAppData,
+      "cita-huellas-assistant",
+      "live",
+      "batch-run.lock",
+    ));
+    await runBatch(statusStore, appointmentStatusStore, runUntil, localAppData);
+  } catch (error) {
+    reporter.failed(batchFailureReason(error));
+    process.exitCode = 1;
+  } finally {
+    await batchLock?.release();
+  }
+}
+
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }
 
 async function runBatch(
   statusStore: ApplicantStatusStore,
+  appointmentStatusStore: AppointmentStatusStore,
   runUntil: RunUntilCheckpoint | null,
   localAppData: string,
 ): Promise<void> {
@@ -140,6 +182,10 @@ async function runBatch(
       targetIndex: 0,
       targetCount: targets.length,
       targetEligibleAt: targets.map(() => 0),
+      durableConfirmation: {
+        appointmentStatus: null,
+        persistenceFailed: false,
+      },
     };
   });
   const discord = createDiscordRemoteStatus(localAppData);
@@ -148,7 +194,7 @@ async function runBatch(
       await discord.initialize(enabled.map((applicant) => ({
         id: applicant.id,
         fullName: applicant.fullName,
-        documentNumber: applicant.documentNumber,
+        documentNumber: "已隐藏",
       })));
       await discord.heartbeat();
     } catch (error) {
@@ -179,6 +225,7 @@ async function runBatch(
           signal,
           runUntil,
           settings,
+          appointmentStatusStore,
           discord,
         );
         applicant.activeDocument.recordAttemptOutcome(attempt.outcome);
@@ -194,8 +241,7 @@ async function runBatch(
         );
       },
       disableApplicant: runPolicy.disableConfirmedApplicant
-        ? ({ id, applicantFingerprint }) =>
-          statusStore.disable(id, applicantFingerprint)
+        ? (applicant) => disableApplicantAfterDurablePdf(applicant, statusStore)
         : async () => undefined,
       event: (event) => {
         reporter.batchEvent(event);
@@ -244,12 +290,21 @@ async function runOne(
   signal: AbortSignal,
   runUntil: RunUntilCheckpoint | null,
   settings: LiveNetworkSettings,
+  appointmentStatusStore: AppointmentStatusStore,
   discord?: DiscordRemoteStatus | null,
 ): Promise<BatchAttemptResult> {
   const target = applicant.targets[applicant.targetIndex];
   if (target === undefined) throw new FatalBatchAttemptError("INVALID_TARGET_INDEX");
+  const confirmationHandlers = createDurableConfirmationHandlers({
+    applicantId: applicant.id,
+    applicantFingerprint: applicant.applicantFingerprint,
+    province: target.province,
+    state: applicant.durableConfirmation,
+    statusStore: appointmentStatusStore,
+    ...(discord === undefined || discord === null ? {} : { discord }),
+  });
   try {
-    return await runApplicantAttempt(
+    const attempt = await runApplicantAttempt(
       applicant.activeDocument.forAttempt(applicant.applicant),
       target,
       routeLease.route,
@@ -270,43 +325,150 @@ async function runOne(
           const step = discordStep(line);
           if (step !== null) void discord?.observeStep(applicant.id, step);
         },
-        onWebsiteConfirmed: async (confirmation) => {
-          await discord?.markConfirmed(
-            applicant.id,
-            `网站已明确确认预约（${confirmation.date} ${confirmation.time}）。请勿重新预约；PDF 回执正在处理。`,
-          );
-        },
-        onPdfPublished: async (published) => {
-          if (!published.uri.startsWith("file:")) throw new Error("DISCORD_PDF_URI_INVALID");
-          const filePath = fileURLToPath(published.uri);
-          await discord?.attachApplicantPdf(applicant.id, {
-            filePath,
-            fileName: basename(filePath),
-            sha256: published.sha256,
-            byteLength: published.byteLength,
-          });
-        },
-        onPostConfirmationFailure: async (failure) => {
-          const pdfFailure = failure === "PDF_EXPORT_FAILED";
-          await discord?.majorEvent(
-            applicant.id,
-            failure,
-            pdfFailure
-              ? "网站预约已经确认；只有 PDF 回执保存失败。请勿重新预约，需要人工登录网站下载回执。"
-              : "网站预约已经确认且 PDF 已保存；Discord 回执发送失败。请勿重新预约，请人工检查或补发回执。",
-            {
-              needsAction: pdfFailure,
-              dedupeKey: `${failure}:${applicant.id}`,
-            },
-          );
-        },
+        onWebsiteConfirmed: confirmationHandlers.onWebsiteConfirmed,
+        onPdfPublished: confirmationHandlers.onPdfPublished,
+        onPostConfirmationFailure: confirmationHandlers.onPostConfirmationFailure,
         ...(runUntil === null ? {} : { runUntil }),
       },
     );
+    if (applicant.durableConfirmation.persistenceFailed) {
+      throw new FatalBatchAttemptError("CONFIRMATION_STATUS_PERSIST_FAILED");
+    }
+    return attempt;
   } catch (error) {
     if (error instanceof FatalBatchAttemptError) throw error;
     return { outcome: "OTHER_FAILURE" };
   }
+}
+
+export async function disableApplicantAfterDurablePdf(
+  applicant: Pick<
+    BatchApplicantRecord,
+    "id" | "applicantFingerprint" | "durableConfirmation"
+  >,
+  statusStore: Pick<ApplicantStatusStore, "disable">,
+): Promise<void> {
+  if (applicant.durableConfirmation.appointmentStatus?.pdf.status !== "SAVED") {
+    throw new Error("CONFIRMED_PDF_NOT_SAVED");
+  }
+  await statusStore.disable(applicant.id, applicant.applicantFingerprint);
+}
+
+export function createDurableConfirmationHandlers(input: {
+  readonly applicantId: string;
+  readonly applicantFingerprint: string;
+  readonly province: string;
+  readonly state: DurableConfirmationRuntimeState;
+  readonly statusStore: Pick<AppointmentStatusStore, "save">;
+  readonly discord?: Pick<
+    DiscordRemoteStatus,
+    "markConfirmed" | "attachApplicantPdf" | "majorEvent"
+  >;
+  readonly clock?: () => Date;
+}): DurableConfirmationHandlers {
+  const now = () => (input.clock ?? (() => new Date()))().toISOString();
+  const persist = async (record: AppointmentStatusRecord): Promise<void> => {
+    try {
+      await input.statusStore.save(record);
+      input.state.appointmentStatus = record;
+    } catch (error) {
+      input.state.persistenceFailed = true;
+      throw error;
+    }
+  };
+  const current = (): AppointmentStatusRecord => {
+    if (input.state.appointmentStatus === null) {
+      throw new Error("CONFIRMATION_STATUS_NOT_INITIALIZED");
+    }
+    return input.state.appointmentStatus;
+  };
+
+  return {
+    onWebsiteConfirmed: async (confirmation, documentNumber) => {
+      const confirmed = withAppointmentConfirmation(
+        createAppointmentStatusRecord({
+          applicantId: input.applicantId,
+          fingerprint: input.applicantFingerprint,
+          updatedAt: confirmation.confirmedAt,
+        }),
+        {
+          locator: confirmation.locator,
+          date: confirmation.date,
+          time: confirmation.time,
+          office: confirmation.office,
+          procedure: confirmation.procedure,
+          province: input.province,
+          confirmedAt: confirmation.confirmedAt,
+          documentNumber,
+        },
+      );
+      await persist(confirmed);
+      if (input.discord === undefined) return;
+      try {
+        await input.discord.markConfirmed(
+          input.applicantId,
+          `网站已明确确认预约（${confirmation.date} ${confirmation.time}）。请勿重新预约；PDF 回执正在处理。`,
+        );
+        await persist(withDiscordStatus(current(), {
+          status: "SENT",
+          failureReason: null,
+          updatedAt: now(),
+        }));
+      } catch {
+        await persist(withDiscordStatus(current(), {
+          status: "FAILED",
+          failureReason: "DISCORD_CONFIRMATION_FAILED",
+          updatedAt: now(),
+        }));
+      }
+    },
+    onPdfPublished: async (published) => {
+      await persist(withPdfStatus(current(), {
+        status: "SAVED",
+        evidence: published,
+        failureReason: null,
+        updatedAt: now(),
+      }));
+      if (input.discord === undefined) return;
+      if (!published.uri.startsWith("file:")) throw new Error("DISCORD_PDF_URI_INVALID");
+      const filePath = fileURLToPath(published.uri);
+      await input.discord.attachApplicantPdf(input.applicantId, {
+        filePath,
+        fileName: basename(filePath),
+        sha256: published.sha256,
+        byteLength: published.byteLength,
+      });
+    },
+    onPostConfirmationFailure: async (failure) => {
+      if (failure === "PDF_EXPORT_FAILED") {
+        await persist(withPdfStatus(current(), {
+          status: "FAILED",
+          evidence: null,
+          failureReason: failure,
+          updatedAt: now(),
+        }));
+      } else {
+        await persist(withDiscordStatus(current(), {
+          status: "FAILED",
+          failureReason: failure,
+          updatedAt: now(),
+        }));
+      }
+      const pdfFailure = failure === "PDF_EXPORT_FAILED";
+      await input.discord?.majorEvent(
+        input.applicantId,
+        failure,
+        pdfFailure
+          ? "网站预约已经确认；只有 PDF 回执保存失败。请勿重新预约，需要人工登录网站下载回执。"
+          : "网站预约已经确认且 PDF 已保存；Discord 回执发送失败。请勿重新预约，请人工检查或补发回执。",
+        {
+          needsAction: pdfFailure,
+          dedupeKey: `${failure}:${input.applicantId}`,
+        },
+      ).catch(() => undefined);
+    },
+    canDisableApplicant: () => input.state.appointmentStatus?.pdf.status === "SAVED",
+  };
 }
 
 function createDiscordRemoteStatus(localAppData: string): DiscordRemoteStatus | null {

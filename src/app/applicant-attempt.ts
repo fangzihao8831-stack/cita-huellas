@@ -115,7 +115,10 @@ export interface ApplicantAttemptExecutionInput {
   readonly verificationModelEvalDir?: string;
   readonly verificationLog?: (message: string) => void;
   readonly runUntil?: RunUntilCheckpoint;
-  readonly onWebsiteConfirmed?: (confirmation: DurableConfirmation) => Promise<void>;
+  readonly onWebsiteConfirmed?: (
+    confirmation: DurableConfirmation,
+    documentNumber: string,
+  ) => Promise<void>;
   readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
   readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
 }
@@ -137,7 +140,10 @@ export interface RunApplicantAttemptOptions {
   readonly runIdFactory?: () => string;
   readonly execute?: ApplicantAttemptExecution;
   readonly profileSettings?: PersistentProfileRuntimeSettings;
-  readonly onWebsiteConfirmed?: (confirmation: DurableConfirmation) => Promise<void>;
+  readonly onWebsiteConfirmed?: (
+    confirmation: DurableConfirmation,
+    documentNumber: string,
+  ) => Promise<void>;
   readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
   readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
 }
@@ -497,8 +503,9 @@ async function executeLiveApplicantAttempt(
     const pdfRoot = resolve(input.workspaceRoot, "output", "pdf");
     if (session === null) throw new Error("CONFIRMED_SESSION_MISSING");
     const confirmedSession = session;
-    await persistConfirmationBeforePostProcessing({
+    const confirmationPersisted = await persistConfirmationBeforePostProcessing({
       confirmation,
+      documentNumber: input.bookingCase.documentNumber,
       ...(input.onWebsiteConfirmed === undefined
         ? {}
         : { onWebsiteConfirmed: input.onWebsiteConfirmed }),
@@ -513,6 +520,13 @@ async function executeLiveApplicantAttempt(
         exporter: new VerifiedPdfExporter(pdfRoot),
       }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished),
     });
+    if (!confirmationPersisted) {
+      return await recordTimelineResult(pageChangeObserver, result(
+        RunOutcome.ACTION_REQUIRED,
+        PageState.RECEIPT,
+        "CONFIRMATION_STATUS_PERSIST_FAILED",
+      ));
+    }
     return await recordTimelineResult(pageChangeObserver, adapterResult);
   } catch (error) {
     await recordTimelineFailureBestEffort(pageChangeObserver, error);
@@ -539,16 +553,22 @@ async function executeLiveApplicantAttempt(
 
 export async function persistConfirmationBeforePostProcessing(input: {
   readonly confirmation: DurableConfirmation;
-  readonly onWebsiteConfirmed?: (confirmation: DurableConfirmation) => Promise<void>;
+  readonly documentNumber: string;
+  readonly onWebsiteConfirmed?: (
+    confirmation: DurableConfirmation,
+    documentNumber: string,
+  ) => Promise<void>;
   readonly postProcess: () => Promise<void>;
   readonly log?: (message: string) => void;
-}): Promise<void> {
+}): Promise<boolean> {
   try {
-    await input.onWebsiteConfirmed?.(input.confirmation);
+    await input.onWebsiteConfirmed?.(input.confirmation, input.documentNumber);
   } catch {
     input.log?.("[post-confirmation] CONFIRMATION_STATUS_PERSIST_FAILED");
+    return false;
   }
   await input.postProcess();
+  return true;
 }
 
 export async function finalizeLiveApplicantRuntime(input: {
@@ -628,7 +648,7 @@ export async function publishApplicantConfirmationBestEffort(
     });
   } catch {
     log?.("[post-confirmation] PDF_EXPORT_FAILED");
-    void onFailure?.("PDF_EXPORT_FAILED").catch(() => undefined);
+    await onFailure?.("PDF_EXPORT_FAILED");
     return;
   }
   if (onPublished !== undefined) {
@@ -636,7 +656,7 @@ export async function publishApplicantConfirmationBestEffort(
       await onPublished(published);
     } catch {
       log?.("[post-confirmation] BOOKED_DISCORD_FAILED");
-      void onFailure?.("BOOKED_DISCORD_FAILED").catch(() => undefined);
+      await onFailure?.("BOOKED_DISCORD_FAILED");
     }
   }
   if (input.notifier === undefined) return;
@@ -654,7 +674,7 @@ export async function publishApplicantConfirmationBestEffort(
     });
   } catch {
     log?.("[post-confirmation] BOOKED_DISCORD_FAILED");
-    void onFailure?.("BOOKED_DISCORD_FAILED").catch(() => undefined);
+    await onFailure?.("BOOKED_DISCORD_FAILED");
   }
 }
 

@@ -453,22 +453,28 @@ describe("publishApplicantConfirmation", () => {
       source: "CREATED_BY_THIS_ATTEMPT" as never,
       confirmedAt: "2026-08-02T12:00:00.000Z",
     };
-    await persistConfirmationBeforePostProcessing({
+    await expect(persistConfirmationBeforePostProcessing({
       confirmation,
-      onWebsiteConfirmed: async () => { order.push("persist-start"); await Promise.resolve(); order.push("persist-done"); },
+      documentNumber: "Y1234567X",
+      onWebsiteConfirmed: async (_confirmation, documentNumber) => {
+        order.push(`persist-start:${documentNumber}`);
+        await Promise.resolve();
+        order.push("persist-done");
+      },
       postProcess: async () => { order.push("pdf"); },
-    });
-    expect(order).toEqual(["persist-start", "persist-done", "pdf"]);
+    })).resolves.toBe(true);
+    expect(order).toEqual(["persist-start:Y1234567X", "persist-done", "pdf"]);
 
     const log = vi.fn();
     await expect(persistConfirmationBeforePostProcessing({
       confirmation,
+      documentNumber: "Y1234567X",
       onWebsiteConfirmed: async () => { throw new Error("disk denied"); },
       postProcess: async () => { order.push("pdf-after-rejection"); },
       log,
-    })).resolves.toBeUndefined();
+    })).resolves.toBe(false);
     expect(log).toHaveBeenCalledWith("[post-confirmation] CONFIRMATION_STATUS_PERSIST_FAILED");
-    expect(order).toContain("pdf-after-rejection");
+    expect(order).not.toContain("pdf-after-rejection");
   });
   it("downloads and verifies the receipt before sending Discord and reporting success", async () => {
     const order: string[] = [];
