@@ -365,6 +365,35 @@ describe("acquirePersistentProfile", () => {
     await expect(mkdir(leaseDirectory(refreshed))).rejects.toThrow();
   });
 
+  it("never evicts a locked LRU profile and instead recycles the oldest unlocked slot", async () => {
+    const profileRoot = await root();
+    let instant = 1_000;
+    const now = () => instant++;
+    const lockedOldest = await acquire(profileRoot, {
+      exitAddress: "8.8.8.8",
+      maxPersistentProfiles: 2,
+      now,
+    });
+    const unlockedNewer = await acquire(profileRoot, {
+      exitAddress: "8.8.4.4",
+      maxPersistentProfiles: 2,
+      now,
+    });
+    const unlockedDirectory = leaseDirectory(unlockedNewer);
+    await unlockedNewer.release();
+
+    const replacement = await acquire(profileRoot, {
+      exitAddress: "1.0.0.1",
+      maxPersistentProfiles: 2,
+      now,
+    });
+
+    expect(leaseDirectory(replacement)).toBe(unlockedDirectory);
+    expect(leaseDirectory(replacement)).not.toBe(leaseDirectory(lockedOldest));
+    await lockedOldest.release();
+    await replacement.release();
+  });
+
   it("evicts the true LRU when every wall-clock reading is identical", async () => {
     const profileRoot = await root();
     const constantNow = () => 1_000;

@@ -70,7 +70,7 @@ describe("live network route pool", () => {
       .toThrow("INVALID_PROXY_CONFIGURATION");
   });
 
-  it("supports proxy-only mode and rejects malformed, duplicate, or oversized pools", () => {
+  it("supports proxy-only mode and rejects malformed or duplicate pools", () => {
     expect(createLiveNetworkRoutes([
       "user:pass@127.0.0.1:8080",
     ], { includeDirect: false }).map(({ id }) => id)).toEqual(["PROXY_1"]);
@@ -82,10 +82,31 @@ describe("live network route pool", () => {
       "user:pass@127.0.0.1:8080",
       "http://user:pass@127.0.0.1:8080/",
     ])).toThrow("DUPLICATE_PROXY_CONFIGURATION");
-    expect(() => createLiveNetworkRoutes([
-      "user:pass@127.0.0.1:1",
-      "user:pass@127.0.0.2:2",
-    ], { maxProxies: 1 })).toThrow("PROXY_POOL_TOO_LARGE");
+  });
+
+  it("accepts at least 1,000 proxies without a user-configurable pool limit", () => {
+    const proxies = Array.from(
+      { length: 1_000 },
+      (_, index) => `user:pass@proxy-${index + 1}.test:8080`,
+    );
+
+    const routes = createLiveNetworkRoutes(proxies, { includeDirect: false });
+
+    expect(routes).toHaveLength(1_000);
+    expect(routes[0]?.id).toBe("PROXY_1");
+    expect(routes[999]?.id).toBe("PROXY_1000");
+    expect(new Set(routes.map(({ id }) => id))).toHaveLength(1_000);
+    expect(new Set(routes.map((route) => route.fingerprint()))).toHaveLength(1_000);
+  });
+
+  it("retains a broad internal safety budget for accidental enormous pools", () => {
+    const proxies = Array.from(
+      { length: 10_001 },
+      (_, index) => `proxy-${index + 1}.test:8080`,
+    );
+
+    expect(() => createLiveNetworkRoutes(proxies, { includeDirect: false }))
+      .toThrow("PROXY_POOL_SAFETY_BUDGET_EXCEEDED");
   });
 
   it("switches routes for retry, rate-limit, block, and transport outcomes only", () => {

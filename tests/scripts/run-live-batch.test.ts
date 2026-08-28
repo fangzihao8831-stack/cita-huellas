@@ -72,6 +72,25 @@ describe("live batch active identity wiring", () => {
     });
   });
 
+  it("maps disabled Profiles and the supported 1,000-profile boundary", () => {
+    const settings = liveNetworkSettingsFromUnifiedSettings({
+      schemaVersion: 1,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
+      network: { mode: "proxy-only", proxyType: "socks5", routeCooldownSeconds: 300 },
+      profiles: { enabled: false, maxProfiles: 1_000 },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    });
+
+    expect(settings).toMatchObject({
+      networkMode: "PROXY_ONLY",
+      proxyType: "SOCKS5",
+      persistentProfiles: false,
+      maxPersistentProfiles: 1_000,
+    });
+  });
+
   it("limits only new work while always including recovery work", () => {
     const work = [
       { id: "recover", routing: { mode: "RECOVER_EXISTING" } },

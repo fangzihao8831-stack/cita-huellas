@@ -27,6 +27,11 @@ const LIVE_ROUTE_RETRY_OUTCOMES = new Set([
   "ADAPTER_BLOCKED",
 ]);
 
+// This is a defensive parser budget, not an operator tuning knob. It is kept
+// deliberately well above ordinary pools so every configured route remains
+// available while accidentally enormous inputs still fail closed.
+const INTERNAL_PROXY_ENTRY_BUDGET = 10_000;
+
 export interface LiveNetworkRoute {
   readonly id: string;
   readonly kind: "DIRECT" | "PROXY";
@@ -36,7 +41,6 @@ export interface LiveNetworkRoute {
 
 export interface LiveNetworkRouteOptions {
   readonly includeDirect?: boolean;
-  readonly maxProxies?: number;
   readonly proxyType?: LiveProxyType;
 }
 
@@ -137,12 +141,10 @@ export function createLiveNetworkRoutes(
   options: LiveNetworkRouteOptions = {},
 ): readonly LiveNetworkRoute[] {
   const includeDirect = options.includeDirect ?? true;
-  const maxProxies = options.maxProxies ?? 20;
   const proxyType = options.proxyType ?? "HTTP";
-  if (!Number.isSafeInteger(maxProxies) || maxProxies < 1 || maxProxies > 100) {
-    throw new Error("INVALID_MAX_PROXIES");
+  if (proxyEntries.length > INTERNAL_PROXY_ENTRY_BUDGET) {
+    throw new Error("PROXY_POOL_SAFETY_BUDGET_EXCEEDED");
   }
-  if (proxyEntries.length > maxProxies) throw new Error("PROXY_POOL_TOO_LARGE");
 
   const normalized = proxyEntries.map((entry) => normalizeProxyEntry(entry, proxyType));
   if (new Set(normalized).size !== normalized.length) {
