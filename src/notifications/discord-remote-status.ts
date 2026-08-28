@@ -561,7 +561,7 @@ export class DiscordRemoteStatus {
       }
       try {
         await this.#transport.postJson(this.#webhookUrl, item.payload);
-      } catch { continue; }
+      } catch { return; }
       this.#state.pending = this.#state.pending.filter(({ key }) => key !== item.key);
       this.#state.sentKeys = [...this.#state.sentKeys, item.key];
       await this.#persist();

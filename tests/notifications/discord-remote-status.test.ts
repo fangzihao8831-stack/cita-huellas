@@ -21,6 +21,7 @@ class FakeTransport implements DiscordStatusTransport {
   blockEdits = false;
   failPosts = false;
   failPdfEdits = false;
+  postAttempts = 0;
   readonly pdfEdits: Array<{ id: string; fileName: string; payload: Record<string, unknown> }> = [];
 
   async createJson(url: string, payload: Record<string, unknown>) {
@@ -38,6 +39,7 @@ class FakeTransport implements DiscordStatusTransport {
     this.edited.push({ id, payload });
   }
   async postJson(url: string, payload: Record<string, unknown>) {
+    this.postAttempts += 1;
     if (this.failPosts) throw new Error("offline");
     this.posted.push({ url, payload });
   }
@@ -99,6 +101,28 @@ describe("DiscordRemoteStatus", () => {
     transport.failPosts = false;
     await service.heartbeat();
     expect(JSON.stringify(transport.posted)).toContain("Cod. Oper. OP-DELIVERY");
+  });
+
+  it("stops an offline pending flush after the first failed delivery", async () => {
+    const { transport, directory } = await fixture();
+    transport.failPosts = true;
+    const statePath = join(directory, "state.json");
+    const seeded = JSON.parse(await readFile(statePath, "utf8"));
+    seeded.pending = ["first", "second", "third"].map((key) => ({
+      key,
+      applicantId: "a1",
+      booked: false,
+      payload: { content: key },
+    }));
+    await writeFile(statePath, JSON.stringify(seeded), "utf8");
+    const resumed = new DiscordRemoteStatus({ webhookUrl: LIVE_URL, pdfRoot: directory, statePath, transport });
+    await resumed.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]);
+
+    await resumed.heartbeat();
+
+    expect(transport.postAttempts).toBe(1);
+    const persisted = JSON.parse(await readFile(statePath, "utf8"));
+    expect(persisted.pending).toHaveLength(3);
   });
 
   it("persists an attempt outcome before a blocked status-card edit can reach Discord", async () => {
