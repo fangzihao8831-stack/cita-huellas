@@ -8,6 +8,11 @@ export interface LiveBatchCompletion {
   readonly stopped: boolean;
   readonly confirmedCount: number;
   readonly remainingCount: number;
+  readonly totalEnabled: number;
+  readonly selectedNew: number;
+  readonly excludedByCaseLimit: number;
+  readonly recovery: number;
+  readonly remainingSelected: number;
   readonly routesExhausted: boolean;
   readonly routes: readonly unknown[];
 }
@@ -70,7 +75,7 @@ export function createLiveBatchReporter(options: {
         return;
       }
       options.writeOutput(
-        `运行结束：已确认 ${value.confirmedCount} 项，剩余 ${value.remainingCount} 项。`,
+        `运行结束：已启用 ${value.totalEnabled} 人，本次选择新申请 ${value.selectedNew} 人、安全恢复 ${value.recovery} 人；已确认 ${value.confirmedCount} 项，本次剩余 ${value.remainingSelected} 项，数量限制未选 ${value.excludedByCaseLimit} 人。`,
       );
     },
     failed: (reason) => {

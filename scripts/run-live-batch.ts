@@ -10,7 +10,7 @@ import {
 } from "../src/app/applicant-attempt.js";
 import { createLiveBatchReporter } from "../src/app/live-batch-reporter.js";
 import { createRunUntilBatchPolicy } from "../src/app/run-until-batch-policy.js";
-import { limitStartCases, parseStartCaseLimit } from "../src/app/start-case-limit.js";
+import { limitStartCases } from "../src/app/start-case-limit.js";
 import { advanceLiveTarget } from "../src/app/live-target-cycle.js";
 import {
   createActiveApplicantDocument,
@@ -31,10 +31,7 @@ import {
   liveNetworkModeUsesProxy,
 } from "../src/network/live-network-route.js";
 import { LiveNetworkRoutePool } from "../src/network/live-network-route-pool.js";
-import {
-  parseLiveNetworkSettings,
-  type LiveNetworkSettings,
-} from "../src/network/live-network-settings.js";
+import type { LiveNetworkSettings } from "../src/network/live-network-settings.js";
 import type { LiveNetworkRouteLease } from "../src/network/live-network-route-pool.js";
 import { ApplicantStatusStore } from "../src/security/applicant-status-store.js";
 import { ConfirmationSource } from "../src/domain/index.js";
@@ -59,6 +56,10 @@ import {
   type ApplicantTarget,
   type LocalApplicant,
 } from "../src/security/local-applicant-source.js";
+import {
+  loadUnifiedSettings,
+  type UnifiedSettingsSnapshot,
+} from "../src/config/unified-settings.js";
 
 interface BatchApplicantRecord {
   readonly id: string;
@@ -83,6 +84,57 @@ export interface RestartSafeBatchWork {
   readonly routing: ApplicantAttemptRouting;
   readonly confirmationPending: boolean;
   readonly targetIndex: number;
+}
+
+export interface RestartSafeBatchSelection {
+  readonly selectedWork: readonly RestartSafeBatchWork[];
+  readonly selectedNew: number;
+  readonly excludedByCaseLimit: number;
+  readonly recovery: number;
+}
+
+export function selectRestartSafeBatchWork(
+  work: readonly RestartSafeBatchWork[],
+  caseLimit: number | null,
+): RestartSafeBatchSelection {
+  const recoveryWork = work.filter(({ routing }) => routing.mode !== "CREATE_NEW");
+  const allCreateWork = work.filter(({ routing }) => routing.mode === "CREATE_NEW");
+  const createWork = limitStartCases(allCreateWork, caseLimit);
+  return {
+    selectedWork: [...recoveryWork, ...createWork],
+    selectedNew: createWork.length,
+    excludedByCaseLimit: allCreateWork.length - createWork.length,
+    recovery: recoveryWork.length,
+  };
+}
+
+/** Temporary adapter while existing attempt APIs still accept LiveNetworkSettings. */
+export function liveNetworkSettingsFromUnifiedSettings(
+  settings: UnifiedSettingsSnapshot,
+): LiveNetworkSettings {
+  return Object.freeze({
+    networkMode: unifiedNetworkMode(settings.network.mode),
+    proxyType: settings.network.proxyType === "socks5" ? "SOCKS5" : "HTTP",
+    proxyFile: "proxies.local.txt",
+    threads: settings.runtime.concurrentBrowsers,
+    routeCooldownSeconds: settings.network.routeCooldownSeconds,
+    cycleDelaySeconds: settings.runtime.attemptIntervalSeconds,
+    persistentProfiles: settings.profiles.enabled,
+    maxPersistentProfiles: settings.profiles.maxProfiles,
+    onExitIpChange: "switch-profile",
+  });
+}
+
+function unifiedNetworkMode(
+  mode: UnifiedSettingsSnapshot["network"]["mode"],
+): LiveNetworkSettings["networkMode"] {
+  switch (mode) {
+    case "direct-only": return "DIRECT_ONLY";
+    case "direct-then-proxy": return "DIRECT_THEN_PROXY";
+    case "proxy-only": return "PROXY_ONLY";
+    case "smart-auto": return "SMART_AUTO";
+    case "smart-proxy": return "SMART_PROXY";
+  }
 }
 
 export interface DurableConfirmationRuntimeState {
@@ -282,32 +334,34 @@ async function runBatch(
   runUntil: RunUntilCheckpoint | null,
   localAppData: string,
 ): Promise<void> {
-  const caseLimit = parseStartCaseLimit(process.env.CITA_CASE_LIMIT);
+  // One immutable snapshot governs the entire batch. File edits apply next run.
+  const unifiedSettings = await loadUnifiedSettings(workspace);
+  const settings = liveNetworkSettingsFromUnifiedSettings(unifiedSettings);
+  const caseLimit = unifiedSettings.runtime.caseLimit;
   const source = await readLocalApplicants(sourcePath);
   const restartWork = await buildRestartSafeBatchWork(
     source.applicants,
     appointmentStatusStore,
   );
-  const recoveryWork = restartWork.filter(({ routing }) => routing.mode !== "CREATE_NEW");
-  const createWork = limitStartCases(
-    restartWork.filter(({ routing }) => routing.mode === "CREATE_NEW"),
-    caseLimit,
-  );
-  const selectedWork = [...recoveryWork, ...createWork];
+  const selection = selectRestartSafeBatchWork(restartWork, caseLimit);
+  const { selectedWork } = selection;
+  const totalEnabled = source.applicants.filter(({ enabled }) => enabled).length;
   if (selectedWork.length === 0) {
     writeBatchComplete({
       stopped: false,
       confirmedCount: 0,
       remainingCount: 0,
+      totalEnabled,
+      selectedNew: selection.selectedNew,
+      excludedByCaseLimit: selection.excludedByCaseLimit,
+      recovery: selection.recovery,
+      remainingSelected: 0,
       routesExhausted: false,
       routes: [],
     });
     return;
   }
 
-  const settings = parseLiveNetworkSettings(JSON.parse(
-    await readFile(resolve(workspace, "network.local.json"), "utf8"),
-  ));
   const proxies = liveNetworkModeUsesProxy(settings.networkMode)
     ? await readProxyEntries(settings.proxyFile)
     : [];
@@ -319,7 +373,10 @@ async function runBatch(
   const routePool = new LiveNetworkRoutePool(routes, {
     cooldownMs: settings.routeCooldownSeconds * 1_000,
   });
-  const runPolicy = createRunUntilBatchPolicy(runUntil, settings.threads);
+  const runPolicy = createRunUntilBatchPolicy(
+    runUntil,
+    unifiedSettings.runtime.concurrentBrowsers,
+  );
   const applicants: BatchApplicantRecord[] = selectedWork.map((work) => {
     const { applicant } = work;
     const targets = applicantTargets(applicant);
@@ -368,7 +425,7 @@ async function runBatch(
   try {
     const coordinator = new LiveBatchCoordinator<BatchApplicantRecord>({
       threads: runPolicy.threads,
-      cycleDelayMs: settings.cycleDelaySeconds * 1_000,
+      cycleDelayMs: unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
       routePool,
       runAttempt: async (applicant, routeLease, signal) => {
         const attempt = await runOne(
@@ -393,7 +450,7 @@ async function runBatch(
           applicant,
           rotatedAttempt,
           now,
-          now + settings.cycleDelaySeconds * 1_000,
+          now + unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
         );
       },
       disableApplicant: runPolicy.disableConfirmedApplicant
@@ -408,7 +465,7 @@ async function runBatch(
             void discord?.attemptFinished(
               event.applicantId,
               event.outcome,
-              settings.cycleDelaySeconds * 1_000,
+              unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
               event.shadowBanEvidence,
               event.shadowBanRotationFailed === true,
             );
@@ -428,6 +485,11 @@ async function runBatch(
       stopped: result.stopped,
       confirmedCount: result.confirmedApplicantIds.length,
       remainingCount: result.remainingApplicantIds.length,
+      totalEnabled,
+      selectedNew: selection.selectedNew,
+      excludedByCaseLimit: selection.excludedByCaseLimit,
+      recovery: selection.recovery,
+      remainingSelected: result.remainingApplicantIds.length,
       routesExhausted: result.routesExhausted,
       routes: routePool.snapshot(),
     });
@@ -732,6 +794,11 @@ function writeBatchComplete(value: {
   readonly stopped: boolean;
   readonly confirmedCount: number;
   readonly remainingCount: number;
+  readonly totalEnabled: number;
+  readonly selectedNew: number;
+  readonly excludedByCaseLimit: number;
+  readonly recovery: number;
+  readonly remainingSelected: number;
   readonly routesExhausted: boolean;
   readonly routes: readonly unknown[];
 }): void {

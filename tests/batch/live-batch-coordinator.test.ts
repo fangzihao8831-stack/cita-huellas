@@ -106,53 +106,56 @@ describe("LiveBatchCoordinator", () => {
     expect(attemptTimes).toEqual([0, 15_000]);
   });
 
-  it("does not start another worker until the active attempt finishes plus the switch delay", async () => {
+  it("staggers browser starts without waiting for active attempts to finish", async () => {
+    vi.useFakeTimers();
     const controller = new AbortController();
-    let now = 0;
-    let firstCompletedAt = 0;
-    let finishFirst!: () => void;
-    const firstFinished = new Promise<void>((resolve) => {
-      finishFirst = resolve;
-    });
     const attemptTimes: number[] = [];
+    const active = new Set<string>();
+    const releases = new Map<string, () => void>();
     const routePool = new LiveNetworkRoutePool(
-      createLiveNetworkRoutes(["http://proxy.test:8080"], { includeDirect: true }),
+      createLiveNetworkRoutes([
+        "http://proxy-1.test:8080",
+        "http://proxy-2.test:8080",
+        "http://proxy-3.test:8080",
+      ], { includeDirect: true }),
       {
-        clock: () => new Date(now),
+        clock: () => new Date(Date.now()),
         cooldownMs: 300_000,
         leaseIdFactory: (() => {
           let sequence = 0;
-          return () => `serialized-${++sequence}`;
+          return () => `staggered-${++sequence}`;
         })(),
       },
     );
 
     const running = new LiveBatchCoordinator({
-      threads: 2,
+      threads: 4,
       cycleDelayMs: 15_000,
       routePool,
-      clock: () => new Date(now),
-      idlePollMs: 15_000,
-      sleep: async (milliseconds) => {
-        now += milliseconds;
-      },
-      runAttempt: async () => {
-        attemptTimes.push(now);
-        if (attemptTimes.length === 1) {
-          await firstFinished;
-          firstCompletedAt = now;
-        }
-        else controller.abort();
+      clock: () => new Date(Date.now()),
+      idlePollMs: 1_000,
+      runAttempt: async (applicant) => {
+        attemptTimes.push(Date.now());
+        active.add(applicant.id);
+        await new Promise<void>((resolve) => releases.set(applicant.id, resolve));
+        active.delete(applicant.id);
         return { outcome: "NO_SLOTS" };
       },
       disableApplicant: async () => undefined,
-    }).run([{ id: "A" }, { id: "B" }], controller.signal);
+    }).run([{ id: "A" }, { id: "B" }, { id: "C" }, { id: "D" }], controller.signal);
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(attemptTimes).toEqual([0]);
-    finishFirst();
-    await running;
-    expect(attemptTimes[1]).toBeGreaterThanOrEqual(firstCompletedAt + 15_000);
+    try {
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(attemptTimes.map((value) => value - attemptTimes[0]!)).toEqual([
+        0, 15_000, 30_000, 45_000,
+      ]);
+      expect(active.size).toBe(4);
+      controller.abort();
+      for (const release of releases.values()) release();
+      await running;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("treats a selected checkpoint stop as healthy and never disables the applicant", async () => {

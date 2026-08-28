@@ -10,6 +10,8 @@ import {
   disableApplicantAfterDurableConfirmation,
   preserveShadowBanOnRotationFailure,
   routeNextAttemptFailClosed,
+  selectRestartSafeBatchWork,
+  liveNetworkSettingsFromUnifiedSettings,
   type DurableConfirmationRuntimeState,
 } from "../../scripts/run-live-batch.js";
 import {
@@ -38,6 +40,62 @@ function runtimeState(): DurableConfirmationRuntimeState {
 }
 
 describe("live batch active identity wiring", () => {
+  it("maps the authoritative unified snapshot without consulting legacy network settings", () => {
+    const settings = liveNetworkSettingsFromUnifiedSettings({
+      schemaVersion: 1,
+      runtime: {
+        concurrentBrowsers: 4,
+        caseLimit: 2,
+        attemptIntervalSeconds: 15,
+      },
+      network: {
+        mode: "direct-then-proxy",
+        proxyType: "http",
+        routeCooldownSeconds: 420,
+      },
+      profiles: { enabled: true, maxProfiles: 25 },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    });
+
+    expect(settings).toEqual({
+      networkMode: "DIRECT_THEN_PROXY",
+      proxyType: "HTTP",
+      proxyFile: "proxies.local.txt",
+      threads: 4,
+      routeCooldownSeconds: 420,
+      cycleDelaySeconds: 15,
+      persistentProfiles: true,
+      maxPersistentProfiles: 25,
+      onExitIpChange: "switch-profile",
+    });
+  });
+
+  it("limits only new work while always including recovery work", () => {
+    const work = [
+      { id: "recover", routing: { mode: "RECOVER_EXISTING" } },
+      { id: "unknown", routing: { mode: "RECONCILE_UNKNOWN" } },
+      { id: "new-1", routing: { mode: "CREATE_NEW" } },
+      { id: "new-2", routing: { mode: "CREATE_NEW" } },
+      { id: "new-3", routing: { mode: "CREATE_NEW" } },
+    ] as never;
+
+    expect(selectRestartSafeBatchWork(work, 2)).toMatchObject({
+      selectedNew: 2,
+      excludedByCaseLimit: 1,
+      recovery: 2,
+      selectedWork: [
+        { id: "recover" }, { id: "unknown" }, { id: "new-1" }, { id: "new-2" },
+      ],
+    });
+    expect(selectRestartSafeBatchWork(work, null)).toMatchObject({
+      selectedNew: 3,
+      excludedByCaseLimit: 0,
+      recovery: 2,
+    });
+  });
+
   it("creates an active attempt identity that rotates both NIE and phone without changing source applicant data", () => {
     const applicant = localApplicant("identity", "X1234567L", true);
     const active = createActiveApplicantIdentity(

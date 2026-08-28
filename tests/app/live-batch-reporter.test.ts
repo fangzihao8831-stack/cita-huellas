@@ -41,6 +41,11 @@ describe("live batch reporter", () => {
       stopped: false,
       confirmedCount: 1,
       remainingCount: 2,
+      totalEnabled: 7,
+      selectedNew: 3,
+      excludedByCaseLimit: 4,
+      recovery: 1,
+      remainingSelected: 2,
       routesExhausted: false,
       routes: ["http://user:password@proxy.example.test:8080"],
     });
@@ -54,7 +59,7 @@ describe("live batch reporter", () => {
       "预约页面状态已更新。",
       "代理连接失败，关键网页资源未加载，已切换下一条路线。",
       "身份已自动轮换，稍后将继续预约。",
-      "运行结束：已确认 1 项，剩余 2 项。",
+      "运行结束：已启用 7 人，本次选择新申请 3 人、安全恢复 1 人；已确认 1 项，本次剩余 2 项，数量限制未选 4 人。",
     ]);
     expect(errors).toEqual(["运行失败，请检查本机配置后重试。"]);
     expect([...output, ...errors].join("\n")).not.toMatch(
@@ -86,6 +91,11 @@ describe("live batch reporter", () => {
       stopped: false,
       confirmedCount: 1,
       remainingCount: 2,
+      totalEnabled: 7,
+      selectedNew: 3,
+      excludedByCaseLimit: 4,
+      recovery: 1,
+      remainingSelected: 2,
       routesExhausted: false,
       routes: [],
     });
@@ -95,7 +105,7 @@ describe("live batch reporter", () => {
     expect(output).toEqual([
       '{"schemaVersion":1,"phase":"BATCH_RUN","event":"ATTEMPT_FINISHED","worker":3,"applicant":"559aead08264","route":"direct","outcome":"NO_SLOTS"}',
       navigationLine,
-      '{"schemaVersion":1,"phase":"BATCH_COMPLETE","stopped":false,"confirmedCount":1,"remainingCount":2,"routesExhausted":false,"routes":[]}',
+      '{"schemaVersion":1,"phase":"BATCH_COMPLETE","stopped":false,"confirmedCount":1,"remainingCount":2,"totalEnabled":7,"selectedNew":3,"excludedByCaseLimit":4,"recovery":1,"remainingSelected":2,"routesExhausted":false,"routes":[]}',
     ]);
     expect(errors).toEqual([
       '{"schemaVersion":1,"phase":"BATCH_FAILED","reason":"LIVE_NETWORK_ROUTE_REQUIRED"}',

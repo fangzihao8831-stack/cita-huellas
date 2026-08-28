@@ -243,8 +243,8 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         continue;
       }
 
-      const releaseAttemptTurn = await this.#acquireAttemptTurn(signal);
-      if (releaseAttemptTurn === null) {
+      const attemptTurnAcquired = await this.#acquireAttemptTurn(signal);
+      if (!attemptTurnAcquired) {
         this.#routePool.release(routeLease, "NO_COOLDOWN");
         state.leased = false;
         return;
@@ -258,20 +258,15 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
       });
       let result: BatchAttemptResult;
       try {
-        try {
-          result = await this.#runAttempt(state.applicant, routeLease, signal);
-        } catch (error) {
-          if (error instanceof FatalBatchAttemptError) {
-            this.#routePool.release(routeLease, "OTHER_FAILURE");
-            state.leased = false;
-            await this.#saveCheckpoint(states);
-            throw error;
-          }
-          result = { outcome: "OTHER_FAILURE" };
+        result = await this.#runAttempt(state.applicant, routeLease, signal);
+      } catch (error) {
+        if (error instanceof FatalBatchAttemptError) {
+          this.#routePool.release(routeLease, "OTHER_FAILURE");
+          state.leased = false;
+          await this.#saveCheckpoint(states);
+          throw error;
         }
-      } finally {
-        this.#delayFollowingAttemptStarts();
-        releaseAttemptTurn();
+        result = { outcome: "OTHER_FAILURE" };
       }
       this.#routePool.release(routeLease, routeDisposition(result.outcome));
       this.#event({
@@ -394,8 +389,8 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
     return Math.max(1, Math.min(this.#idlePollMs, next - this.#now()));
   }
 
-  async #acquireAttemptTurn(signal: AbortSignal): Promise<(() => void) | null> {
-    if (this.#cycleDelayMs === 0) return signal.aborted ? null : () => undefined;
+  async #acquireAttemptTurn(signal: AbortSignal): Promise<boolean> {
+    if (this.#cycleDelayMs === 0) return !signal.aborted;
     let releaseTurn!: () => void;
     const turn = new Promise<void>((resolve) => {
       releaseTurn = resolve;
@@ -408,7 +403,10 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         const wait = this.#nextAttemptStartAt - this.#now();
         if (wait <= 0) {
           this.#nextAttemptStartAt = this.#now() + this.#cycleDelayMs;
-          return releaseTurn;
+          // The serialized gate protects only reservation of a start timestamp.
+          // Release it before runAttempt so already-started browsers may overlap.
+          releaseTurn();
+          return true;
         }
         await this.#sleep(Math.max(1, Math.min(this.#idlePollMs, wait)));
       }
@@ -417,14 +415,7 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
       throw error;
     }
     releaseTurn();
-    return null;
-  }
-
-  #delayFollowingAttemptStarts(): void {
-    this.#nextAttemptStartAt = Math.max(
-      this.#nextAttemptStartAt,
-      this.#now() + this.#cycleDelayMs,
-    );
+    return false;
   }
 
   #now(): number {
