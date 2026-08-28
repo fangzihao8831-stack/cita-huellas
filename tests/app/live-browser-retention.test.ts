@@ -13,6 +13,11 @@ describe("live browser retention", () => {
     expect(keepLiveBrowserOpen({})).toBe(false);
   });
 
+  it("retains the headed browser for manual control after filling verification", () => {
+    expect(keepLiveBrowserOpen({}, "VERIFICATION_FILLED")).toBe(true);
+    expect(keepLiveBrowserOpen({}, "OPTIONS")).toBe(true);
+  });
+
   it("keeps the newest finished browser and closes the previous one", async () => {
     const retention = new LatestLiveBrowserRetention();
     const first = { close: vi.fn(async () => undefined) };

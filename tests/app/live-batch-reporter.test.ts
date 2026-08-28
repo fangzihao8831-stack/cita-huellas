@@ -35,7 +35,7 @@ describe("live batch reporter", () => {
     reporter.batchEvent({
       type: "ATTEMPT_FINISHED",
       workerId: 2,
-      outcome: "NIE_SHADOW_BANNED",
+      outcome: "SHADOW_BAN",
     });
     reporter.complete({
       stopped: false,
@@ -53,7 +53,7 @@ describe("live batch reporter", () => {
       "正在尝试预约。",
       "预约页面状态已更新。",
       "代理连接失败，关键网页资源未加载，已切换下一条路线。",
-      "NIE 已自动更换，稍后将继续预约。",
+      "身份已自动轮换，稍后将继续预约。",
       "运行结束：已确认 1 项，剩余 2 项。",
     ]);
     expect(errors).toEqual(["运行失败，请检查本机配置后重试。"]);

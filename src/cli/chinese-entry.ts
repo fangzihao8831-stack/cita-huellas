@@ -61,7 +61,8 @@ async function runStartMenu(
     ["2", "OPTIONS", "资料已填、准备申请"],
     ["3", "SLOT", "发现可选时间"],
     ["4", "VERIFICATION", "验证码前"],
-    ["5", "REVIEW", "最终提交前"],
+    ["5", "VERIFICATION_FILLED", "验证码已填，等待手动操作"],
+    ["6", "REVIEW", "最终提交前"],
   ] as const;
   dependencies.write("\n=== 运行到哪一步 ===");
   dependencies.write("1. 完成整个流程");
@@ -70,7 +71,7 @@ async function runStartMenu(
   }
   dependencies.write("0. 返回");
   while (true) {
-    const choice = (await dependencies.ask("请选择（0-5）：")).trim();
+    const choice = (await dependencies.ask("请选择（0-6）：")).trim();
     if (choice === "0") return;
     if (choice === "1") {
       await runStartScopeMenu(dependencies, {
@@ -85,7 +86,7 @@ async function runStartMenu(
       });
       return;
     }
-    dependencies.write("请输入 0 到 5。");
+    dependencies.write("请输入 0 到 6。");
   }
 }
 

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { parseRunUntilCheckpoint, type RunUntilCheckpoint } from "../src/adapters/run-until-policy.js";
 import {
   runApplicantAttempt,
+  type ApplicantAttemptRouting,
   type RunApplicantAttemptOptions,
 } from "../src/app/applicant-attempt.js";
 import { createLiveBatchReporter } from "../src/app/live-batch-reporter.js";
@@ -36,10 +37,13 @@ import {
 } from "../src/network/live-network-settings.js";
 import type { LiveNetworkRouteLease } from "../src/network/live-network-route-pool.js";
 import { ApplicantStatusStore } from "../src/security/applicant-status-store.js";
+import { ConfirmationSource } from "../src/domain/index.js";
 import {
   AppointmentStatusStore,
   createAppointmentStatusRecord,
   withAppointmentConfirmation,
+  withAppointmentResultUnknown,
+  withAttemptOutcome,
   withDiscordStatus,
   withPdfStatus,
   type AppointmentStatusRecord,
@@ -48,7 +52,7 @@ import { loadDiscordNotificationConfig } from "../src/notifications/discord-conf
 import { DiscordWebhookClient } from "../src/notifications/discord-webhook-client.js";
 import { DiscordRemoteStatus } from "../src/notifications/discord-remote-status.js";
 import { applicantCaseFingerprint } from "../src/security/applicant-case-fingerprint.js";
-import { nie } from "../src/security/spanishIds.js";
+import { nie, phone } from "../src/security/spanishIds.js";
 import {
   applicantTargets,
   readLocalApplicants,
@@ -66,6 +70,19 @@ interface BatchApplicantRecord {
   readonly targetCount: number;
   readonly targetEligibleAt: number[];
   readonly durableConfirmation: DurableConfirmationRuntimeState;
+  routing: ApplicantAttemptRouting;
+  readonly confirmationPending?: boolean;
+}
+
+export interface RestartSafeBatchWork {
+  readonly id: string;
+  readonly applicant: LocalApplicant;
+  readonly applicantFingerprint: string;
+  readonly appointmentStatus: AppointmentStatusRecord | null;
+  readonly documentNumber: string;
+  readonly routing: ApplicantAttemptRouting;
+  readonly confirmationPending: boolean;
+  readonly targetIndex: number;
 }
 
 export interface DurableConfirmationRuntimeState {
@@ -74,6 +91,12 @@ export interface DurableConfirmationRuntimeState {
 }
 
 export interface DurableConfirmationHandlers {
+  readonly onBeforeFinalSubmit: NonNullable<
+    RunApplicantAttemptOptions["onBeforeFinalSubmit"]
+  >;
+  readonly onAuthoritativeEmpty: NonNullable<
+    RunApplicantAttemptOptions["onAuthoritativeEmpty"]
+  >;
   readonly onWebsiteConfirmed: NonNullable<
     RunApplicantAttemptOptions["onWebsiteConfirmed"]
   >;
@@ -133,6 +156,126 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
   await main();
 }
 
+/** Loads durable appointment status before any batch work item is constructed. */
+export async function buildRestartSafeBatchWork(
+  applicants: readonly LocalApplicant[],
+  statusStore: Pick<AppointmentStatusStore, "load">,
+): Promise<RestartSafeBatchWork[]> {
+  const work: RestartSafeBatchWork[] = [];
+  for (const applicant of applicants) {
+    const applicantFingerprint = applicantCaseFingerprint(applicant);
+    const appointmentStatus = await statusStore.load(
+      applicant.id,
+      applicantFingerprint,
+    );
+    if (appointmentStatus?.appointment.state === "CONFIRMED") {
+      const stored = appointmentStatus.appointment.confirmation!;
+      if (appointmentStatus.pdf.status === "SAVED" && !applicant.enabled) continue;
+      work.push({
+        id: applicant.id,
+        applicant,
+        applicantFingerprint,
+        appointmentStatus,
+        documentNumber: stored.documentNumber,
+        routing: {
+          mode: "RECOVER_EXISTING",
+          locator: stored.locator,
+          confirmation: {
+            locator: stored.locator,
+            procedure: stored.procedure,
+            office: stored.office,
+            date: stored.date,
+            time: stored.time,
+            source: ConfirmationSource.RECOVERED_EXISTING,
+            confirmedAt: stored.confirmedAt,
+          },
+        },
+        confirmationPending: appointmentStatus.pdf.status === "SAVED",
+        targetIndex: targetIndexForProvince(applicant, stored.province),
+      });
+      continue;
+    }
+    if (appointmentStatus?.appointment.state === "RESULT_UNKNOWN") {
+      work.push({
+        id: applicant.id,
+        applicant,
+        applicantFingerprint,
+        appointmentStatus,
+        documentNumber: applicant.documentNumber,
+        routing: { mode: "RECONCILE_UNKNOWN" },
+        confirmationPending: false,
+        targetIndex: appointmentStatus.latestAttempt.province === null
+          ? 0
+          : targetIndexForProvince(applicant, appointmentStatus.latestAttempt.province),
+      });
+      continue;
+    }
+    if (!applicant.enabled) continue;
+    work.push({
+      id: applicant.id,
+      applicant,
+      applicantFingerprint,
+      appointmentStatus,
+      documentNumber: applicant.documentNumber,
+      routing: { mode: "CREATE_NEW" },
+      confirmationPending: false,
+      targetIndex: 0,
+    });
+  }
+  return work;
+}
+
+export function routeNextAttemptFailClosed(
+  state: DurableConfirmationRuntimeState,
+  current: ApplicantAttemptRouting,
+): ApplicantAttemptRouting {
+  return state.appointmentStatus?.appointment.state === "RESULT_UNKNOWN"
+    ? { mode: "RECONCILE_UNKNOWN" }
+    : current;
+}
+
+export function createActiveApplicantIdentity(
+  work: Pick<RestartSafeBatchWork, "documentNumber" | "applicant">,
+  generateNie: () => string = nie,
+  generatePhone: () => string = phone,
+): ActiveApplicantDocument {
+  return createActiveApplicantDocument(
+    work.documentNumber,
+    work.applicant.phone,
+    generateNie,
+    generatePhone,
+  );
+}
+
+export function preserveShadowBanOnRotationFailure(
+  activeIdentity: Pick<ActiveApplicantDocument, "recordAttemptOutcome">,
+  attempt: BatchAttemptResult,
+): BatchAttemptResult {
+  if (attempt.outcome !== "SHADOW_BAN") return attempt;
+  try {
+    activeIdentity.recordAttemptOutcome(attempt.outcome);
+    return attempt;
+  } catch {
+    return {
+      ...attempt,
+      haltApplicant: true,
+      shadowBanRotationFailed: true,
+    };
+  }
+}
+
+function targetIndexForProvince(
+  applicant: LocalApplicant,
+  province: string,
+): number {
+  const normalized = province.trim().toLocaleUpperCase("es");
+  const index = applicantTargets(applicant).findIndex((target) =>
+    target.province.trim().toLocaleUpperCase("es") === normalized
+  );
+  if (index < 0) throw new Error("DURABLE_APPOINTMENT_TARGET_NOT_FOUND");
+  return index;
+}
+
 async function runBatch(
   statusStore: ApplicantStatusStore,
   appointmentStatusStore: AppointmentStatusStore,
@@ -141,11 +284,17 @@ async function runBatch(
 ): Promise<void> {
   const caseLimit = parseStartCaseLimit(process.env.CITA_CASE_LIMIT);
   const source = await readLocalApplicants(sourcePath);
-  const enabled = limitStartCases(
-    source.applicants.filter(({ enabled: isEnabled }) => isEnabled),
+  const restartWork = await buildRestartSafeBatchWork(
+    source.applicants,
+    appointmentStatusStore,
+  );
+  const recoveryWork = restartWork.filter(({ routing }) => routing.mode !== "CREATE_NEW");
+  const createWork = limitStartCases(
+    restartWork.filter(({ routing }) => routing.mode === "CREATE_NEW"),
     caseLimit,
   );
-  if (enabled.length === 0) {
+  const selectedWork = [...recoveryWork, ...createWork];
+  if (selectedWork.length === 0) {
     writeBatchComplete({
       stopped: false,
       confirmedCount: 0,
@@ -171,27 +320,30 @@ async function runBatch(
     cooldownMs: settings.routeCooldownSeconds * 1_000,
   });
   const runPolicy = createRunUntilBatchPolicy(runUntil, settings.threads);
-  const applicants: BatchApplicantRecord[] = enabled.map((applicant) => {
+  const applicants: BatchApplicantRecord[] = selectedWork.map((work) => {
+    const { applicant } = work;
     const targets = applicantTargets(applicant);
     return {
       id: applicant.id,
       applicant,
-      applicantFingerprint: applicantCaseFingerprint(applicant),
-      activeDocument: createActiveApplicantDocument(applicant.documentNumber, nie),
+      applicantFingerprint: work.applicantFingerprint,
+      activeDocument: createActiveApplicantIdentity(work),
       targets,
-      targetIndex: 0,
+      targetIndex: work.targetIndex,
       targetCount: targets.length,
       targetEligibleAt: targets.map(() => 0),
       durableConfirmation: {
-        appointmentStatus: null,
+        appointmentStatus: work.appointmentStatus,
         persistenceFailed: false,
       },
+      routing: work.routing,
+      confirmationPending: work.confirmationPending,
     };
   });
   const discord = createDiscordRemoteStatus(localAppData);
   if (discord !== null) {
     try {
-      await discord.initialize(enabled.map((applicant) => ({
+      await discord.initialize(selectedWork.map(({ applicant }) => ({
         id: applicant.id,
         fullName: applicant.fullName,
         documentNumber: "已隐藏",
@@ -225,23 +377,27 @@ async function runBatch(
           signal,
           runUntil,
           settings,
+          statusStore,
           appointmentStatusStore,
           discord,
         );
-        applicant.activeDocument.recordAttemptOutcome(attempt.outcome);
-        if (attempt.outcome === "STOPPED_AT_CHECKPOINT") {
+        const rotatedAttempt = preserveShadowBanOnRotationFailure(
+          applicant.activeDocument,
+          attempt,
+        );
+        if (rotatedAttempt.outcome === "STOPPED_AT_CHECKPOINT") {
           abort.abort("run-until stop completed");
         }
         const now = Date.now();
         return advanceLiveTarget(
           applicant,
-          attempt,
+          rotatedAttempt,
           now,
           now + settings.cycleDelaySeconds * 1_000,
         );
       },
       disableApplicant: runPolicy.disableConfirmedApplicant
-        ? (applicant) => disableApplicantAfterDurablePdf(applicant, statusStore)
+        ? (applicant) => disableApplicantAfterDurableConfirmation(applicant, statusStore)
         : async () => undefined,
       event: (event) => {
         reporter.batchEvent(event);
@@ -254,6 +410,7 @@ async function runBatch(
               event.outcome,
               settings.cycleDelaySeconds * 1_000,
               event.shadowBanEvidence,
+              event.shadowBanRotationFailed === true,
             );
           } else if (event.type === "APPLICANT_DISABLE_FAILED") {
             void discord?.majorEvent(
@@ -290,6 +447,7 @@ async function runOne(
   signal: AbortSignal,
   runUntil: RunUntilCheckpoint | null,
   settings: LiveNetworkSettings,
+  applicantStatusStore: Pick<ApplicantStatusStore, "disable">,
   appointmentStatusStore: AppointmentStatusStore,
   discord?: DiscordRemoteStatus | null,
 ): Promise<BatchAttemptResult> {
@@ -299,8 +457,15 @@ async function runOne(
     applicantId: applicant.id,
     applicantFingerprint: applicant.applicantFingerprint,
     province: target.province,
+    route: routeLease.route.id,
+    authoritativeEmptyMayCreate:
+      applicant.activeDocument.current === applicant.applicant.documentNumber,
     state: applicant.durableConfirmation,
     statusStore: appointmentStatusStore,
+    disableApplicant: () => disableApplicantAfterDurableConfirmation(
+      applicant,
+      applicantStatusStore,
+    ),
     ...(discord === undefined || discord === null ? {} : { discord }),
   });
   try {
@@ -326,10 +491,17 @@ async function runOne(
           if (step !== null) void discord?.observeStep(applicant.id, step);
         },
         onWebsiteConfirmed: confirmationHandlers.onWebsiteConfirmed,
+        onBeforeFinalSubmit: confirmationHandlers.onBeforeFinalSubmit,
+        onAuthoritativeEmpty: confirmationHandlers.onAuthoritativeEmpty,
         onPdfPublished: confirmationHandlers.onPdfPublished,
         onPostConfirmationFailure: confirmationHandlers.onPostConfirmationFailure,
+        routing: applicant.routing,
         ...(runUntil === null ? {} : { runUntil }),
       },
+    );
+    applicant.routing = routeNextAttemptFailClosed(
+      applicant.durableConfirmation,
+      applicant.routing,
     );
     if (applicant.durableConfirmation.persistenceFailed) {
       throw new FatalBatchAttemptError("CONFIRMATION_STATUS_PERSIST_FAILED");
@@ -341,15 +513,15 @@ async function runOne(
   }
 }
 
-export async function disableApplicantAfterDurablePdf(
+export async function disableApplicantAfterDurableConfirmation(
   applicant: Pick<
     BatchApplicantRecord,
     "id" | "applicantFingerprint" | "durableConfirmation"
   >,
   statusStore: Pick<ApplicantStatusStore, "disable">,
 ): Promise<void> {
-  if (applicant.durableConfirmation.appointmentStatus?.pdf.status !== "SAVED") {
-    throw new Error("CONFIRMED_PDF_NOT_SAVED");
+  if (applicant.durableConfirmation.appointmentStatus?.appointment.state !== "CONFIRMED") {
+    throw new Error("CONFIRMATION_NOT_DURABLY_PERSISTED");
   }
   await statusStore.disable(applicant.id, applicant.applicantFingerprint);
 }
@@ -358,8 +530,13 @@ export function createDurableConfirmationHandlers(input: {
   readonly applicantId: string;
   readonly applicantFingerprint: string;
   readonly province: string;
+  readonly route?: string;
+  /** False when the final submit used a rotated document not present in source input. */
+  readonly authoritativeEmptyMayCreate?: boolean;
   readonly state: DurableConfirmationRuntimeState;
   readonly statusStore: Pick<AppointmentStatusStore, "save">;
+  /** Invoked only after the website confirmation record was persisted. */
+  readonly disableApplicant?: () => Promise<void>;
   readonly discord?: Pick<
     DiscordRemoteStatus,
     "markConfirmed" | "attachApplicantPdf" | "majorEvent"
@@ -384,9 +561,41 @@ export function createDurableConfirmationHandlers(input: {
   };
 
   return {
+    onBeforeFinalSubmit: async () => {
+      const updatedAt = now();
+      const base = input.state.appointmentStatus ?? createAppointmentStatusRecord({
+        applicantId: input.applicantId,
+        fingerprint: input.applicantFingerprint,
+        updatedAt,
+      });
+      const attempted = withAttemptOutcome(base, {
+        outcome: "SUBMIT_RESULT_UNKNOWN",
+        reason: input.authoritativeEmptyMayCreate === false
+          ? "ROTATED_DOCUMENT_RECONCILIATION_REQUIRED"
+          : "FINAL_SUBMIT_LATCHED",
+        province: input.province,
+        route: input.route ?? null,
+        updatedAt,
+      });
+      await persist(withAppointmentResultUnknown(attempted, updatedAt));
+    },
+    onAuthoritativeEmpty: async () => {
+      if (current().appointment.state !== "RESULT_UNKNOWN") {
+        throw new Error("AUTHORITATIVE_EMPTY_REQUIRES_RESULT_UNKNOWN");
+      }
+      if (current().latestAttempt.reason === "ROTATED_DOCUMENT_RECONCILIATION_REQUIRED") {
+        throw new Error("ROTATED_DOCUMENT_RECONCILIATION_REQUIRED");
+      }
+      const updatedAt = now();
+      await persist(createAppointmentStatusRecord({
+        applicantId: input.applicantId,
+        fingerprint: input.applicantFingerprint,
+        updatedAt,
+      }));
+    },
     onWebsiteConfirmed: async (confirmation, documentNumber) => {
       const confirmed = withAppointmentConfirmation(
-        createAppointmentStatusRecord({
+        input.state.appointmentStatus ?? createAppointmentStatusRecord({
           applicantId: input.applicantId,
           fingerprint: input.applicantFingerprint,
           updatedAt: confirmation.confirmedAt,
@@ -403,6 +612,7 @@ export function createDurableConfirmationHandlers(input: {
         },
       );
       await persist(confirmed);
+      await input.disableApplicant?.();
       if (input.discord === undefined) return;
       try {
         await input.discord.markConfirmed(
@@ -467,7 +677,7 @@ export function createDurableConfirmationHandlers(input: {
         },
       ).catch(() => undefined);
     },
-    canDisableApplicant: () => input.state.appointmentStatus?.pdf.status === "SAVED",
+    canDisableApplicant: () => input.state.appointmentStatus?.appointment.state === "CONFIRMED",
   };
 }
 

@@ -10,6 +10,7 @@ describe("start run-until policy", () => {
     "OPTIONS",
     "SLOT",
     "VERIFICATION",
+    "VERIFICATION_FILLED",
     "REVIEW",
   ])("accepts the supported stop point %s", (checkpoint) => {
     expect(parseRunUntilCheckpoint(checkpoint)).toBe(checkpoint);

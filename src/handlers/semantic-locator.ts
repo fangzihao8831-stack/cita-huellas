@@ -28,11 +28,25 @@ class AmbiguousControlError extends Error {
   }
 }
 
-async function visibleIndexes(locator: Locator): Promise<number[]> {
+/** Only retry browser races; semantic ambiguity needs explicit resolution. */
+export function isTransientControlResolutionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /execution context was destroyed|frame was detached|element is not attached/i
+    .test(error.message);
+}
+
+async function actionableIndexes(
+  locator: Locator,
+  requireEditable: boolean,
+): Promise<number[]> {
   const indexes: number[] = [];
   const count = await locator.count();
   for (let index = 0; index < count; index += 1) {
-    if (await locator.nth(index).isVisible()) indexes.push(index);
+    const candidate = locator.nth(index);
+    if (!(await candidate.isVisible())) continue;
+    if (!(await candidate.isEnabled())) continue;
+    if (requireEditable && !(await candidate.isEditable())) continue;
+    indexes.push(index);
   }
   return indexes;
 }
@@ -40,8 +54,9 @@ async function visibleIndexes(locator: Locator): Promise<number[]> {
 async function resolveCandidate(
   locator: Locator,
   strategy: string,
+  requireEditable: boolean,
 ): Promise<Locator | null> {
-  const indexes = await visibleIndexes(locator);
+  const indexes = await actionableIndexes(locator, requireEditable);
   if (indexes.length > 1) throw new AmbiguousControlError(strategy);
   return indexes.length === 1 ? locator.nth(indexes[0]!) : null;
 }
@@ -51,11 +66,13 @@ export async function findSemanticControl(
   page: Page,
   spec: SemanticControlSpec,
 ): Promise<Locator | null> {
+  const requireEditable = spec.role === "textbox" || spec.role === "combobox";
   if (spec.role) {
     for (const roleName of spec.roleNames ?? []) {
       const found = await resolveCandidate(
         page.getByRole(spec.role, { name: roleName, exact: true }),
         `role:${spec.role}:${roleName}`,
+        requireEditable,
       );
       if (found) return found;
     }
@@ -63,6 +80,7 @@ export async function findSemanticControl(
       const found = await resolveCandidate(
         page.getByRole(spec.role),
         `role:${spec.role}`,
+        requireEditable,
       );
       if (found) return found;
     }
@@ -70,24 +88,27 @@ export async function findSemanticControl(
 
   for (const label of spec.labels ?? []) {
     const found = await resolveCandidate(
-      page.getByLabel(label, { exact: true }),
-      `label:${label}`,
+        page.getByLabel(label, { exact: true }),
+        `label:${label}`,
+        requireEditable,
     );
     if (found) return found;
   }
 
   for (const name of spec.names ?? []) {
     const found = await resolveCandidate(
-      page.locator(`[name=${JSON.stringify(name)}]`),
-      `name:${name}`,
+        page.locator(`[name=${JSON.stringify(name)}]`),
+        `name:${name}`,
+        requireEditable,
     );
     if (found) return found;
   }
 
   for (const id of spec.ids ?? []) {
     const found = await resolveCandidate(
-      page.locator(`[id=${JSON.stringify(id)}]`),
-      `id:${id}`,
+        page.locator(`[id=${JSON.stringify(id)}]`),
+        `id:${id}`,
+        requireEditable,
     );
     if (found) return found;
   }
@@ -102,6 +123,8 @@ export async function findSemanticControl(
   for (let index = 0; index < (await candidates.count()); index += 1) {
     const candidate = candidates.nth(index);
     if (!(await candidate.isVisible())) continue;
+    if (!(await candidate.isEnabled())) continue;
+    if (requireEditable && !(await candidate.isEditable())) continue;
     const raw =
       (await candidate.getAttribute("value")) ?? (await candidate.textContent()) ?? "";
     const normalized = normalizeText(raw);

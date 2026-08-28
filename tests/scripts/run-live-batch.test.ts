@@ -1,10 +1,26 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  buildRestartSafeBatchWork,
+  createActiveApplicantIdentity,
   createDurableConfirmationHandlers,
-  disableApplicantAfterDurablePdf,
+  disableApplicantAfterDurableConfirmation,
+  preserveShadowBanOnRotationFailure,
+  routeNextAttemptFailClosed,
   type DurableConfirmationRuntimeState,
 } from "../../scripts/run-live-batch.js";
+import {
+  AppointmentStatusStore,
+  createAppointmentStatusRecord,
+  withAppointmentConfirmation,
+  withAppointmentResultUnknown,
+  withPdfStatus,
+} from "../../src/booking/appointment-status-store.js";
+import { applicantCaseFingerprint } from "../../src/security/applicant-case-fingerprint.js";
+import type { LocalApplicant } from "../../src/security/local-applicant-source.js";
 
 const fingerprint = `sha256:${"a".repeat(64)}`;
 const confirmation = {
@@ -21,7 +37,241 @@ function runtimeState(): DurableConfirmationRuntimeState {
   return { appointmentStatus: null, persistenceFailed: false };
 }
 
+describe("live batch active identity wiring", () => {
+  it("creates an active attempt identity that rotates both NIE and phone without changing source applicant data", () => {
+    const applicant = localApplicant("identity", "X1234567L", true);
+    const active = createActiveApplicantIdentity(
+      { documentNumber: applicant.documentNumber, applicant } as never,
+      () => "Y7654321G",
+      () => "712345678",
+    );
+
+    active.recordAttemptOutcome("SHADOW_BAN");
+
+    expect(active.forAttempt(applicant)).toMatchObject({
+      documentNumber: "Y7654321G",
+      phone: "712345678",
+    });
+    expect(applicant).toMatchObject({
+      documentNumber: "X1234567L",
+      phone: "+34123456789",
+    });
+  });
+
+  it("preserves shadow-ban evidence and halts retries when atomic identity rotation fails", () => {
+    const applicant = localApplicant("identity-failure", "X1234567L", true);
+    const active = createActiveApplicantIdentity(
+      { documentNumber: applicant.documentNumber, applicant } as never,
+      () => "Y7654321G",
+      () => { throw new Error("phone unavailable"); },
+    );
+    const attempt = {
+      outcome: "SHADOW_BAN" as const,
+      shadowBanEvidence: {
+        operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
+        occurredAt: "26/08/2026 22:19:17",
+      },
+    };
+
+    expect(preserveShadowBanOnRotationFailure(active, attempt)).toEqual({
+      ...attempt,
+      haltApplicant: true,
+      shadowBanRotationFailed: true,
+    });
+    expect(active.forAttempt(applicant)).toEqual(applicant);
+  });
+});
+
 describe("durable confirmation handlers", () => {
+  it("schedules PDF-pending and PDF-failed recovery from durable status even after the applicant is disabled", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "restart-safe-work-"));
+    const store = new AppointmentStatusStore(directory);
+    const confirmedApplicant = {
+      ...localApplicant("confirmed", "X1111111A", false),
+      targets: [
+        { province: "MADRID", offices: ["OFICINA A"] },
+        { province: "BARCELONA", offices: ["OFICINA B"] },
+      ],
+    };
+    const failedApplicant = localApplicant("failed", "X2222222B", false);
+    const savedApplicant = localApplicant("saved", "X5555555E", false);
+    const unknownApplicant = localApplicant("unknown", "X3333333C", true);
+    const freshApplicant = localApplicant("fresh", "X4444444D", true);
+    try {
+      const confirmedFingerprint = applicantFingerprint(confirmedApplicant);
+      const failedFingerprint = applicantFingerprint(failedApplicant);
+      const savedFingerprint = applicantFingerprint(savedApplicant);
+      const unknownFingerprint = applicantFingerprint(unknownApplicant);
+      const confirmed = withAppointmentConfirmation(
+        createAppointmentStatusRecord({
+          applicantId: confirmedApplicant.id,
+          fingerprint: confirmedFingerprint,
+          updatedAt: "2026-08-27T12:00:00.000Z",
+        }),
+        storedConfirmation("LOC-CONFIRMED", "Y7654321Z", "BARCELONA"),
+      );
+      const failed = withPdfStatus(withAppointmentConfirmation(
+        createAppointmentStatusRecord({
+          applicantId: failedApplicant.id,
+          fingerprint: failedFingerprint,
+          updatedAt: "2026-08-27T12:00:00.000Z",
+        }),
+        storedConfirmation("LOC-FAILED", "Y1111111Q"),
+      ), {
+        status: "FAILED",
+        evidence: null,
+        failureReason: "PDF_EXPORT_FAILED",
+        updatedAt: "2026-08-27T12:05:00.000Z",
+      });
+      const saved = withPdfStatus(withAppointmentConfirmation(
+        createAppointmentStatusRecord({
+          applicantId: savedApplicant.id,
+          fingerprint: savedFingerprint,
+          updatedAt: "2026-08-27T12:00:00.000Z",
+        }),
+        storedConfirmation("LOC-SAVED", "Y2222222R"),
+      ), {
+        status: "SAVED",
+        evidence: {
+          uri: "file:///C:/receipts/saved.pdf",
+          sha256: `sha256:${"b".repeat(64)}`,
+          byteLength: 321,
+        },
+        failureReason: null,
+        updatedAt: "2026-08-27T12:05:00.000Z",
+      });
+      const unknown = withAppointmentResultUnknown(createAppointmentStatusRecord({
+        applicantId: unknownApplicant.id,
+        fingerprint: unknownFingerprint,
+        updatedAt: "2026-08-27T12:00:00.000Z",
+      }), "2026-08-27T12:03:00.000Z");
+      await Promise.all([store.save(confirmed), store.save(failed), store.save(saved), store.save(unknown)]);
+
+      const work = await buildRestartSafeBatchWork(
+        [confirmedApplicant, failedApplicant, savedApplicant, unknownApplicant, freshApplicant],
+        store,
+      );
+
+      expect(work.map(({ id, routing, confirmationPending }) => ({
+        id,
+        mode: routing.mode,
+        confirmationPending,
+      }))).toEqual([
+        { id: "confirmed", mode: "RECOVER_EXISTING", confirmationPending: false },
+        { id: "failed", mode: "RECOVER_EXISTING", confirmationPending: false },
+        { id: "unknown", mode: "RECONCILE_UNKNOWN", confirmationPending: false },
+        { id: "fresh", mode: "CREATE_NEW", confirmationPending: false },
+      ]);
+      expect(work[0]).toMatchObject({
+        documentNumber: "Y7654321Z",
+        targetIndex: 1,
+        routing: { mode: "RECOVER_EXISTING", locator: "LOC-CONFIRMED" },
+      });
+      expect(work[1]).toMatchObject({ documentNumber: "Y1111111Q" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("persists the RESULT_UNKNOWN front-door latch in the real store before submit", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "submit-latch-"));
+    const store = new AppointmentStatusStore(directory);
+    const state = runtimeState();
+    try {
+      const handlers = createDurableConfirmationHandlers({
+        applicantId: "applicant-a",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        route: "DIRECT",
+        state,
+        statusStore: store,
+        clock: () => new Date("2026-08-27T12:01:00.000Z"),
+      });
+
+      await handlers.onBeforeFinalSubmit();
+
+      await expect(store.load("applicant-a", fingerprint)).resolves.toMatchObject({
+        appointment: { state: "RESULT_UNKNOWN", confirmation: null },
+        latestAttempt: {
+          outcome: "SUBMIT_RESULT_UNKNOWN",
+          province: "MADRID",
+          route: "DIRECT",
+        },
+      });
+      expect(state.appointmentStatus).toMatchObject({
+        appointment: { state: "RESULT_UNKNOWN" },
+      });
+      expect(routeNextAttemptFailClosed(state, { mode: "CREATE_NEW" })).toEqual({
+        mode: "RECONCILE_UNKNOWN",
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("clears RESULT_UNKNOWN only through the authoritative-empty transition", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "authoritative-empty-"));
+    const store = new AppointmentStatusStore(directory);
+    const initial = withAppointmentResultUnknown(createAppointmentStatusRecord({
+      applicantId: "applicant-a",
+      fingerprint,
+      updatedAt: "2026-08-27T12:00:00.000Z",
+    }), "2026-08-27T12:01:00.000Z");
+    await store.save(initial);
+    const state: DurableConfirmationRuntimeState = {
+      appointmentStatus: await store.load("applicant-a", fingerprint),
+      persistenceFailed: false,
+    };
+    try {
+      const handlers = createDurableConfirmationHandlers({
+        applicantId: "applicant-a",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state,
+        statusStore: store,
+        clock: () => new Date("2026-08-27T12:02:00.000Z"),
+      });
+
+      await handlers.onAuthoritativeEmpty();
+
+      await expect(store.load("applicant-a", fingerprint)).resolves.toMatchObject({
+        appointment: { state: "NONE", confirmation: null },
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a rotated-document crash fail-closed when the original document looks empty", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rotated-submit-latch-"));
+    const store = new AppointmentStatusStore(directory);
+    const state = runtimeState();
+    try {
+      const handlers = createDurableConfirmationHandlers({
+        applicantId: "applicant-a",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        route: "DIRECT",
+        authoritativeEmptyMayCreate: false,
+        state,
+        statusStore: store,
+        clock: () => new Date("2026-08-27T12:01:00.000Z"),
+      });
+
+      await handlers.onBeforeFinalSubmit();
+      await expect(handlers.onAuthoritativeEmpty()).rejects.toThrow(
+        "ROTATED_DOCUMENT_RECONCILIATION_REQUIRED",
+      );
+
+      await expect(store.load("applicant-a", fingerprint)).resolves.toMatchObject({
+        latestAttempt: { reason: "ROTATED_DOCUMENT_RECONCILIATION_REQUIRED" },
+        appointment: { state: "RESULT_UNKNOWN" },
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("stores the full confirmation and rotated document before Discord without sending the document", async () => {
     const order: string[] = [];
     const saved: unknown[] = [];
@@ -63,33 +313,42 @@ describe("durable confirmation handlers", () => {
     expect(state.appointmentStatus).toMatchObject({ discord: { status: "SENT" } });
   });
 
-  it("keeps the applicant enabled when PDF publication fails", async () => {
+  it("disables the applicant immediately after confirmation persistence even when PDF publication fails", async () => {
     const state = runtimeState();
+    const disable = vi.fn(async () => {
+      expect(state.appointmentStatus).toMatchObject({
+        appointment: { state: "CONFIRMED" },
+        pdf: { status: "PENDING" },
+      });
+    });
     const handlers = createDurableConfirmationHandlers({
       applicantId: "applicant-a",
       applicantFingerprint: fingerprint,
       province: "MADRID",
       state,
       statusStore: { save: vi.fn(async () => undefined) },
+      disableApplicant: disable,
       clock: () => new Date("2026-08-27T12:01:00.000Z"),
     });
     await handlers.onWebsiteConfirmed(confirmation, "Y1234567X");
+    expect(disable).toHaveBeenCalledOnce();
 
     await handlers.onPostConfirmationFailure("PDF_EXPORT_FAILED");
 
     expect(state.appointmentStatus).toMatchObject({ pdf: { status: "FAILED" } });
-    expect(handlers.canDisableApplicant()).toBe(false);
-    const disable = vi.fn(async () => undefined);
-    await expect(disableApplicantAfterDurablePdf({
+    expect(handlers.canDisableApplicant()).toBe(true);
+    const reDisable = vi.fn(async () => undefined);
+    await expect(disableApplicantAfterDurableConfirmation({
       id: "applicant-a",
       applicantFingerprint: fingerprint,
       durableConfirmation: state,
-    }, { disable })).rejects.toThrow("CONFIRMED_PDF_NOT_SAVED");
-    expect(disable).not.toHaveBeenCalled();
+    }, { disable: reDisable })).resolves.toBeUndefined();
+    expect(reDisable).toHaveBeenCalledOnce();
   });
 
-  it("allows disabling after PDF success even when Discord attachment fails", async () => {
+  it("keeps the applicant disabled when PDF succeeds but Discord attachment fails", async () => {
     const state = runtimeState();
+    const disable = vi.fn(async () => undefined);
     const handlers = createDurableConfirmationHandlers({
       applicantId: "applicant-a",
       applicantFingerprint: fingerprint,
@@ -102,8 +361,10 @@ describe("durable confirmation handlers", () => {
         majorEvent: vi.fn(async () => undefined),
       } as never,
       clock: () => new Date("2026-08-27T12:01:00.000Z"),
+      disableApplicant: disable,
     });
     await handlers.onWebsiteConfirmed(confirmation, "Y1234567X");
+    expect(disable).toHaveBeenCalledOnce();
 
     await expect(handlers.onPdfPublished({
       uri: "file:///C:/output/pdf/receipt.pdf",
@@ -117,13 +378,7 @@ describe("durable confirmation handlers", () => {
       discord: { status: "FAILED" },
     });
     expect(handlers.canDisableApplicant()).toBe(true);
-    const disable = vi.fn(async () => undefined);
-    await expect(disableApplicantAfterDurablePdf({
-      id: "applicant-a",
-      applicantFingerprint: fingerprint,
-      durableConfirmation: state,
-    }, { disable })).resolves.toBeUndefined();
-    expect(disable).toHaveBeenCalledWith("applicant-a", fingerprint);
+    expect(disable).toHaveBeenCalledOnce();
   });
 
   it("flags durable persistence failure for action-required handling", async () => {
@@ -143,3 +398,43 @@ describe("durable confirmation handlers", () => {
     expect(handlers.canDisableApplicant()).toBe(false);
   });
 });
+
+function localApplicant(
+  id: string,
+  documentNumber: string,
+  enabled: boolean,
+): LocalApplicant {
+  return {
+    id,
+    enabled,
+    fullName: `Applicant ${id}`,
+    documentType: "NIE",
+    documentNumber,
+    email: `${id}@example.test`,
+    phone: "+34123456789",
+    nationality: "ESPAÑA",
+    province: "MADRID",
+    procedure: "toma_huellas",
+  };
+}
+
+function applicantFingerprint(applicant: LocalApplicant): string {
+  return applicantCaseFingerprint(applicant);
+}
+
+function storedConfirmation(
+  locator: string,
+  documentNumber: string,
+  province = "MADRID",
+) {
+  return {
+    locator,
+    date: "2026-08-28",
+    time: "10:30",
+    office: "OFICINA A",
+    procedure: "TOMA DE HUELLAS",
+    province,
+    confirmedAt: "2026-08-27T12:00:00.000Z",
+    documentNumber,
+  };
+}

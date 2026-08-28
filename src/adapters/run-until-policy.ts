@@ -2,6 +2,7 @@ export const RUN_UNTIL_CHECKPOINTS = [
   "OPTIONS",
   "SLOT",
   "VERIFICATION",
+  "VERIFICATION_FILLED",
   "REVIEW",
 ] as const;
 

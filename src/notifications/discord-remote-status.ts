@@ -4,6 +4,9 @@ import { basename, dirname, extname, isAbsolute, relative, resolve } from "node:
 import { setTimeout as delay } from "node:timers/promises";
 
 const persistenceOperations = new Map<string, Promise<void>>();
+const MAX_PENDING_EVENTS = 10_000;
+const RESERVED_PENDING_OVERFLOW_SLOT = 1;
+const MAX_ACTIVE_BATCH_SENT_KEYS = 100_000;
 
 export interface DiscordStatusTransport {
   createJson(url: string, payload: Record<string, unknown>): Promise<{ id: string }>;
@@ -14,7 +17,7 @@ export interface DiscordStatusTransport {
 
 export type RemoteAttemptOutcome =
   | "CONFIRMED" | "NO_SLOTS" | "PROXY_NO_RESPONSE" | "PAGE_REJECTED"
-  | "NIE_SHADOW_BANNED"
+  | "SHADOW_BAN"
   | "RATE_LIMITED" | "TARGET_TIMEOUT" | "ACTION_REQUIRED" | "OTHER_FAILURE"
   | "PROFILE_IN_USE" | "EXISTING_APPOINTMENT" | "STOPPED_AT_CHECKPOINT";
 
@@ -44,6 +47,7 @@ interface ApplicantStatus extends ApplicantIdentity {
   confirmed: boolean;
   anomalyStreak: number;
   anomalyAlerted: boolean;
+  deliveryOverflow?: number;
   pdfAttached?: boolean;
   pendingPdf?: { relativePath: string; fileName: string; sha256: string; byteLength: number };
 }
@@ -86,7 +90,7 @@ export class DiscordRemoteStatus {
   readonly #pdfRoot: string;
   readonly #transport: DiscordStatusTransport;
   readonly #clock: () => Date;
-  readonly #nieReplacementCounts = new Map<string, number>();
+  readonly #identityRotationCounts = new Map<string, number>();
   #state: PersistedState | null = null;
   #operation: Promise<void> = Promise.resolve();
 
@@ -145,7 +149,7 @@ export class DiscordRemoteStatus {
         ...(prior?.batchMessageId === undefined ? {} : { batchMessageId: prior.batchMessageId }),
         applicants: statuses,
         pending: prior?.pending ?? [],
-        sentKeys: prior?.sentKeys ?? [],
+        sentKeys: resume ? prior?.sentKeys ?? [] : [],
       };
       await this.#persist();
     });
@@ -197,6 +201,7 @@ export class DiscordRemoteStatus {
     outcome: RemoteAttemptOutcome,
     retryAfterMs?: number,
     shadowBanEvidence?: { readonly operationCode: string; readonly occurredAt: string },
+    shadowBanRotationFailed = false,
   ): Promise<void> {
     let alert = false;
     let recovered = false;
@@ -208,17 +213,27 @@ export class DiscordRemoteStatus {
         ? null
         : new Date(this.#clock().getTime() + retryAfterMs).toISOString();
       if (outcome === "NO_SLOTS") item.noSlots += 1;
-      else if (outcome === "NIE_SHADOW_BANNED") {
-        this.#nieReplacementCounts.set(
-          applicantId,
-          (this.#nieReplacementCounts.get(applicantId) ?? 0) + 1,
-        );
+      else if (outcome === "SHADOW_BAN") {
         item.pageFailures += 1;
-        item.status = "自动恢复中";
-        item.currentStep = "NIE 已自动更换，等待下一次尝试";
-        item.needsAction = false;
-        if (shadowBanEvidence !== undefined) {
-          item.latestResult = `NIE Shadow Ban｜Cod. Oper. ${shadowBanEvidence.operationCode}｜${shadowBanEvidence.occurredAt}`;
+        if (shadowBanRotationFailed) {
+          item.status = "需要人工处理";
+          item.currentStep = "身份轮换失败，已停止重试";
+          item.needsAction = true;
+          item.nextAttemptAt = null;
+          if (shadowBanEvidence !== undefined) {
+            item.latestResult = boundedLatestResult(`Shadow Ban｜Cod. Oper. ${shadowBanEvidence.operationCode}｜身份轮换失败`);
+          }
+        } else {
+          this.#identityRotationCounts.set(
+            applicantId,
+            (this.#identityRotationCounts.get(applicantId) ?? 0) + 1,
+          );
+          item.status = "自动恢复中";
+          item.currentStep = "身份已自动轮换，等待下一次尝试";
+          item.needsAction = false;
+          if (shadowBanEvidence !== undefined) {
+            item.latestResult = boundedLatestResult(`Shadow Ban｜Cod. Oper. ${shadowBanEvidence.operationCode}｜${shadowBanEvidence.occurredAt}`);
+          }
         }
       }
       else if (["PROXY_NO_RESPONSE", "RATE_LIMITED", "TARGET_TIMEOUT", "PROFILE_IN_USE"].includes(outcome)) {
@@ -238,7 +253,10 @@ export class DiscordRemoteStatus {
         item.furthestStep = "网站已确认";
       } else item.status = "正常运行";
       const anomaly = ["PROXY_NO_RESPONSE", "RATE_LIMITED", "TARGET_TIMEOUT", "PAGE_REJECTED", "ACTION_REQUIRED", "OTHER_FAILURE"].includes(outcome);
-      if (anomaly) {
+      if (outcome === "SHADOW_BAN" && shadowBanRotationFailed) {
+        item.anomalyStreak = 0;
+        item.anomalyAlerted = false;
+      } else if (anomaly) {
         item.anomalyStreak = (item.anomalyStreak ?? 0) + 1;
         if (item.anomalyStreak >= 3 && !item.anomalyAlerted) {
           item.anomalyAlerted = true;
@@ -249,7 +267,11 @@ export class DiscordRemoteStatus {
         item.anomalyStreak = 0;
         item.anomalyAlerted = false;
       }
+    }, (item) => {
+      this.#queueAttemptOutcome(item, outcome, shadowBanEvidence, shadowBanRotationFailed);
+      return Promise.resolve();
     }).then(async () => {
+      await this.#flushPending();
       if (alert) {
         await this.majorEvent(applicantId, "CONSECUTIVE_ANOMALY", "连续异常达到3次，程序仍会自动恢复并继续尝试。", {
           needsAction: false,
@@ -376,6 +398,56 @@ export class DiscordRemoteStatus {
     });
   }
 
+  #queueAttemptOutcome(
+    applicant: ApplicantStatus,
+    outcome: RemoteAttemptOutcome,
+    shadowBanEvidence: { readonly operationCode: string; readonly occurredAt: string } | undefined,
+    shadowBanRotationFailed: boolean,
+  ): void {
+    if (this.#state === null) return;
+    const evidenceKey = outcome === "SHADOW_BAN" && shadowBanEvidence !== undefined
+      ? `:${safeEventKeyPart(shadowBanEvidence.operationCode)}`
+      : "";
+    const key = `attempt:${outcome}:${applicant.id}${evidenceKey}`;
+    if (this.#state.sentKeys.includes(key) || this.#state.pending.some((item) => item.key === key)) return;
+    if (this.#state.sentKeys.length >= MAX_ACTIVE_BATCH_SENT_KEYS) {
+      this.#markDedupeCapacity(applicant);
+      return;
+    }
+    const details = attemptOutcomeMessage(outcome, shadowBanEvidence, shadowBanRotationFailed);
+    const needsAction = outcome === "ACTION_REQUIRED" || shadowBanRotationFailed;
+    if (this.#state.pending.length >= MAX_PENDING_EVENTS - RESERVED_PENDING_OVERFLOW_SLOT) {
+      const overflowKey = `attempt-overflow:${this.#state.batchStartedAt}:${applicant.id}`;
+      const existing = this.#state.pending.find((item) => item.key === overflowKey);
+      const count = (applicant.deliveryOverflow ?? 0) + 1;
+      applicant.deliveryOverflow = count;
+      applicant.latestResult = boundedLatestResult(`${applicant.latestResult}｜Discord 通知队列已满，${count} 条结果已合并`);
+      const overflowPayload = safeEventPayload(
+        "ATTEMPT_DELIVERY_OVERFLOW",
+        applicant,
+        `${count} 项尝试结果已合并到状态卡；请检查状态卡中的最近结果和累计分布。`,
+        "需要操作",
+        overflowKey,
+      );
+      if (existing !== undefined) existing.payload = overflowPayload;
+      else if (this.#state.pending.length < MAX_PENDING_EVENTS) {
+        this.#state.pending.push({
+          key: overflowKey,
+          applicantId: applicant.id,
+          booked: false,
+          payload: overflowPayload,
+        });
+      }
+      return;
+    }
+    this.#state.pending.push({
+      key,
+      applicantId: applicant.id,
+      booked: false,
+      payload: safeEventPayload("ATTEMPT_FINISHED", applicant, details, needsAction ? "需要操作" : "无需操作", key),
+    });
+  }
+
   async #backgroundFlush(): Promise<void> {
     await this.#serialize(async () => {
       await this.#flushCards();
@@ -383,11 +455,16 @@ export class DiscordRemoteStatus {
     }).catch(() => undefined);
   }
 
-  async #update(applicantId: string, change: (item: ApplicantStatus) => void): Promise<void> {
+  async #update(
+    applicantId: string,
+    change: (item: ApplicantStatus) => void,
+    beforeTransport?: (item: ApplicantStatus) => Promise<void>,
+  ): Promise<void> {
     return this.#serialize(async () => {
       const item = this.#state?.applicants[applicantId];
       if (item === undefined) return;
       change(item);
+      await beforeTransport?.(item);
       await this.#persist();
       await this.#upsertApplicant(item);
       await this.#upsertBatch();
@@ -405,7 +482,7 @@ export class DiscordRemoteStatus {
     const payload = applicantPayload(
       item,
       this.#clock(),
-      this.#nieReplacementCounts.get(item.id) ?? 0,
+      this.#identityRotationCounts.get(item.id) ?? 0,
     );
     if (item.messageId === undefined) {
       try { item.messageId = (await this.#transport.createJson(this.#webhookUrl, payload)).id; } catch { return; }
@@ -455,7 +532,7 @@ export class DiscordRemoteStatus {
           ...applicantPayload(
             item,
             this.#clock(),
-            this.#nieReplacementCounts.get(item.id) ?? 0,
+            this.#identityRotationCounts.get(item.id) ?? 0,
           ),
           attachments: [{ id: 0, filename: item.pendingPdf.fileName, description: "预约回执 PDF" }],
         },
@@ -474,13 +551,27 @@ export class DiscordRemoteStatus {
   async #flushPending(): Promise<void> {
     if (this.#state === null) return;
     for (const item of [...this.#state.pending]) {
+      if (this.#state.sentKeys.length >= MAX_ACTIVE_BATCH_SENT_KEYS) {
+        const applicant = item.applicantId === null
+          ? undefined
+          : this.#state.applicants[item.applicantId];
+        if (applicant !== undefined) this.#markDedupeCapacity(applicant);
+        await this.#persist();
+        return;
+      }
       try {
         await this.#transport.postJson(this.#webhookUrl, item.payload);
       } catch { continue; }
       this.#state.pending = this.#state.pending.filter(({ key }) => key !== item.key);
-      this.#state.sentKeys = [...this.#state.sentKeys, item.key].slice(-2_000);
+      this.#state.sentKeys = [...this.#state.sentKeys, item.key];
       await this.#persist();
     }
+  }
+
+  #markDedupeCapacity(applicant: ApplicantStatus): void {
+    applicant.needsAction = true;
+    applicant.status = "需要人工处理";
+    applicant.latestResult = "Discord 去重记录已达到本批次上限，需要人工检查通知状态";
   }
 
   #serialize(operation: () => Promise<void>): Promise<void> {
@@ -551,7 +642,7 @@ async function renameWithWindowsRetry(source: string, destination: string): Prom
 function applicantPayload(
   item: ApplicantStatus,
   now: Date,
-  nieReplacementCount: number,
+  identityRotationCount: number,
 ): Record<string, unknown> {
   const recentCounts = counts(item.recent);
   return { embeds: [{ title: `${item.fullName} · ${item.documentNumber}`, color: item.needsAction ? 0xe74c3c : item.confirmed ? 0x2ecc71 : 0x3498db, fields: [
@@ -560,7 +651,8 @@ function applicantPayload(
     field("开始时间 / 运行时长", `${time(item.startedAt)} / ${duration(new Date(item.startedAt), now)}`, false),
     field("最后心跳", time(item.lastHeartbeat), true), field("下次尝试", item.nextAttemptAt === null ? "等待调度" : time(item.nextAttemptAt), true),
     field("总尝试", String(item.attempts), true),
-    ...(nieReplacementCount === 0 ? [] : [field("NIE 更换次数", String(nieReplacementCount), true)]),
+    ...(identityRotationCount === 0 ? [] : [field("身份轮换次数", String(identityRotationCount), true)]),
+    ...(item.deliveryOverflow === undefined ? [] : [field("Discord 通知合并", `${item.deliveryOverflow} 项`, true)]),
     field("累计分布", `无号 ${item.noSlots}｜临时失败 ${item.temporaryFailures}｜页面异常 ${item.pageFailures}｜明确拒绝 ${item.rejections}`, false),
     field("最近20次", recentCounts, false), field("最近结果", item.latestResult, true),
     field("最近推进", time(item.lastProgressAt), true),
@@ -581,11 +673,48 @@ function safeEventPayload(type: string, applicant: ApplicantStatus | undefined, 
   return { content: type === "CONFIRMED" ? "✅ 网站已明确确认预约" : "⚠️ 预约程序重要状态", embeds: [{ title: applicant === undefined ? "程序状态" : `${applicant.fullName} · ${applicant.documentNumber}`, description: message.slice(0, 1_500), fields: [field("是否需要操作", action, false)], footer: { text: `event:${(eventKey ?? type).slice(0, 128)}` } }], allowed_mentions: { parse: [] } };
 }
 
+function attemptOutcomeMessage(
+  outcome: RemoteAttemptOutcome,
+  shadowBanEvidence: { readonly operationCode: string; readonly occurredAt: string } | undefined,
+  shadowBanRotationFailed: boolean,
+): string {
+  if (outcome === "NO_SLOTS") return "本次尝试未发现可预约时段，程序会按调度继续检查。";
+  if (outcome === "SHADOW_BAN") {
+    const evidence = shadowBanEvidence === undefined
+      ? "检测到 Shadow Ban。"
+      : `检测到 Shadow Ban｜Cod. Oper. ${shadowBanEvidence.operationCode}｜${shadowBanEvidence.occurredAt}。`;
+    return shadowBanRotationFailed
+      ? `${evidence} 身份轮换失败，需要人工处理。`
+      : `${evidence} 身份已自动轮换，程序将继续尝试。`;
+  }
+  return ({
+    PROXY_NO_RESPONSE: "代理连接失败，关键网页资源未加载，程序将切换路线后重试。",
+    PAGE_REJECTED: "网站明确拒绝了本次请求，程序将按调度继续尝试。",
+    RATE_LIMITED: "网站触发限流，程序将等待后继续尝试。",
+    TARGET_TIMEOUT: "目标页面响应超时，程序将按调度继续尝试。",
+    ACTION_REQUIRED: "本次运行需要人工处理，请检查状态卡。",
+    OTHER_FAILURE: "本次运行发生页面异常，程序将按调度继续尝试。",
+    PROFILE_IN_USE: "浏览器档案正在使用中，程序将等待后继续尝试。",
+    STOPPED_AT_CHECKPOINT: "已按设置停止在检查点。",
+    CONFIRMED: "网站已确认预约。",
+    EXISTING_APPOINTMENT: "网站显示已有预约，请勿重复提交。",
+  } as Partial<Record<RemoteAttemptOutcome, string>>)[outcome] ?? "本次运行状态已更新。";
+}
+
+function safeEventKeyPart(value: string): string {
+  if (/^[A-Za-z0-9_.-]{1,128}$/.test(value)) return value;
+  return createHash("sha256").update(value).digest("hex").slice(0, 32);
+}
+
+function boundedLatestResult(value: string): string {
+  return value.length <= 2_048 ? value : value.slice(0, 2_047) + "…";
+}
+
 function field(name: string, value: string, inline: boolean): Record<string, unknown> { return { name, value: value || "—", inline }; }
 function time(value: string): string { const ms = Date.parse(value); return Number.isFinite(ms) ? `<t:${Math.floor(ms / 1000)}:F>` : "—"; }
 function duration(start: Date, end: Date): string { const minutes = Math.max(0, Math.floor((end.getTime() - start.getTime()) / 60_000)); return `${Math.floor(minutes / 60)}小时${minutes % 60}分`; }
 function counts(values: readonly string[]): string { if (values.length === 0) return "暂无"; const map = new Map<string, number>(); for (const value of values) map.set(outcomeLabel(value), (map.get(outcomeLabel(value)) ?? 0) + 1); return [...map].map(([key, value]) => `${key} ${value}`).join("｜"); }
-function outcomeLabel(value: string): string { return ({ NO_SLOTS: "无号", NIE_SHADOW_BANNED: "NIE Shadow Ban", PROXY_NO_RESPONSE: "代理临时失败", PAGE_REJECTED: "明确拒绝", RATE_LIMITED: "限流", TARGET_TIMEOUT: "页面超时", ACTION_REQUIRED: "需要处理", OTHER_FAILURE: "页面异常", CONFIRMED: "已确认", EXISTING_APPOINTMENT: "已有预约", STOPPED_AT_CHECKPOINT: "按设置停止", PROFILE_IN_USE: "档案使用中" } as Record<string, string>)[value] ?? "运行中"; }
+function outcomeLabel(value: string): string { return ({ NO_SLOTS: "无号", SHADOW_BAN: "Shadow Ban", PROXY_NO_RESPONSE: "代理临时失败", PAGE_REJECTED: "明确拒绝", RATE_LIMITED: "限流", TARGET_TIMEOUT: "页面超时", ACTION_REQUIRED: "需要处理", OTHER_FAILURE: "页面异常", CONFIRMED: "已确认", EXISTING_APPOINTMENT: "已有预约", STOPPED_AT_CHECKPOINT: "按设置停止", PROFILE_IN_USE: "档案使用中" } as Record<string, string>)[value] ?? "运行中"; }
 function httpStatus(error: unknown): number | undefined { return typeof error === "object" && error !== null && "status" in error && typeof (error as { status?: unknown }).status === "number" ? (error as { status: number }).status : undefined; }
 
 async function trustedPdfReference(
@@ -637,16 +766,17 @@ function validatePersistedState(value: unknown): asserts value is PersistedState
       if (!nonNegative(candidate[field])) throw new Error();
     }
     for (const field of ["needsAction", "confirmed", "anomalyAlerted"] as const) if (typeof candidate[field] !== "boolean") throw new Error();
+    if (candidate.deliveryOverflow !== undefined && !nonNegative(candidate.deliveryOverflow)) throw new Error();
     if (!Array.isArray(candidate.recent) || candidate.recent.length > 20 || candidate.recent.some((item) => !safeText(item, 128))) throw new Error();
     if (candidate.messageId !== undefined) validMessageId(candidate.messageId);
     if (candidate.pdfAttached !== undefined && typeof candidate.pdfAttached !== "boolean") throw new Error();
     if (candidate.pendingPdf !== undefined) validatePendingPdf(candidate.pendingPdf);
   }
-  if (!Array.isArray(value.pending) || value.pending.length > 10_000) throw new Error();
+  if (!Array.isArray(value.pending) || value.pending.length > MAX_PENDING_EVENTS) throw new Error();
   for (const item of value.pending) {
     if (!record(item) || !safeText(item.key, 512) || (item.applicantId !== null && !safeText(item.applicantId, 256)) || typeof item.booked !== "boolean" || !record(item.payload)) throw new Error();
   }
-  if (!Array.isArray(value.sentKeys) || value.sentKeys.length > 2_000 || value.sentKeys.some((item) => !safeText(item, 512))) throw new Error();
+  if (!Array.isArray(value.sentKeys) || value.sentKeys.length > MAX_ACTIVE_BATCH_SENT_KEYS || value.sentKeys.some((item) => !safeText(item, 512))) throw new Error();
 }
 
 function validatePendingPdf(value: unknown): void {

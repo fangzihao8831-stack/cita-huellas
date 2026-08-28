@@ -12,8 +12,9 @@ import {
   LiveAppointmentNavigator,
   LiveNavigationError,
   SanitizedErrorEvidenceCollector,
-  extractNieShadowBanEvidence,
-  readNieShadowBanEvidence,
+  extractShadowBanDetection,
+  extractShadowBanEvidence,
+  readShadowBanEvidence,
 } from "../../src/browser/live-appointment-navigation.js";
 import {
   AppointmentIntent,
@@ -35,42 +36,56 @@ import {
 
 let browser: Browser;
 
-describe("NIE shadow-ban evidence", () => {
-  it("extracts the operation code only from the Solicitar result URL", () => {
-    const body = `Información\nEn este momento no hay citas disponibles.\nEn breve, la Oficina pondrá a su disposición nuevas citas.\nCod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17`;
-    expect(extractNieShadowBanEvidence(
+describe("shadow-ban evidence", () => {
+  it("extracts visible operation evidence on trusted appointment result paths without requiring no-slots prose", () => {
+    const body = "Información\nCod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17";
+    expect(extractShadowBanEvidence(
       "https://icp.administracionelectronica.gob.es/icpplus/acCitar",
       body,
     )).toEqual({
       operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
       occurredAt: "26/08/2026 22:19:17",
     });
-    expect(extractNieShadowBanEvidence(
-      "https://icp.administracionelectronica.gob.es/icpplus/index.html",
-      body,
-    )).toBeNull();
+    for (const path of ["/icpplus/acOfertarCita", "/icpplustieb/acVerFormulario", "/icpco/acCitar"]) {
+      expect(extractShadowBanEvidence(`https://icp.administracionelectronica.gob.es${path}`, body)).toEqual({
+        operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
+        occurredAt: "26/08/2026 22:19:17",
+      });
+    }
   });
 
-  it("rejects ordinary no-slots and malformed operation timestamps", () => {
+  it("rejects untrusted paths, hosts, and malformed operation timestamps", () => {
     const url = "https://icp.administracionelectronica.gob.es/icpplus/acCitar";
-    expect(extractNieShadowBanEvidence(
+    expect(extractShadowBanEvidence(
       url,
-      "En este momento no hay citas disponibles.",
+      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 31/02/2026 22:19:17",
     )).toBeNull();
-    expect(extractNieShadowBanEvidence(
+    expect(extractShadowBanEvidence(
       url,
-      "En este momento no hay citas disponibles. En breve, la Oficina pondrá a su disposición nuevas citas. Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 31/02/2026 22:19:17",
+      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:1799",
     )).toBeNull();
-    expect(extractNieShadowBanEvidence(
+    expect(extractShadowBanEvidence(
       url,
-      "En este momento no hay citas disponibles. En breve, la Oficina pondrá a su disposición nuevas citas. Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:1799",
+      "Cod. Oper.: ABCDEF0123456789ABCDEF0123456789 26/08/2026 22:19:17",
+    )).toBeNull();
+    expect(extractShadowBanEvidence(
+      "https://icp.administracionelectronica.gob.es/icpplus/index.html",
+      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17",
+    )).toBeNull();
+    expect(extractShadowBanEvidence(
+      "https://icp.administracionelectronica.gob.es.evil.test/icpplus/acCitar",
+      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17",
+    )).toBeNull();
+    expect(extractShadowBanEvidence(
+      "https://icp.administracionelectronica.gob.es:444/icpplus/acCitar",
+      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17",
     )).toBeNull();
   });
 
   it("falls back to a direct DOM read when the layout-dependent body read times out", async () => {
     const body = `Información\nEn este momento no hay citas disponibles.\nEn breve, la Oficina pondrá a su disposición nuevas citas.\nCod. Oper.: CD3BE8ED3E06585203A73CEC68A50819mol1 27/08/2026 11:19:36`;
 
-    await expect(readNieShadowBanEvidence(
+    await expect(readShadowBanEvidence(
       "https://icp.administracionelectronica.gob.es/icpplus/acCitar",
       [
         async () => { throw new Error("innerText timed out"); },
@@ -80,6 +95,23 @@ describe("NIE shadow-ban evidence", () => {
       operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
       occurredAt: "27/08/2026 11:19:36",
     });
+  });
+
+  it("detects either a visible Cod. Oper. marker or the exact normalized En breve notice without structured evidence", () => {
+    const url = "https://icp.administracionelectronica.gob.es/icpplus/acCitar";
+
+    expect(extractShadowBanDetection(url, "Información Cod. Oper.")).toEqual({});
+    expect(extractShadowBanDetection(
+      url,
+      "EN\u00a0BREVE, LA OFICINA PONDRA\u0301 A SU DISPOSICIO\u0301N NUEVAS CITAS.",
+    )).toEqual({});
+  });
+
+  it("does not promote an ordinary no-slots notice to a shadow ban", () => {
+    expect(extractShadowBanDetection(
+      "https://icp.administracionelectronica.gob.es/icpplus/acCitar",
+      "En este momento no hay citas disponibles.",
+    )).toBeNull();
   });
 });
 
@@ -511,6 +543,72 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
       await new Promise<void>((resolve) => silentProxy.close(() => resolve()));
     }
   }, 10_000);
+
+  it("classifies a failed procedure-post navigation after a tunnel failure as a proxy transport error", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-proxy-tunnel-procedure-post");
+    const page = await session.page();
+    vi.spyOn(page, "waitForNavigation").mockImplementationOnce(async () => {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "document",
+        failure: () => ({ errorText: "net::ERR_TUNNEL_CONNECTION_FAILED" }),
+      } as unknown as Request);
+      throw new Error("page.waitForNavigation: net::ERR_FAILED");
+    });
+    try {
+      await expect(navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        {
+          procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+          initialRequestUsesProxy: true,
+        },
+      ).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-proxy-tunnel-procedure-post",
+      })).rejects.toMatchObject({ code: "PROXY_TRANSPORT_ERROR" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("does not classify a target-side procedure-post failure as a proxy transport error", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-target-failure-procedure-post");
+    const page = await session.page();
+    vi.spyOn(page, "waitForNavigation").mockImplementationOnce(async () => {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "document",
+        failure: () => ({ errorText: "net::ERR_CONNECTION_REFUSED" }),
+      } as unknown as Request);
+      throw new Error("page.waitForNavigation: net::ERR_FAILED");
+    });
+    try {
+      await expect(navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        {
+          procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+          initialRequestUsesProxy: true,
+        },
+      ).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-target-failure-procedure-post",
+      })).rejects.toMatchObject({ code: "NAVIGATION_FAILED" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
 
   it("cools a responsive proxy when the appointment target itself times out", async () => {
     const slowTarget = await localServer((_request, response) => {

@@ -29,6 +29,8 @@ export interface TomaDeHuellasHandlerDependencies {
   readonly actionSequence?: BrowserActionSequence;
   readonly actionDelayMs?: number;
   readonly actionSleep?: BrowserActionSleep;
+  /** Bounded readiness window supplied by the adapter's per-state policy. */
+  readonly controlReadinessTimeoutMs?: number;
 }
 
 export interface HandlerPostconditionContext {

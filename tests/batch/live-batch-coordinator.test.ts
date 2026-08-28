@@ -50,6 +50,26 @@ describe("LiveBatchCoordinator", () => {
     expect(result.confirmedApplicantIds).toEqual(["A"]);
   });
 
+  it("disables a restart-hydrated PDF-saved applicant without creating work or acquiring a route", async () => {
+    const runAttempt = vi.fn(async () => ({ outcome: "OTHER_FAILURE" as const }));
+    const disableApplicant = vi.fn(async () => undefined);
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool: pool(0),
+      runAttempt,
+      disableApplicant,
+    }).run([{ id: "A", confirmationPending: true }]);
+
+    expect(runAttempt).not.toHaveBeenCalled();
+    expect(disableApplicant).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      confirmedApplicantIds: ["A"],
+      remainingApplicantIds: [],
+      routesExhausted: false,
+    });
+  });
+
   it("waits the global switch delay before another applicant starts on the next route", async () => {
     const controller = new AbortController();
     let now = 0;
@@ -463,7 +483,7 @@ describe("LiveBatchCoordinator", () => {
       attempts += 1;
       return attempts === 1
         ? {
-          outcome: "NIE_SHADOW_BANNED" as const,
+          outcome: "SHADOW_BAN" as const,
           shadowBanEvidence: {
             operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
             occurredAt: "26/08/2026 22:19:17",
@@ -482,6 +502,45 @@ describe("LiveBatchCoordinator", () => {
     expect(runAttempt).toHaveBeenCalledTimes(2);
     expect(result.confirmedApplicantIds).toEqual(["A"]);
     expect(result.remainingApplicantIds).toEqual([]);
+  });
+
+  it("halts an applicant after a shadow ban when atomic identity rotation fails while preserving its evidence event", async () => {
+    const controller = new AbortController();
+    const events: Array<{ outcome?: string; shadowBanEvidence?: unknown }> = [];
+    let attempts = 0;
+
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool: pool(1),
+      runAttempt: async () => {
+        attempts += 1;
+        if (attempts === 2) controller.abort();
+        return {
+          outcome: "SHADOW_BAN" as const,
+          haltApplicant: true,
+          shadowBanRotationFailed: true,
+          shadowBanEvidence: {
+            operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
+            occurredAt: "26/08/2026 22:19:17",
+          },
+        };
+      },
+      disableApplicant: vi.fn(async () => undefined),
+      event: (event) => events.push(event),
+    }).run([{ id: "A" }], controller.signal);
+
+    expect(attempts).toBe(1);
+    expect(result.remainingApplicantIds).toEqual(["A"]);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "ATTEMPT_FINISHED",
+      outcome: "SHADOW_BAN",
+      shadowBanEvidence: {
+        operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
+        occurredAt: "26/08/2026 22:19:17",
+      },
+      shadowBanRotationFailed: true,
+    }));
   });
 });
 

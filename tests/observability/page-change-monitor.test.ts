@@ -10,6 +10,7 @@ import { emptyCapabilities } from "../../src/recognition/capabilities.js";
 
 class FakePage extends EventEmitter {
   public screenshotCount = 0;
+  public screenshotOptions: unknown[] = [];
   public screenshotError: Error | null = null;
   public currentUrl = "https://example.test/icpplus/index.html?secret=hidden";
   public documentVersion = 0;
@@ -38,8 +39,9 @@ class FakePage extends EventEmitter {
     return {};
   }
 
-  public screenshot(): Promise<void> {
+  public screenshot(options?: unknown): Promise<void> {
     this.screenshotCount += 1;
+    this.screenshotOptions.push(options);
     if (this.screenshotError !== null) return Promise.reject(this.screenshotError);
     return Promise.resolve();
   }
@@ -331,7 +333,41 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
     expect(failure?.screenshot).toMatch(/-screens\/failure-\d+\.png$/);
   });
 
-  test("does not save a failure screenshot after entering a sensitive state", async () => {
+  test("captures an unmasked screenshot for a CONTACT page", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-contact-screenshot",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+
+    await monitor.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 2,
+      state: "CONTACT" as never,
+      capabilities: emptyCapabilities({ path: "/icpplustieb/acentrada" }),
+    });
+    await monitor.close();
+
+    const pageState = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "PAGE_STATE",
+    );
+    expect(page.screenshotCount).toBe(1);
+    expect(page.screenshotOptions).toEqual([
+      expect.objectContaining({ fullPage: true, animations: "disabled" }),
+    ]);
+    expect(page.screenshotOptions[0]).not.toHaveProperty("mask");
+    expect(pageState).toMatchObject({
+      state: "CONTACT",
+    });
+    expect(pageState).not.toHaveProperty("screenshotSkipped");
+    expect(pageState?.screenshot).toMatch(/-screens\/002-after\.png$/);
+  });
+
+  test("captures a failure screenshot after entering an IDENTITY state", async () => {
     const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
     const page = new FakePage();
     const monitor = new JsonlPageChangeMonitor({
@@ -348,6 +384,7 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
       capabilities: emptyCapabilities({ path: "/icpplustieb/acentrada" }),
     });
     page.screenshotCount = 0;
+    page.screenshotOptions = [];
 
     await monitor.recordFailure(new Error("failed after applicant data was shown"));
     await monitor.close();
@@ -355,8 +392,12 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
     const failure = (await readTimeline(outputDirectory)).find(
       (entry) => entry.event === "ATTEMPT_ERROR",
     );
-    expect(page.screenshotCount).toBe(0);
-    expect(failure?.screenshot).toBeNull();
+    expect(page.screenshotCount).toBe(1);
+    expect(page.screenshotOptions).toEqual([
+      expect.objectContaining({ fullPage: true, animations: "disabled" }),
+    ]);
+    expect(page.screenshotOptions[0]).not.toHaveProperty("mask");
+    expect(failure?.screenshot).toMatch(/-screens\/failure-\d+\.png$/);
   });
 
   test("does not save a failure screenshot when the page navigated after the safe observation", async () => {

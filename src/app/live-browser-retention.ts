@@ -1,3 +1,5 @@
+import type { RunUntilCheckpoint } from "../adapters/run-until-policy.js";
+
 export interface RetainedLiveBrowser {
   close(): Promise<void>;
 }
@@ -47,7 +49,9 @@ export class LatestLiveBrowserRetention {
 
 export function keepLiveBrowserOpen(
   environment: NodeJS.ProcessEnv,
+  runUntil?: RunUntilCheckpoint,
 ): boolean {
+  if (runUntil !== undefined) return true;
   const documented = environment.CITA_LIVE_KEEP_BROWSER_OPEN;
   if (documented !== undefined) return documented.trim() === "1";
   return environment.CITA_KEEP_BROWSER_OPEN?.trim() === "1";

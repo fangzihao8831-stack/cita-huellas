@@ -234,10 +234,10 @@ Debug mode writes:
 | --- | --- |
 | `reports/network-har/` | Full HAR with embedded request and response content |
 | `reports/run-timelines/` | JSONL timeline, page-state changes, network metadata, readable Console warnings/errors, and PageError messages/stacks |
-| `reports/run-timelines/*-screens/` | Full-page diagnostic screenshots for allowed page states |
+| `reports/run-timelines/*-screens/` | Full-page diagnostic screenshots for every observed page state |
 | `reports/verification-samples/` | CAPTCHA images used by the recognizer |
 
-Screenshot capture masks inputs, text areas, selects, and editable fields. States considered sensitive are not screenshotted. Console and PageError text is limited in length, but it is stored as readable text rather than only a fingerprint.
+Debug screenshot capture records every observed page state, including visible form fields and content. Console and PageError text is limited in length, but it is stored as readable text rather than only a fingerprint.
 
 > [!WARNING]
 > Debug artifacts are sensitive. HAR files can contain cookies, session identifiers, submitted forms, and complete responses. Timelines, page text, Console output, screenshots, and CAPTCHA images may also reveal personal or verification data. Keep `reports/` local, do not commit it, and remove or mask sensitive values before sharing any file.

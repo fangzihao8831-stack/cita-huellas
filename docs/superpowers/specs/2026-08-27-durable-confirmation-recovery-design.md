@@ -2,7 +2,7 @@
 
 ## Goal
 
-Persist every run result and, once the website confirms an appointment, persist the complete appointment record before PDF or Discord post-processing. A failed PDF download must leave the applicant enabled for recovery without permitting another appointment request.
+Persist every run result and, once the website confirms an appointment, persist the complete appointment record before PDF or Discord post-processing. Immediately after that persistence succeeds, set `applicant.enabled` to `false`; a failed PDF download is recovered from appointment status, never by re-enabling or recreating an appointment.
 
 ## Durable state
 
@@ -23,17 +23,18 @@ Writes are serialized and atomic. The store must reject malformed records and mu
 After the website returns a verified confirmation:
 
 1. Persist `CONFIRMED` with full structured confirmation and the active document number.
-2. Mark Discord status pending and send the structured confirmation message.
-3. Attempt receipt retrieval and verified PDF publication.
-4. Update PDF and Discord status independently.
+2. Atomically set the source applicant's `enabled` switch to `false`.
+3. Mark Discord status pending and send the structured confirmation message.
+4. Attempt receipt retrieval and verified PDF publication.
+5. Update PDF and Discord status independently.
 
 A local persistence failure after website confirmation is a safety-critical condition: report action required and prohibit creation of another appointment until authoritative reconciliation.
 
 ## Applicant enabled policy
 
-- Website confirmed and PDF saved: set `applicant.enabled` to `false`.
-- Website confirmed and PDF failed: keep `applicant.enabled` as `true`.
-- PDF saved but Discord failed: set `applicant.enabled` to `false`; retry Discord from its durable pending state.
+- Website confirmation durably persisted: set `applicant.enabled` to `false` before any PDF or Discord work begins.
+- PDF `PENDING` or `FAILED` does not re-enable the applicant. It schedules recovery from `AppointmentStatusStore`.
+- PDF saved but Discord failed: keep `applicant.enabled` as `false`; retry Discord from its durable pending state.
 - Submission result unknown: keep `applicant.enabled` as `true`, but prohibit create-new mode until authoritative reconciliation.
 - Website did not confirm: keep the applicant enabled and persist the attempt outcome.
 
@@ -43,11 +44,15 @@ A local persistence failure after website confirmation is a safety-critical cond
 
 At batch startup, load durable appointment status before creating work items.
 
-- `CONFIRMED` with PDF not saved enters receipt-recovery mode.
+- `CONFIRMED` with PDF `PENDING` or `FAILED` enters receipt-recovery mode even when `applicant.enabled` is `false`.
 - Recovery mode uses the stored document number actually used for the booking, chooses `RECOVER_EXISTING`, queries the existing appointment, verifies the locator, and only downloads/publishes the receipt.
 - Recovery mode must never resolve or execute `Solicitar cita` or final appointment submission.
-- After the PDF is verified and saved, disable the applicant.
+- Recovery is always `RECOVER_EXISTING`; it never enables an applicant or creates a new appointment.
 - `RESULT_UNKNOWN` first performs authoritative lookup. If the matching appointment exists, convert it to `CONFIRMED`; only an explicit authoritative empty result permits create-new mode.
+
+## Existing-appointment invariant
+
+An applicant may have only one active appointment. Changing the requested province does not authorize a second appointment and does not require cancelling the existing appointment merely to test another province. Before any create-new submission, the workflow must query the authoritative website state. If the website reports an active appointment for the applicant, the workflow records and reports that appointment and stops before final submission. The government website remains the authority and is expected to reject a second active appointment as an additional safety boundary; the application must not deliberately rely on reaching that rejection.
 
 ## Discord behavior
 
@@ -65,8 +70,9 @@ Tests must prove:
 
 - confirmation is stored before PDF and Discord post-processing;
 - the active rotated NIE is stored as the booked document number;
-- PDF failure keeps `enabled: true` and the next run is recovery-only;
-- PDF success disables the applicant even if Discord fails;
+- durable website confirmation disables the applicant before PDF or Discord processing;
+- PDF `PENDING` and `FAILED` schedule recovery-only work even for disabled applicants;
+- PDF or Discord failure never re-enables the applicant;
 - recovery-only execution cannot reach `Solicitar cita` or final submit;
 - `RESULT_UNKNOWN` cannot create until an authoritative empty result;
 - Discord confirmation includes complete appointment details but excludes NIE;

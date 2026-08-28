@@ -14,6 +14,7 @@ import {
 import {
   canResolveControls,
   findSemanticControl,
+  isTransientControlResolutionError,
   requireSemanticControl,
   selectAnyOfficeOrRandomUsableOption,
   selectAnyOfficeOption,
@@ -39,6 +40,10 @@ import type {
 import {
   BrowserActionSequence,
 } from "../runtime/index.js";
+import {
+  CONTROL_READINESS_TIMEOUT_MS,
+  waitForControlReadiness,
+} from "../runtime/control-readiness.js";
 
 const PROVINCE: SemanticControlSpec = {
   role: "combobox",
@@ -107,7 +112,7 @@ const EMAIL: SemanticControlSpec = {
   role: "textbox",
   roleNames: ["Correo electrónico", "Email", "E-mail"],
   labels: ["Correo electrónico", "Email", "E-mail"],
-  names: ["email", "correo", "emailUNO", "email1", "txtEmailCitado"],
+  names: ["email", "correo", "emailUNO", "email1", "txtEmailCitado", "txtMailCitado"],
   ids: ["email", "correo", "emailUNO", "email1", "txtEmailCitado"],
 };
 const EMAIL_REPEAT: SemanticControlSpec = {
@@ -202,6 +207,25 @@ type HandlerDefinition = {
   readonly postStates: readonly PageState[];
 };
 
+export function controlsUnresolvedReason(state: PageState): string | null {
+  switch (state) {
+    case PageState.PROVINCE:
+    case PageState.PROCEDURE:
+    case PageState.INFORMATION:
+    case PageState.ACCESS_BRANCH:
+    case PageState.IDENTITY:
+    case PageState.OPTIONS:
+    case PageState.OFFICE:
+    case PageState.CONTACT:
+    case PageState.SLOT:
+    case PageState.REVIEW:
+    case PageState.CONFIRMED:
+      return `${state}_CONTROLS_UNRESOLVED`;
+    default:
+      return null;
+  }
+}
+
 function procedureMatchesConfigured(
   observedProcedure: string,
   configuredProcedure: string,
@@ -221,6 +245,8 @@ class TomaActionHandler implements VerifiedPageHandler {
   public constructor(
     private readonly definition: HandlerDefinition,
     private readonly configuredProcedure: string,
+    private readonly page: Page,
+    private readonly controlReadinessTimeoutMs: number,
   ) {
     this.id = `toma-de-huellas:${definition.state.toLocaleLowerCase("en")}`;
   }
@@ -239,7 +265,14 @@ class TomaActionHandler implements VerifiedPageHandler {
   }
 
   public verifyPrecondition(context: HandlerContext): Promise<boolean> {
-    return this.definition.precondition(context);
+    return waitForControlReadiness(
+      this.page,
+      () => this.definition.precondition(context),
+      {
+        timeoutMs: this.controlReadinessTimeoutMs,
+        isTransientError: isTransientControlResolutionError,
+      },
+    );
   }
 
   public execute(context: HandlerContext): Promise<HandlerResult> {
@@ -294,12 +327,6 @@ async function visibleEmailControlCount(page: Page): Promise<number> {
     if (normalized.includes("email") || normalized.includes("correo")) count += 1;
   }
   return count;
-}
-
-async function canResolveContactControls(page: Page): Promise<boolean> {
-  if (!(await canResolveControls(page, [EMAIL, PHONE, NEXT]))) return false;
-  if (await visibleEmailControlCount(page) <= 1) return true;
-  return (await findSemanticControl(page, EMAIL_REPEAT)) !== null;
 }
 
 async function findProcedureOffice(page: Page): Promise<Locator | null> {
@@ -604,7 +631,11 @@ export function createTomaDeHuellasHandlers(
     {
       state: PageState.CONTACT,
       capability: "contactFields",
-      precondition: async () => canResolveContactControls(page),
+      precondition: async () => {
+        if (!(await canResolveControls(page, [EMAIL, PHONE, NEXT]))) return false;
+        return (await visibleEmailControlCount(page)) <= 1 ||
+          (await findSemanticControl(page, EMAIL_REPEAT)) !== null;
+      },
       execute: async () => {
         const email = await requireSemanticControl(page, EMAIL, "email");
         await actions.fill(page, email, bookingCase.email);
@@ -709,7 +740,12 @@ export function createTomaDeHuellasHandlers(
   ];
 
   return definitions.map(
-    (definition) => new TomaActionHandler(definition, bookingCase.procedure),
+    (definition) => new TomaActionHandler(
+      definition,
+      bookingCase.procedure,
+      page,
+      dependencies.controlReadinessTimeoutMs ?? CONTROL_READINESS_TIMEOUT_MS,
+    ),
   );
 }
 

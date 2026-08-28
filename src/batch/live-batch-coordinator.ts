@@ -20,7 +20,7 @@ export interface BatchApplicant {
 export type BatchAttemptOutcome =
   | "CONFIRMED"
   | "NO_SLOTS"
-  | "NIE_SHADOW_BANNED"
+  | "SHADOW_BAN"
   | "PROXY_NO_RESPONSE"
   | "PAGE_REJECTED"
   | "RATE_LIMITED"
@@ -34,6 +34,10 @@ export type BatchAttemptOutcome =
 export interface BatchAttemptResult {
   readonly outcome: BatchAttemptOutcome;
   readonly nextEligibleAt?: number;
+  /** Stop this applicant without retrying when its identity cannot rotate safely. */
+  readonly haltApplicant?: boolean;
+  /** The Shadow Ban was verified but paired identity generation failed atomically. */
+  readonly shadowBanRotationFailed?: boolean;
   readonly shadowBanEvidence?: {
     readonly operationCode: string;
     readonly occurredAt: string;
@@ -53,6 +57,7 @@ export interface LiveBatchEvent {
   readonly routeId?: string;
   readonly outcome?: BatchAttemptOutcome;
   readonly shadowBanEvidence?: BatchAttemptResult["shadowBanEvidence"];
+  readonly shadowBanRotationFailed?: boolean;
 }
 
 export interface LiveBatchCoordinatorOptions<TApplicant extends BatchApplicant> {
@@ -278,10 +283,16 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         ...(result.shadowBanEvidence === undefined
           ? {}
           : { shadowBanEvidence: result.shadowBanEvidence }),
+        ...(result.shadowBanRotationFailed === true
+          ? { shadowBanRotationFailed: true }
+          : {}),
       });
 
       if (signal.aborted) {
-        if (result.outcome === "CONFIRMED") {
+        if (result.haltApplicant) {
+          state.leased = false;
+          state.paused = true;
+        } else if (result.outcome === "CONFIRMED") {
           confirmed.add(state.applicant.id);
           state.confirmationPending = true;
           state.leased = false;
@@ -295,6 +306,13 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         }
         await this.#saveCheckpoint(states);
         return;
+      }
+
+      if (result.haltApplicant) {
+        state.leased = false;
+        state.paused = true;
+        await this.#saveCheckpoint(states);
+        continue;
       }
 
       if (result.outcome === "CONFIRMED") {
@@ -477,7 +495,7 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
 function routeDisposition(outcome: BatchAttemptOutcome): LiveNetworkRouteDisposition {
   if (
     outcome === "CONFIRMED" ||
-    outcome === "NIE_SHADOW_BANNED" ||
+    outcome === "SHADOW_BAN" ||
     outcome === "ACTION_REQUIRED" ||
     outcome === "EXISTING_APPOINTMENT"
   ) return "SUCCESS";

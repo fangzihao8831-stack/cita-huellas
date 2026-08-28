@@ -49,6 +49,13 @@ export function nie(): string {
   return `${prefix}${digits}${checksumLetter(checksumNumber)}`;
 }
 
+export function phone(): string {
+  const firstDigit = randomInt(6, 8);
+  const remainingDigits = randomInt(100_000_000).toString().padStart(8, "0");
+
+  return `${firstDigit}${remainingDigits}`;
+}
+
 export async function saveGeneratedIds(
   dniCount = 10,
   nieCount = 10,

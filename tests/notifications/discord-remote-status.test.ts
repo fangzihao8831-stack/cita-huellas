@@ -63,7 +63,7 @@ async function fixture() {
 }
 
 describe("DiscordRemoteStatus", () => {
-  it("creates one applicant card and edits it instead of posting every attempt", async () => {
+  it("creates one applicant card and delivers each distinct runtime outcome once", async () => {
     const { service, transport } = await fixture();
     await service.attemptStarted("a1");
     await service.attemptFinished("a1", "NO_SLOTS", 60_000);
@@ -71,7 +71,9 @@ describe("DiscordRemoteStatus", () => {
     await service.attemptFinished("a1", "PROXY_NO_RESPONSE", 60_000);
 
     expect(transport.created).toHaveLength(2); // batch + applicant
-    expect(transport.posted).toHaveLength(0);
+    expect(transport.posted).toHaveLength(2);
+    expect(JSON.stringify(transport.posted)).toContain("本次尝试未发现可预约时段");
+    expect(JSON.stringify(transport.posted)).toContain("代理连接失败");
     expect(transport.edited.length).toBeGreaterThan(0);
     const text = JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload);
     expect(text).toContain("Alice");
@@ -80,15 +82,176 @@ describe("DiscordRemoteStatus", () => {
     expect(text).not.toContain("PROXY_1");
   });
 
-  it("posts only major events and describes automatic recovery without asking for action", async () => {
+  it("delivers Shadow Ban evidence and retains a failed delivery for retry", async () => {
+    const { service, transport, directory } = await fixture();
+    transport.failPosts = true;
+
+    await service.attemptFinished("a1", "SHADOW_BAN", undefined, {
+      operationCode: "OP-DELIVERY",
+      occurredAt: "2026-08-26T15:00:00.000Z",
+    });
+
+    const pending = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(pending.pending).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: "attempt:SHADOW_BAN:a1:OP-DELIVERY" }),
+    ]));
+
+    transport.failPosts = false;
+    await service.heartbeat();
+    expect(JSON.stringify(transport.posted)).toContain("Cod. Oper. OP-DELIVERY");
+  });
+
+  it("persists an attempt outcome before a blocked status-card edit can reach Discord", async () => {
+    const { service, transport, directory } = await fixture();
+    transport.blockEdits = true;
+    void service.attemptFinished("a1", "NO_SLOTS", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const persisted = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(persisted.pending).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: "attempt:NO_SLOTS:a1" }),
+    ]));
+  });
+
+  it("coalesces offline Shadow Ban delivery overflow without corrupting restart state", async () => {
+    const { service, transport, directory } = await fixture();
+    transport.failPosts = true;
+    const statePath = join(directory, "state.json");
+    const seeded = JSON.parse(await readFile(statePath, "utf8"));
+    seeded.pending = Array.from({ length: 9_999 }, (_, index) => ({
+      key: `attempt:SHADOW_BAN:a1:OP-${index}`,
+      applicantId: "a1",
+      booked: false,
+      payload: {},
+    }));
+    await writeFile(statePath, JSON.stringify(seeded), "utf8");
+    const resumed = new DiscordRemoteStatus({ webhookUrl: LIVE_URL, pdfRoot: directory, statePath, transport });
+    await resumed.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]);
+    for (const index of [9_999, 10_000]) {
+      await resumed.attemptFinished("a1", "SHADOW_BAN", undefined, {
+        operationCode: `OP-${index}`,
+        occurredAt: "2026-08-26T15:00:00.000Z",
+      });
+    }
+
+    const persisted = JSON.parse(await readFile(statePath, "utf8"));
+    expect(persisted.pending).toHaveLength(10_000);
+    expect(JSON.stringify(persisted.pending)).toContain("2 项尝试结果已合并");
+    expect(JSON.stringify(persisted.applicants.a1)).toContain("OP-10000");
+
+    const restarted = new DiscordRemoteStatus({
+      webhookUrl: LIVE_URL, pdfRoot: directory, statePath, transport,
+    });
+    await expect(restarted.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]))
+      .resolves.toBeUndefined();
+  }, 30_000);
+
+  it("keeps repeated overflow summaries within the persisted latest-result bound", async () => {
+    const { transport, directory } = await fixture();
+    transport.failPosts = true;
+    const statePath = join(directory, "state.json");
+    const seeded = JSON.parse(await readFile(statePath, "utf8"));
+    seeded.pending = Array.from({ length: 9_999 }, (_, index) => ({
+      key: `attempt:SHADOW_BAN:a1:FULL-${index}`,
+      applicantId: "a1",
+      booked: false,
+      payload: {},
+    }));
+    await writeFile(statePath, JSON.stringify(seeded), "utf8");
+    const resumed = new DiscordRemoteStatus({ webhookUrl: LIVE_URL, pdfRoot: directory, statePath, transport });
+    await resumed.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]);
+    for (let index = 0; index < 100; index += 1) {
+      await resumed.attemptFinished("a1", "SHADOW_BAN", undefined, {
+        operationCode: `LONG-${"X".repeat(2_000)}-${index}`,
+        occurredAt: "2026-08-26T15:00:00.000Z",
+      });
+    }
+    const persisted = JSON.parse(await readFile(statePath, "utf8"));
+    expect(persisted.applicants.a1.latestResult.length).toBeLessThanOrEqual(2_048);
+    const restarted = new DiscordRemoteStatus({ webhookUrl: LIVE_URL, pdfRoot: directory, statePath, transport });
+    await expect(restarted.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]))
+      .resolves.toBeUndefined();
+  });
+
+  it("retains outcome dedupe keys for the active batch beyond the old 2,000-key cutoff", async () => {
+    const { service, transport, directory } = await fixture();
+    const statePath = join(directory, "state.json");
+    const seeded = JSON.parse(await readFile(statePath, "utf8"));
+    seeded.sentKeys = Array.from({ length: 2_000 }, (_, index) => `attempt:SHADOW_BAN:a1:ROLL-${index}`);
+    await writeFile(statePath, JSON.stringify(seeded), "utf8");
+    const resumed = new DiscordRemoteStatus({ webhookUrl: LIVE_URL, pdfRoot: directory, statePath, transport });
+    await resumed.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]);
+    await resumed.attemptFinished("a1", "SHADOW_BAN", undefined, {
+      operationCode: "ROLL-2000",
+      occurredAt: "2026-08-26T15:00:00.000Z",
+    });
+    expect(transport.posted).toHaveLength(1);
+
+    const restarted = new DiscordRemoteStatus({
+      webhookUrl: LIVE_URL, pdfRoot: directory,
+      statePath, transport,
+    });
+    await restarted.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]);
+    await restarted.attemptFinished("a1", "SHADOW_BAN", undefined, {
+      operationCode: "ROLL-0",
+      occurredAt: "2026-08-26T15:00:00.000Z",
+    });
+    expect(transport.posted).toHaveLength(1);
+  }, 30_000);
+
+  it("records dedupe capacity before sending an outcome that cannot be remembered", async () => {
+    const { transport, directory } = await fixture();
+    const statePath = join(directory, "state.json");
+    const seeded = JSON.parse(await readFile(statePath, "utf8"));
+    seeded.sentKeys = Array.from({ length: 100_000 }, (_, index) => `delivered-${index}`);
+    await writeFile(statePath, JSON.stringify(seeded), "utf8");
+    const resumed = new DiscordRemoteStatus({ webhookUrl: LIVE_URL, pdfRoot: directory, statePath, transport });
+    await resumed.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]);
+    for (let index = 0; index < 2; index += 1) {
+      await resumed.attemptFinished("a1", "SHADOW_BAN", undefined, {
+        operationCode: "AT-CAP",
+        occurredAt: "2026-08-26T15:00:00.000Z",
+      });
+    }
+    expect(transport.posted).toHaveLength(0);
+    const persisted = JSON.parse(await readFile(statePath, "utf8"));
+    expect(persisted.applicants.a1.needsAction).toBe(true);
+    expect(persisted.applicants.a1.latestResult).toContain("去重记录已达到本批次上限");
+  });
+
+  it("does not transmit a queued event once a prior delivery fills dedupe capacity", async () => {
+    const { transport, directory } = await fixture();
+    const statePath = join(directory, "state.json");
+    const seeded = JSON.parse(await readFile(statePath, "utf8"));
+    seeded.sentKeys = Array.from({ length: 99_999 }, (_, index) => `delivered-${index}`);
+    seeded.pending = ["first", "second"].map((key) => ({
+      key: `pending-${key}`,
+      applicantId: "a1",
+      booked: false,
+      payload: { content: key },
+    }));
+    await writeFile(statePath, JSON.stringify(seeded), "utf8");
+    const resumed = new DiscordRemoteStatus({ webhookUrl: LIVE_URL, pdfRoot: directory, statePath, transport });
+    await resumed.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]);
+    await resumed.heartbeat();
+
+    expect(transport.posted.map(({ payload }) => payload.content)).toEqual(["first"]);
+    const persisted = JSON.parse(await readFile(statePath, "utf8"));
+    expect(persisted.pending).toEqual([
+      expect.objectContaining({ key: "pending-second" }),
+    ]);
+    expect(persisted.applicants.a1.needsAction).toBe(true);
+  });
+
+  it("delivers the first runtime outcome and keeps automatic recovery on the status card", async () => {
     const { service, transport } = await fixture();
     await service.attemptFinished("a1", "PROXY_NO_RESPONSE", 60_000);
-    expect(transport.posted).toHaveLength(0);
+    expect(transport.posted).toHaveLength(1);
 
     await service.majorEvent("a1", "SLOT_FOUND", "发现可预约时段，程序将自动继续。", {
       needsAction: false,
     });
-    expect(transport.posted).toHaveLength(0);
+    expect(transport.posted).toHaveLength(1);
     expect(JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload)).toContain("发现可预约时段");
   });
 
@@ -98,53 +261,73 @@ describe("DiscordRemoteStatus", () => {
       await service.attemptStarted("a1");
       await service.attemptFinished("a1", "OTHER_FAILURE", 60_000);
     }
-    expect(transport.posted).toHaveLength(0);
+    expect(transport.posted).toHaveLength(1);
     expect(JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload)).toContain("连续异常");
     await service.attemptStarted("a1");
     await service.attemptFinished("a1", "NO_SLOTS", 60_000);
-    expect(transport.posted).toHaveLength(0);
+    expect(transport.posted).toHaveLength(2);
     expect(JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload)).toContain("自动恢复");
   });
 
-  it("reports the in-memory NIE replacement count on the applicant card", async () => {
+  it("reports the in-memory paired identity rotation count without exposing generated values", async () => {
     const { service, transport, directory } = await fixture();
 
-    await service.attemptFinished("a1", "NIE_SHADOW_BANNED", undefined, {
+    await service.attemptFinished("a1", "SHADOW_BAN", undefined, {
       operationCode: "OP-1",
       occurredAt: "2026-08-26T15:00:00.000Z",
     });
-    await service.attemptFinished("a1", "NIE_SHADOW_BANNED", undefined, {
+    await service.attemptFinished("a1", "SHADOW_BAN", undefined, {
       operationCode: "OP-2",
       occurredAt: "2026-08-26T15:01:00.000Z",
     });
 
     const card = JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload);
-    expect(card).toContain('"name":"NIE 更换次数","value":"2"');
+    expect(card).toContain('"name":"身份轮换次数","value":"2"');
     expect(card).toContain('"name":"状态","value":"自动恢复中"');
     expect(card).toContain('"name":"是否需要操作","value":"否"');
     expect(card).toContain("最近结果");
-    expect(card).toContain("NIE Shadow Ban｜Cod. Oper. OP-2");
+    expect(card).toContain("Shadow Ban｜Cod. Oper. OP-2");
+    expect(card).not.toContain("Y1234567X");
+    expect(card).not.toContain("712345678");
 
     const persisted = await readFile(join(directory, "state.json"), "utf8");
-    expect(persisted).not.toContain("nieReplacementCount");
-    expect(persisted).not.toContain("第 2 次需要更换 NIE");
+    expect(persisted).not.toContain("identityRotationCount");
+    expect(persisted).not.toContain("第 2 次身份轮换");
   });
 
-  it("keeps the replacement count while showing a later no-slots result", async () => {
+  it("keeps the paired identity rotation count while showing a later no-slots result", async () => {
     const { service, transport } = await fixture();
 
-    await service.attemptFinished("a1", "NIE_SHADOW_BANNED");
+    await service.attemptFinished("a1", "SHADOW_BAN");
     await service.attemptFinished("a1", "NO_SLOTS", 60_000);
 
     const card = JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload);
-    expect(card).toContain('"name":"NIE 更换次数","value":"1"');
+    expect(card).toContain('"name":"身份轮换次数","value":"1"');
     expect(card).toContain('"name":"最近结果","value":"无号"');
-    expect(card).not.toContain("第 1 次需要更换 NIE｜无号");
+    expect(card).not.toContain("第 1 次身份轮换｜无号");
   });
 
-  it("resets the NIE replacement count when the process service restarts", async () => {
+  it("reports a failed shadow-ban identity rotation as action required without counting or disclosing a replacement", async () => {
+    const { service, transport } = await fixture();
+
+    await service.attemptFinished("a1", "SHADOW_BAN", 60_000, {
+      operationCode: "OP-FAILED",
+      occurredAt: "2026-08-26T15:02:00.000Z",
+    }, true);
+
+    const card = JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload);
+    expect(card).toContain('"name":"状态","value":"需要人工处理"');
+    expect(card).toContain('"name":"是否需要操作","value":"是"');
+    expect(card).toContain('"name":"下次尝试","value":"等待调度"');
+    expect(card).toContain("Shadow Ban｜Cod. Oper. OP-FAILED｜身份轮换失败");
+    expect(card).not.toContain("身份轮换次数");
+    expect(card).not.toContain("Y7654321G");
+    expect(card).not.toContain("712345678");
+  });
+
+  it("resets the identity rotation count when the process service restarts", async () => {
     const { service, transport, directory } = await fixture();
-    await service.attemptFinished("a1", "NIE_SHADOW_BANNED");
+    await service.attemptFinished("a1", "SHADOW_BAN");
 
     const restarted = new DiscordRemoteStatus({
       webhookUrl: LIVE_URL,
@@ -156,12 +339,12 @@ describe("DiscordRemoteStatus", () => {
     await restarted.initialize([{ id: "a1", fullName: "Alice", documentNumber: "X1" }]);
     await restarted.heartbeat();
     let card = JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload);
-    expect(card).not.toContain("NIE 更换次数");
+    expect(card).not.toContain("身份轮换次数");
 
-    await restarted.attemptFinished("a1", "NIE_SHADOW_BANNED");
+    await restarted.attemptFinished("a1", "SHADOW_BAN");
     card = JSON.stringify(transport.edited.filter(({ id }) => id === "2").at(-1)?.payload);
-    expect(card).toContain('"name":"NIE 更换次数","value":"1"');
-    expect(card).toContain('"name":"最近结果","value":"NIE Shadow Ban"');
+    expect(card).toContain('"name":"身份轮换次数","value":"1"');
+    expect(card).toContain('"name":"最近结果","value":"Shadow Ban"');
   });
 
   it("persists message ids while applicant confirmation only edits the fixed card", async () => {

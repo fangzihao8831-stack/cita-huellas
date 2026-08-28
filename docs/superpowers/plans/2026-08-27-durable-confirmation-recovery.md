@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Persist every confirmed appointment before post-processing and make restarts recover a missing PDF without ever creating a duplicate appointment.
+**Goal:** Persist every confirmed appointment before post-processing, disable the applicant immediately after that durable persistence, and make restarts recover a missing PDF without ever creating a duplicate appointment.
 
 **Architecture:** Add an atomic, validated appointment-status store keyed by applicant identity. Load that store while building live-batch work, route confirmed incomplete records into `RECOVER_EXISTING`, and update PDF/Discord state independently around existing callbacks.
 
@@ -15,6 +15,9 @@
 - Do not write confirmed appointment details into `applicant.local.json`.
 - Persist the active rotated NIE locally, but never include it in Discord messages.
 - A confirmed appointment with missing PDF may only run `RECOVER_EXISTING`.
+- Once website confirmation is durable, set `applicant.enabled` to `false` regardless of PDF or Discord outcome.
+- Disabled applicants with durable PDF `PENDING` or `FAILED` status remain scheduled for `RECOVER_EXISTING` recovery.
+- Recovery never re-enables an applicant and never creates a new appointment.
 - All state writes must be serialized, validated, and atomically replaced.
 - Existing applicant files require no migration.
 
@@ -49,9 +52,9 @@
 - Consumes: Task 1 store and `DurableConfirmation`.
 - Produces: callbacks that first save `CONFIRMED` with `bookingCase.documentNumber`, then independently mark Discord and PDF `PENDING`, `SENT`/`SAVED`, or `FAILED`.
 
-- [ ] **Step 1: Write failing tests** proving confirmation persistence happens before Discord/PDF, rotated NIE is recorded, PDF failure keeps `enabled: true`, and PDF success sets `enabled: false` even when Discord fails.
+- [ ] **Step 1: Write failing tests** proving confirmation persistence happens before applicant disable and Discord/PDF, rotated NIE is recorded, durable confirmation disables regardless of PDF or Discord outcome, and PDF `PENDING`/`FAILED` recovery is still scheduled while disabled.
 - [ ] **Step 2: Run** the three focused test files and verify the expected ordering/policy failures.
-- [ ] **Step 3: Implement** the callbacks and enabled policy with persistence failure mapped to action-required and duplicate-creation prohibition.
+- [ ] **Step 3: Implement** the callbacks and enabled policy: persist confirmation, disable immediately, then process PDF/Discord; map persistence failure to action-required and prohibit duplicate creation.
 - [ ] **Step 4: Run** the focused tests and confirm they pass.
 - [ ] **Step 5: Commit** `feat: persist confirmation before receipt processing`.
 
@@ -70,7 +73,7 @@
 - Consumes: Task 1 records.
 - Produces: startup classification into `CREATE_NEW`, `RECOVER_EXISTING`, or `RECONCILE_UNKNOWN`; recovery work carries stored locator and booked document number.
 
-- [ ] **Step 1: Write failing tests** proving confirmed/PDF-incomplete restarts use `RECOVER_EXISTING`, cannot resolve `Solicitar cita` or final submit, and `RESULT_UNKNOWN` cannot create until authoritative lookup returns empty.
+- [ ] **Step 1: Write failing tests** proving disabled confirmed/PDF-`PENDING` or `FAILED` restarts use `RECOVER_EXISTING`, cannot resolve `Solicitar cita` or final submit, and `RESULT_UNKNOWN` cannot create until authoritative lookup returns empty.
 - [ ] **Step 2: Run** the focused tests and verify the current workflow incorrectly permits create-new behavior.
 - [ ] **Step 3: Implement** startup hydration, stored document override, recovery-only adapter guards, and authoritative-empty reconciliation transition.
 - [ ] **Step 4: Run** the focused tests and confirm they pass.

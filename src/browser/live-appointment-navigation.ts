@@ -78,19 +78,25 @@ export type LiveNavigationErrorCode =
   | "BLOCKED"
   | "UNHEALTHY_PAGE"
   | "PROCEDURE_UNAVAILABLE"
-  | "NIE_SHADOW_BANNED"
+  | "SHADOW_BAN"
   | "NO_SLOTS";
 
-export interface NieShadowBanEvidence {
+export interface ShadowBanEvidence {
   readonly operationCode: string;
   readonly occurredAt: string;
 }
+
+export interface ShadowBanDetection {
+  readonly evidence?: ShadowBanEvidence;
+}
+
+const SHADOW_BAN_NOTICE = "en breve la oficina pondra a su disposicion nuevas citas";
 
 /** Contains a bounded category only; page text and URLs are deliberately excluded. */
 export class LiveNavigationError extends Error {
   public constructor(
     readonly code: LiveNavigationErrorCode,
-    readonly shadowBanEvidence?: NieShadowBanEvidence,
+    readonly shadowBanEvidence?: ShadowBanEvidence,
   ) {
     super(code);
     this.name = "LiveNavigationError";
@@ -190,39 +196,82 @@ interface NavigationBudget {
   requestSequence: number;
   navigationSequence: number;
   criticalProxyFailure: boolean;
+  proxyTransportFailure: boolean;
   actionRequestSequence: number;
   actionNavigationSequence: number;
 }
 
-export function extractNieShadowBanEvidence(
+export function extractShadowBanEvidence(
   pageUrl: string,
   bodyText: string,
-): NieShadowBanEvidence | null {
-  let path: string;
-  try {
-    path = new URL(pageUrl).pathname.toLocaleLowerCase("en");
-  } catch {
-    return null;
-  }
-  if (path !== "/icpplus/accitar") return null;
-  if (!/en este momento no hay citas disponibles/i.test(bodyText)) return null;
-  if (!/en breve,?\s+la oficina pondr[aá] a su disposici[oó]n nuevas citas/i.test(bodyText)) return null;
+): ShadowBanEvidence | null {
+  if (!trustedShadowBanResultUrl(pageUrl)) return null;
   const match = bodyText.match(
-    /Cod\.\s*Oper\.:\s*([A-Za-z0-9]{16,80})(?![A-Za-z0-9])\s+(\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}:\d{2})(?!\d)/i,
+    /Cod\.\s*Oper\.:\s*([A-F0-9]{32}mol[1-9]\d*)(?![A-Za-z0-9])\s+(\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}:\d{2})(?!\d)/i,
   );
   if (match === null) return null;
   if (!validSpanishTimestamp(match[2]!)) return null;
   return { operationCode: match[1]!, occurredAt: match[2]! };
 }
 
-export async function readNieShadowBanEvidence(
+export function extractShadowBanDetection(
+  pageUrl: string,
+  bodyText: string,
+): ShadowBanDetection | null {
+  if (!trustedShadowBanResultUrl(pageUrl)) return null;
+  const evidence = extractShadowBanEvidence(pageUrl, bodyText);
+  if (evidence !== null) return { evidence };
+  if (/\bcod oper\b/.test(normalizeText(bodyText))) return {};
+  return bodyText
+    .split(/[.!?;\r\n]+/)
+    .some((segment) => normalizeText(segment) === SHADOW_BAN_NOTICE)
+    ? {}
+    : null;
+}
+
+function trustedShadowBanResultUrl(pageUrl: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(pageUrl);
+  } catch {
+    return false;
+  }
+  const path = url.pathname.toLocaleLowerCase("en");
+  if (
+    url.protocol !== "https:" ||
+    url.host !== "icp.administracionelectronica.gob.es" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    !/^\/(?:icpplus|icpplustieb|icpco)\/(?:accitar|acofertarcita|acverformulario)$/.test(path)
+  ) return false;
+  return true;
+}
+
+export async function readShadowBanEvidence(
   pageUrl: string,
   readers: readonly (() => Promise<string>)[],
-): Promise<NieShadowBanEvidence | null> {
+): Promise<ShadowBanEvidence | null> {
+  if (!trustedShadowBanResultUrl(pageUrl)) return null;
   for (const read of readers) {
     try {
-      const evidence = extractNieShadowBanEvidence(pageUrl, await read());
+      const evidence = extractShadowBanEvidence(pageUrl, await read());
       if (evidence !== null) return evidence;
+    } catch {
+      // Try the next DOM-reading strategy. The page result remains authoritative.
+    }
+  }
+  return null;
+}
+
+export async function readShadowBanDetection(
+  pageUrl: string,
+  readers: readonly (() => Promise<string>)[],
+): Promise<ShadowBanDetection | null> {
+  if (!trustedShadowBanResultUrl(pageUrl)) return null;
+  for (const read of readers) {
+    try {
+      const detection = extractShadowBanDetection(pageUrl, await read());
+      if (detection !== null) return detection;
     } catch {
       // Try the next DOM-reading strategy. The page result remains authoritative.
     }
@@ -795,6 +844,7 @@ export class LiveAppointmentNavigator {
       requestSequence: 0,
       navigationSequence: 0,
       criticalProxyFailure: false,
+      proxyTransportFailure: false,
       actionRequestSequence: 0,
       actionNavigationSequence: 0,
     };
@@ -812,6 +862,7 @@ export class LiveAppointmentNavigator {
       if (frame !== page.mainFrame()) return;
       budget.navigationSequence += 1;
       budget.criticalProxyFailure = false;
+      budget.proxyTransportFailure = false;
     };
     const onRequestFailed = (request: import("playwright").Request): void => {
       if (!this.#initialRequestUsesProxy) return;
@@ -823,6 +874,7 @@ export class LiveAppointmentNavigator {
         SAFE_NAVIGATION_ERROR_CODES.has(code)
       ) {
         budget.criticalProxyFailure = true;
+        if (SAFE_PROXY_ERROR_CODES.has(code)) budget.proxyTransportFailure = true;
       }
     };
     page.on("request", onRequest);
@@ -925,6 +977,9 @@ export class LiveAppointmentNavigator {
       if (procedureStatus !== undefined) entryHttpStatus = procedureStatus;
     } catch (error) {
       if (error instanceof LiveNavigationError) throw error;
+      if (this.#initialRequestUsesProxy && budget.proxyTransportFailure) {
+        throw new LiveNavigationError("PROXY_TRANSPORT_ERROR");
+      }
       if (remainingMs(budget) <= 0) throw new LiveNavigationError("DEADLINE_EXCEEDED");
       if (isBrowserTimeout(error)) throw new LiveNavigationError("NETWORK_TIMEOUT");
       throw new LiveNavigationError("NAVIGATION_FAILED");
@@ -1471,6 +1526,16 @@ export class LiveAppointmentNavigator {
         await page.waitForTimeout(Math.min(this.#pollIntervalMs, requireRemaining(budget)));
         continue;
       }
+      const shadowBanDetection = await readShadowBanDetection(page.url(), [
+        () => page.locator("body").innerText({
+          timeout: Math.min(1_000, requireRemaining(budget)),
+        }),
+        () => page.evaluate(() => document.body?.innerText ?? ""),
+      ]);
+      if (shadowBanDetection !== null) {
+        await this.#observePageChange(page, observation, "AFTER", budget);
+        throw new LiveNavigationError("SHADOW_BAN", shadowBanDetection.evidence);
+      }
       if (observation.state === PageState.NO_SLOTS) {
         if (
           allowed.has(PageState.OFFICE) &&
@@ -1478,16 +1543,7 @@ export class LiveAppointmentNavigator {
         ) {
           return { ...observation, state: PageState.OFFICE };
         }
-        const shadowBanEvidence = await readNieShadowBanEvidence(page.url(), [
-          () => page.locator("body").innerText({
-            timeout: Math.min(1_000, requireRemaining(budget)),
-          }),
-          () => page.evaluate(() => document.body?.innerText ?? ""),
-        ]);
         await this.#observePageChange(page, observation, "AFTER", budget);
-        if (shadowBanEvidence !== null) {
-          throw new LiveNavigationError("NIE_SHADOW_BANNED", shadowBanEvidence);
-        }
         throw new LiveNavigationError("NO_SLOTS");
       }
       if (observation.state === PageState.INTERACTION_GATE) {
@@ -1800,7 +1856,6 @@ export class LiveAppointmentNavigator {
     await popup.waitForLoadState("load", {
       timeout: this.#transitionDwellMs,
     });
-    await popup.waitForTimeout(Math.min(500, this.#transitionDwellMs));
     await popup.waitForFunction(
       () => {
         for (const image of Array.from(document.images)) image.loading = "eager";

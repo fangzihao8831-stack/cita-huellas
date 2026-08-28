@@ -5,6 +5,9 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   InMemoryFinalSubmitDispatcher,
+  barcelonaContactPhoneProvider,
+  decideStoredRecovery,
+  decideUnknownReconciliation,
   createRunTimelineMonitor,
   finalizeLiveApplicantRuntime,
   publishApplicantConfirmation,
@@ -15,6 +18,7 @@ import {
   recordTimelineResult,
   runTimelineEnabled,
   runApplicantAttempt,
+  shouldRetainBrowserForManualIntervention,
   startRunTimelineMonitorBestEffort,
   type ApplicantAttemptExecution,
 } from "../src/app/applicant-attempt.js";
@@ -24,8 +28,19 @@ import {
   RunOutcome,
 } from "../src/domain/index.js";
 import type { LiveNetworkRoute } from "../src/network/index.js";
+import type { AuthoritativeBaselineOutcome } from "../src/browser/index.js";
 import type { LocalApplicant } from "../src/security/local-applicant-source.js";
 import { LatestLiveBrowserRetention } from "../src/app/live-browser-retention.js";
+
+describe("Barcelona SMS contact identity", () => {
+  it("uses the preallocated provider number for the CONTACT form so later code polling targets that number", async () => {
+    const phoneForContact = vi.fn(async () => "653276494");
+    const provider = barcelonaContactPhoneProvider({ phoneForContact });
+
+    await expect(provider?.()).resolves.toBe("653276494");
+    expect(phoneForContact).toHaveBeenCalledOnce();
+  });
+});
 
 const applicant: LocalApplicant = {
   id: "applicant-1",
@@ -48,6 +63,19 @@ const route: LiveNetworkRoute = {
 };
 
 describe("runTimelineEnabled", () => {
+  it("does not retain the live browser for an autonomous control timeout", () => {
+    expect(shouldRetainBrowserForManualIntervention({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      finalState: PageState.CONTACT,
+      reason: "CONTACT_CONTROLS_UNRESOLVED",
+    })).toBe(false);
+    expect(shouldRetainBrowserForManualIntervention({
+      outcome: RunOutcome.ACTION_REQUIRED,
+      finalState: PageState.IDENTITY,
+      reason: "IDENTITY_CONTROLS_UNRESOLVED",
+    })).toBe(false);
+  });
+
   it("keeps a completed attempt visible for two seconds before closing", async () => {
     vi.useFakeTimers();
     try {
@@ -282,6 +310,44 @@ describe("runApplicantAttempt", () => {
     });
   });
 
+  it("builds recovery-only work with the stored locator and booked document number", async () => {
+    const bookedApplicant = { ...applicant, documentNumber: "Y7654321Z" };
+    const execute = vi.fn<ApplicantAttemptExecution>().mockResolvedValue({
+      outcome: RunOutcome.CONFIRMED,
+      finalState: PageState.RECEIPT,
+      transitions: 3,
+      lastMarker: "recovery-receipt",
+    });
+
+    await runApplicantAttempt(
+      bookedApplicant,
+      { province: "MADRID", acceptableOffices: ["OFICINA A"] },
+      route,
+      {
+        execute,
+        routing: {
+          mode: "RECOVER_EXISTING",
+          locator: "LOC-STORED",
+          confirmation: {
+            locator: "LOC-STORED",
+            procedure: "TOMA DE HUELLAS",
+            office: "OFICINA A",
+            date: "2026-08-28",
+            time: "10:30",
+            source: "RECOVERED_EXISTING" as never,
+            confirmedAt: "2026-08-27T12:00:00.000Z",
+          },
+        },
+      },
+    );
+
+    expect(execute.mock.calls[0]?.[0].bookingCase).toMatchObject({
+      documentNumber: "Y7654321Z",
+      appointmentIntent: AppointmentIntent.RECOVER_EXISTING,
+      existingAppointmentLocator: "LOC-STORED",
+    });
+  });
+
   it("passes the configured persistent-profile policy unchanged to production execution", async () => {
     const execute = vi.fn<ApplicantAttemptExecution>().mockResolvedValue({
       outcome: RunOutcome.NO_AVAILABILITY,
@@ -330,6 +396,40 @@ describe("runApplicantAttempt", () => {
     expect(result).toEqual({ outcome: "EXISTING_APPOINTMENT" });
   });
 
+  it("rejects the route when autonomous contact controls time out", async () => {
+    await expect(runApplicantAttempt(
+      applicant,
+      { province: "ALICANTE", acceptableOffices: [] },
+      route,
+      {
+        execute: async () => ({
+          outcome: RunOutcome.ACTION_REQUIRED,
+          finalState: PageState.CONTACT,
+          transitions: 4,
+          lastMarker: "appointment-requested",
+          reason: "CONTACT_CONTROLS_UNRESOLVED",
+        }),
+      },
+    )).resolves.toEqual({ outcome: "PAGE_REJECTED" });
+  });
+
+  it("rejects the route when an earlier autonomous interactive page times out", async () => {
+    await expect(runApplicantAttempt(
+      applicant,
+      { province: "ALICANTE", acceptableOffices: [] },
+      route,
+      {
+        execute: async () => ({
+          outcome: RunOutcome.ACTION_REQUIRED,
+          finalState: PageState.IDENTITY,
+          transitions: 2,
+          lastMarker: "access-branch-selected",
+          reason: "IDENTITY_CONTROLS_UNRESOLVED",
+        }),
+      },
+    )).resolves.toEqual({ outcome: "PAGE_REJECTED" });
+  });
+
   it.each([
     [RunOutcome.RETRY_SCHEDULED, "NO_SLOTS", "NO_SLOTS"],
     [RunOutcome.FLOW_STALLED, "PROXY_TRANSPORT_ERROR", "PROXY_NO_RESPONSE"],
@@ -373,6 +473,45 @@ describe("runApplicantAttempt", () => {
 });
 
 describe("InMemoryFinalSubmitDispatcher", () => {
+  it("persists the unknown-result latch before the final click", async () => {
+    const order: string[] = [];
+    const dispatcher = new InMemoryFinalSubmitDispatcher(
+      { caseId: "case-1", runId: "run-1" },
+      undefined,
+      async () => { order.push("persist-result-unknown"); },
+    );
+    await prepareDispatcher(dispatcher);
+
+    await dispatcher.dispatch({
+      bookingCaseId: "case-1",
+      operation: AppointmentIntent.CREATE_NEW,
+      perform: async () => {
+        order.push("final-click");
+        return "submitted";
+      },
+    });
+
+    expect(order).toEqual(["persist-result-unknown", "final-click"]);
+  });
+
+  it("does not click final submit when the durable unknown-result latch fails", async () => {
+    const dispatcher = new InMemoryFinalSubmitDispatcher(
+      { caseId: "case-1", runId: "run-1" },
+      undefined,
+      async () => { throw new Error("disk full"); },
+    );
+    await prepareDispatcher(dispatcher);
+    const perform = vi.fn(async () => "submitted");
+
+    await expect(dispatcher.dispatch({
+      bookingCaseId: "case-1",
+      operation: AppointmentIntent.CREATE_NEW,
+      perform,
+    })).rejects.toThrow("disk full");
+    expect(perform).not.toHaveBeenCalled();
+    expect(dispatcher.claimed).toBe(false);
+  });
+
   it("permits only one final submit in one attempt", async () => {
     const dispatcher = new InMemoryFinalSubmitDispatcher({
       caseId: "case-1",
@@ -443,6 +582,133 @@ describe("InMemoryFinalSubmitDispatcher", () => {
     expect(perform).not.toHaveBeenCalled();
   });
 });
+
+describe("RESULT_UNKNOWN authoritative reconciliation", () => {
+  it("permits create-new only after an explicit empty result and proven reset", async () => {
+    const bookingCase = await runCase();
+    const proof: AuthoritativeBaselineOutcome = {
+      kind: "AUTHORITATIVE" as const,
+      proof: {
+        state: PageState.UNKNOWN_PAGE,
+        fingerprint: "sha256:empty",
+        checkedAt: "2026-08-27T12:10:00.000Z",
+        candidates: [],
+        explicitEmpty: true,
+      },
+    };
+
+    expect(decideUnknownReconciliation(bookingCase, proof)).toEqual({
+      kind: "ACTION_REQUIRED",
+      reason: "AUTHORITATIVE_RESULT_AMBIGUOUS",
+    });
+    expect(decideUnknownReconciliation(bookingCase, {
+      ...proof,
+      reset: {
+        state: PageState.PROVINCE,
+        fingerprint: "sha256:fresh-entry",
+        observedAt: "2026-08-27T12:10:01.000Z",
+        slotMarkerCleared: true,
+      },
+    })).toEqual({ kind: "CREATE_NEW" });
+  });
+
+  it("turns one matching authoritative appointment into recovery", async () => {
+    const bookingCase = await runCase();
+    const candidate = {
+      locator: "LOC-RECONCILED",
+      documentType: bookingCase.documentType,
+      documentNumber: bookingCase.documentNumber,
+      procedure: bookingCase.procedure,
+      office: "OFICINA A",
+      date: "2026-08-28",
+      time: "10:30",
+    };
+
+    expect(decideUnknownReconciliation(bookingCase, {
+      kind: "AUTHORITATIVE",
+      proof: {
+        state: PageState.RECEIPT,
+        fingerprint: "sha256:appointment",
+        checkedAt: "2026-08-27T12:10:00.000Z",
+        candidates: [candidate],
+        explicitEmpty: false,
+      },
+    })).toMatchObject({
+      kind: "RECOVER_EXISTING",
+      candidate,
+      confirmation: {
+        locator: "LOC-RECONCILED",
+        source: "POST_SUBMIT_LOOKUP",
+      },
+    });
+  });
+});
+
+describe("stored confirmation recovery", () => {
+  it("recovers only the authoritative appointment matching the stored locator and booked document", async () => {
+    const created = await runCase();
+    const bookingCase = {
+      ...created,
+      appointmentIntent: AppointmentIntent.RECOVER_EXISTING,
+      existingAppointmentLocator: "LOC-STORED",
+    };
+    const matching = {
+      locator: "LOC-STORED",
+      documentType: bookingCase.documentType,
+      documentNumber: bookingCase.documentNumber,
+      procedure: bookingCase.procedure,
+      office: "OFICINA A",
+      date: "2026-08-28",
+      time: "10:30",
+    };
+    const authoritative = {
+      kind: "AUTHORITATIVE" as const,
+      proof: {
+        state: PageState.RECEIPT,
+        fingerprint: "sha256:stored",
+        checkedAt: "2026-08-27T12:10:00.000Z",
+        candidates: [matching],
+        explicitEmpty: false,
+      },
+    } satisfies AuthoritativeBaselineOutcome;
+
+    expect(decideStoredRecovery(bookingCase, authoritative)).toEqual({
+      kind: "RECOVER_EXISTING",
+      finalState: PageState.RECEIPT,
+      candidate: matching,
+    });
+    expect(decideStoredRecovery(bookingCase, {
+      ...authoritative,
+      proof: {
+        ...authoritative.proof,
+        candidates: [{ ...matching, locator: "LOC-OTHER" }],
+      },
+    })).toEqual({
+      kind: "ACTION_REQUIRED",
+      reason: "LOCATOR_NOT_FOUND",
+    });
+  });
+});
+
+async function prepareDispatcher(dispatcher: InMemoryFinalSubmitDispatcher): Promise<void> {
+  await dispatcher.prepareReview({
+    checkpoint: {
+      state: PageState.REVIEW,
+      handlerId: "review",
+      marker: "review-verified",
+      fingerprint: "sha256:review",
+      transition: 1,
+    },
+    reviewSummaryHash: "sha256:summary",
+    reviewSummary: {
+      applicantHash: "sha256:applicant",
+      procedure: "POLICIA-TOMA DE HUELLA",
+      office: "OFICINA A",
+      date: "2026-08-03",
+      time: "10:00",
+    },
+  });
+}
 
 describe("publishApplicantConfirmation", () => {
   it("persists website confirmation before PDF processing and contains callback rejection", async () => {

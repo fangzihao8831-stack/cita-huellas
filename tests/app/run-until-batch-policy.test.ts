@@ -10,7 +10,7 @@ describe("start batch run-until policy", () => {
     });
   });
 
-  it.each(["OPTIONS", "SLOT", "VERIFICATION", "REVIEW"] as const)(
+  it.each(["OPTIONS", "SLOT", "VERIFICATION", "VERIFICATION_FILLED", "REVIEW"] as const)(
     "uses one browser and forbids confirmed-applicant disabling when stopping at %s",
     (runUntil) => {
       expect(createRunUntilBatchPolicy(runUntil, 4)).toEqual({

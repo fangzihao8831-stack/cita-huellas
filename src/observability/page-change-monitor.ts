@@ -116,24 +116,6 @@ function responseCookieNames(value: string | undefined): string[] {
     .filter((name): name is string => name !== null && name !== ""))].sort();
 }
 
-function screenshotAllowed(state: PageState): boolean {
-  return [
-    "PROVINCE",
-    "PROCEDURE",
-    "INFORMATION",
-    "ACCESS_BRANCH",
-    "OPTIONS",
-    "OFFICE",
-    "SLOT",
-    "NO_SLOTS",
-    "NO_AVAILABILITY",
-    "INTERACTION_GATE",
-    "INTERACTION_REQUIRED",
-    "BLOCKED",
-    "SITE_ERROR",
-  ].includes(state);
-}
-
 function errorDigest(error: unknown): string {
   return digest(error instanceof Error ? error.name : typeof error);
 }
@@ -389,18 +371,13 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       const previousElements = new Set(this.#previous?.elements ?? []);
       const currentElements = new Set(current.elements);
       const screenshotName = `${String(input.transition).padStart(3, "0")}-${input.phase.toLowerCase()}.png`;
-      const screenshot = screenshotAllowed(input.state)
-        ? `${this.#screenshotReference}/${screenshotName}`
-        : null;
-      if (screenshot !== null) {
-        await mkdir(this.#screenshotsDirectory, { recursive: true });
-        await input.page.screenshot({
-          path: resolve(this.#screenshotsDirectory, screenshotName),
-          fullPage: true,
-          animations: "disabled",
-          mask: [input.page.locator("input, textarea, select, [contenteditable=true]")],
-        });
-      }
+      const screenshot = `${this.#screenshotReference}/${screenshotName}`;
+      await mkdir(this.#screenshotsDirectory, { recursive: true });
+      await input.page.screenshot({
+        path: resolve(this.#screenshotsDirectory, screenshotName),
+        fullPage: true,
+        animations: "disabled",
+      });
       const record = {
         event: "PAGE_STATE",
         phase: input.phase,
@@ -417,7 +394,6 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
         elementCount: current.elements.length,
         capabilities: current.capabilities,
         screenshot,
-        screenshotSkipped: screenshot === null ? "SENSITIVE_STATE" : null,
         diagnostics,
       };
       this.#previous = current;
@@ -462,7 +438,6 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       this.#page !== null &&
       !this.#page.isClosed() &&
       failureState !== undefined &&
-      screenshotAllowed(failureState) &&
       this.#page.url() === this.#lastObservedPageUrl &&
       currentContentHash !== null &&
       currentContentHash === this.#lastObservedContentHash
@@ -476,7 +451,6 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
           path: resolve(this.#screenshotsDirectory, screenshotName),
           fullPage: true,
           animations: "disabled",
-          mask: [this.#page.locator("input, textarea, select, [contenteditable=true]")],
         });
       } catch {
         screenshot = null;

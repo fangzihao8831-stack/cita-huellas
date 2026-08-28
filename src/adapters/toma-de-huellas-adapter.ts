@@ -1,12 +1,13 @@
 import type { Page } from "playwright";
 
-import { readNieShadowBanEvidence } from "../browser/live-appointment-navigation.js";
+import { readShadowBanDetection } from "../browser/live-appointment-navigation.js";
 import type { BookingCase } from "../domain/index.js";
 import { AppointmentIntent, PageState, RunOutcome } from "../domain/index.js";
 import type { ErrorEvidence } from "../errors/index.js";
 import {
   HandlerConditionError,
   createTomaDeHuellasHandlers,
+  controlsUnresolvedReason,
   findEarliestSlot,
   type RandomIndex,
   type VerifiedPageHandler,
@@ -37,6 +38,7 @@ import type { PageChangeObserver } from "../observability/index.js";
 import { VerificationWorkflowError } from "../interaction/verification.js";
 import { createDomReviewSummaryProvider } from "./dom-production-providers.js";
 import type { RunUntilCheckpoint } from "./run-until-policy.js";
+import { CONTROL_READINESS_TIMEOUT_MS } from "../runtime/control-readiness.js";
 
 export interface AdapterTerminalTransitionInput {
   readonly finalState: PageState;
@@ -92,7 +94,7 @@ export interface TomaDeHuellasAdapterOptions {
   readonly verification?: (
     page: Page,
     recovery: VerificationReloadRecovery,
-  ) => Promise<void>;
+  ) => Promise<"FILLED" | void>;
   readonly contactPhoneProvider?: () => Promise<string>;
   readonly confirmationProvider?: (
     page: Page,
@@ -134,6 +136,22 @@ export interface AdapterRunResult {
 }
 
 class AdapterDeadlineError extends Error {}
+
+/** A redirect replaced the document repeatedly throughout the bounded wait. */
+class PostNavigationObservationTimeoutError extends Error {}
+
+const POST_NAVIGATION_OBSERVATION_POLL_MS = 50;
+
+function isTransientPostNavigationObservationError(error: unknown): boolean {
+  return error instanceof Error &&
+    /execution context was destroyed|cannot find context with specified id|most likely because of a navigation|frame was detached|element is not attached/i
+      .test(error.message);
+}
+
+function isPostNavigationLoadTimeout(error: unknown): boolean {
+  return error instanceof Error &&
+    /^page\.waitForLoadState: Timeout \d+ms exceeded\.$/.test(error.message);
+}
 
 function recognizeAdapterState(
   recognizer: PageRecognizer,
@@ -216,19 +234,47 @@ async function observePostActionPage(
   page: Page,
   extractor: CapabilityExtractor,
   recognizer: PageRecognizer,
+  deadlineAt: number,
 ): Promise<{ capabilities: PageCapabilities; state: PageState }> {
-  let capabilities = await adaptCapabilities(page, await extractor.extract(page));
-  let state = recognizeAdapterState(recognizer, capabilities);
-  for (
-    let attempt = 0;
-    state === PageState.UNKNOWN_PAGE && attempt < 20;
-    attempt += 1
-  ) {
-    await page.waitForTimeout(25);
-    capabilities = await adaptCapabilities(page, await extractor.extract(page));
-    state = recognizeAdapterState(recognizer, capabilities);
-  }
-  return { capabilities, state };
+  do {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) throw new PostNavigationObservationTimeoutError();
+    try {
+      // A navigation can begin after an earlier action's load-state call has
+      // already resolved against the old document. Re-check it for every
+      // extraction attempt, then read the current document only.
+      await page.waitForLoadState("domcontentloaded", { timeout: remainingMs });
+      let capabilities = await adaptCapabilities(
+        page,
+        await extractor.extract(page),
+      );
+      let state = recognizeAdapterState(recognizer, capabilities);
+      for (
+        let attempt = 0;
+        state === PageState.UNKNOWN_PAGE && attempt < 20;
+        attempt += 1
+      ) {
+        const unknownPageRemainingMs = deadlineAt - Date.now();
+        if (unknownPageRemainingMs <= 0) {
+          throw new PostNavigationObservationTimeoutError();
+        }
+        await page.waitForTimeout(Math.min(25, unknownPageRemainingMs));
+        capabilities = await adaptCapabilities(page, await extractor.extract(page));
+        state = recognizeAdapterState(recognizer, capabilities);
+      }
+      return { capabilities, state };
+    } catch (error) {
+      if (isPostNavigationLoadTimeout(error)) {
+        throw new PostNavigationObservationTimeoutError();
+      }
+      if (!isTransientPostNavigationObservationError(error)) throw error;
+      const retryRemainingMs = deadlineAt - Date.now();
+      if (retryRemainingMs <= 0) throw new PostNavigationObservationTimeoutError();
+      await page.waitForTimeout(
+        Math.min(POST_NAVIGATION_OBSERVATION_POLL_MS, retryRemainingMs),
+      );
+    }
+  } while (true);
 }
 
 /**
@@ -240,10 +286,20 @@ async function observePostVerificationPage(
   page: Page,
   extractor: CapabilityExtractor,
   recognizer: PageRecognizer,
+  deadlineAt: number,
+  returnChangedPage: boolean,
 ): Promise<{ capabilities: PageCapabilities; state: PageState }> {
-  const deadlineAt = Date.now() + 2_000;
-  let observation = await observePostActionPage(page, extractor, recognizer);
+  let observation = await observePostActionPage(
+    page,
+    extractor,
+    recognizer,
+    deadlineAt,
+  );
   do {
+    if (
+      returnChangedPage &&
+      requiresPreTerminalShadowBanEvidence(observation.state)
+    ) return observation;
     if (hasCapability(observation.capabilities, "reviewSummary")) {
       return { ...observation, state: PageState.REVIEW };
     }
@@ -251,7 +307,12 @@ async function observePostVerificationPage(
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs <= 0) return observation;
     await page.waitForTimeout(Math.min(100, remainingMs));
-    observation = await observePostActionPage(page, extractor, recognizer);
+    observation = await observePostActionPage(
+      page,
+      extractor,
+      recognizer,
+      deadlineAt,
+    );
   } while (true);
 }
 
@@ -265,6 +326,16 @@ function isAllowedAfterInteraction(state: PageState): boolean {
     PageState.BLOCKED,
     PageState.SITE_ERROR,
   ].includes(state);
+}
+
+/**
+ * These states can otherwise terminate a run-until attempt before #terminal
+ * reads the trusted result page. Other states reach #terminal normally.
+ */
+function requiresPreTerminalShadowBanEvidence(state: PageState): boolean {
+  return state === PageState.NO_SLOTS ||
+    state === PageState.UNKNOWN_PAGE ||
+    state === PageState.AMBIGUOUS_PAGE;
 }
 
 function isBrowserTimeoutError(error: unknown): boolean {
@@ -357,6 +428,10 @@ export class TomaDeHuellasAdapter {
         remember: (marker) => this.#session.rememberSelectedSlot(marker),
       },
       finalSubmitDispatcher: this.#dispatcher,
+      controlReadinessTimeoutMs: Math.min(
+        CONTROL_READINESS_TIMEOUT_MS,
+        maxStateDwellMs,
+      ),
       ...(this.#randomOfficeIndex === undefined
         ? {}
         : { randomOfficeIndex: this.#randomOfficeIndex }),
@@ -452,6 +527,14 @@ export class TomaDeHuellasAdapter {
           page,
           capabilities: beforeCapabilities,
         });
+        const preTerminalShadowBan = await this.#preTerminalShadowBan(
+          page,
+          beforeState,
+          transition,
+          lastMarker,
+          wallDeadlineAt,
+        );
+        if (preTerminalShadowBan !== null) return preTerminalShadowBan;
         const beforeError = await this.#terminalError(
           beforeState,
           transition,
@@ -508,7 +591,10 @@ export class TomaDeHuellasAdapter {
             beforeCapabilities,
             transition,
             lastMarker,
-            Math.min(wallDeadlineAt, Date.now() + deadlineMs),
+            Math.min(
+              wallDeadlineAt,
+              Date.now() + Math.min(CONTROL_READINESS_TIMEOUT_MS, maxStateDwellMs),
+            ),
           );
           if (interaction) return interaction;
           previousState = PageState.INTERACTION_GATE;
@@ -585,6 +671,23 @@ export class TomaDeHuellasAdapter {
           resumeCheckpoint = null;
         }
         if (!(await this.#bounded(() => handler.verifyPrecondition(before), wallDeadlineAt))) {
+          const reason = controlsUnresolvedReason(beforeState);
+          if (reason !== null) {
+            if (this.#runUntil !== null) {
+              return this.#actionRequired({
+                finalState: beforeState,
+                transitions: transition,
+                lastMarker,
+                reason: `RUN_UNTIL_${reason}`,
+              });
+            }
+            return this.#stalled(
+              beforeState,
+              transition,
+              lastMarker,
+              `${beforeState}_CONTROLS_TIMEOUT`,
+            );
+          }
           throw new HandlerConditionError("PRECONDITION", handler.id);
         }
 
@@ -639,14 +742,34 @@ export class TomaDeHuellasAdapter {
 
         const action = await this.#bounded(() => handler.execute(before), wallDeadlineAt);
         if (beforeState === PageState.REVIEW) finalSubmitReturned = true;
-        await this.#bounded(
-          () => page.waitForLoadState("domcontentloaded"),
-          wallDeadlineAt,
-        );
-        const after = await this.#bounded(
-          () => observePostActionPage(page, this.#extractor, this.#recognizer),
-          wallDeadlineAt,
-        );
+        let after: { capabilities: PageCapabilities; state: PageState };
+        try {
+          after = await this.#bounded(
+            () => observePostActionPage(
+              page,
+              this.#extractor,
+              this.#recognizer,
+              Math.min(
+                wallDeadlineAt,
+                Date.now() + Math.min(
+                  CONTROL_READINESS_TIMEOUT_MS,
+                  maxStateDwellMs,
+                ),
+              ),
+            ),
+            wallDeadlineAt,
+          );
+        } catch (error) {
+          if (error instanceof PostNavigationObservationTimeoutError) {
+            return this.#stalled(
+              beforeState,
+              transition + 1,
+              lastMarker,
+              "POST_NAVIGATION_OBSERVATION_TIMEOUT",
+            );
+          }
+          throw error;
+        }
         const afterState = after.state;
         await this.#observePageChange({
           phase: "AFTER",
@@ -655,6 +778,14 @@ export class TomaDeHuellasAdapter {
           page,
           capabilities: after.capabilities,
         });
+        const postActionShadowBan = await this.#preTerminalShadowBan(
+          page,
+          afterState,
+          transition + 1,
+          action.marker,
+          wallDeadlineAt,
+        );
+        if (postActionShadowBan !== null) return postActionShadowBan;
         const postActionRunUntilStop = this.#runUntilStop(
           afterState,
           transition + 1,
@@ -793,6 +924,38 @@ export class TomaDeHuellasAdapter {
     await this.#pageChangeObserver.observe(input);
   }
 
+  async #preTerminalShadowBan(
+    page: Page,
+    state: PageState,
+    transitions: number,
+    lastMarker: string | null,
+    wallDeadlineAt: number,
+  ): Promise<AdapterRunResult | null> {
+    if (
+      this.#runUntil === null ||
+      !requiresPreTerminalShadowBanEvidence(state)
+    ) return null;
+    const shadowBanDetection = await this.#bounded(
+      () => readShadowBanDetection(page.url(), [
+        () => page.locator("body").innerText({ timeout: 1_000 }),
+        () => page.evaluate(() => document.body?.innerText ?? ""),
+      ]),
+      wallDeadlineAt,
+    );
+    return shadowBanDetection === null
+      ? null
+      : {
+          outcome: RunOutcome.SHADOW_BAN,
+          finalState: PageState.SHADOW_BAN,
+          transitions,
+          lastMarker,
+          reason: "SHADOW_BAN",
+          ...(shadowBanDetection.evidence === undefined
+            ? {}
+            : { shadowBanEvidence: shadowBanDetection.evidence }),
+        };
+  }
+
   async #terminal(
     page: Page,
     state: PageState,
@@ -800,24 +963,26 @@ export class TomaDeHuellasAdapter {
     lastMarker: string | null,
     wallDeadlineAt: number,
   ): Promise<AdapterRunResult | null> {
+    const shadowBanDetection = await this.#bounded(
+      () => readShadowBanDetection(page.url(), [
+        () => page.locator("body").innerText({ timeout: 1_000 }),
+        () => page.evaluate(() => document.body?.innerText ?? ""),
+      ]),
+      wallDeadlineAt,
+    );
+    if (shadowBanDetection !== null) {
+      return {
+        outcome: RunOutcome.SHADOW_BAN,
+        finalState: PageState.SHADOW_BAN,
+        transitions,
+        lastMarker,
+        reason: "SHADOW_BAN",
+        ...(shadowBanDetection.evidence === undefined
+          ? {}
+          : { shadowBanEvidence: shadowBanDetection.evidence }),
+      };
+    }
     if (state === PageState.NO_SLOTS) {
-      const shadowBanEvidence = await this.#bounded(
-        () => readNieShadowBanEvidence(page.url(), [
-          () => page.locator("body").innerText({ timeout: 1_000 }),
-          () => page.evaluate(() => document.body?.innerText ?? ""),
-        ]),
-        wallDeadlineAt,
-      );
-      if (shadowBanEvidence !== null) {
-        return {
-          outcome: RunOutcome.NIE_SHADOW_BANNED,
-          finalState: PageState.NIE_SHADOW_BANNED,
-          transitions,
-          lastMarker,
-          reason: "NIE_SHADOW_BANNED",
-          shadowBanEvidence,
-        };
-      }
       return {
         outcome: RunOutcome.RETRY_SCHEDULED,
         finalState: state,
@@ -896,7 +1061,9 @@ export class TomaDeHuellasAdapter {
     }
     const requestedState = requested === "VERIFICATION"
       ? PageState.INTERACTION_GATE
-      : PageState[requested];
+      : requested === "VERIFICATION_FILLED"
+        ? null
+        : PageState[requested];
     if (state === requestedState) {
       return {
         outcome: RunOutcome.ACTION_REQUIRED,
@@ -1021,28 +1188,75 @@ export class TomaDeHuellasAdapter {
     if (!this.#verificationAttempted && this.#verification) {
       this.#verificationAttempted = true;
       try {
-        await this.#verification(page, {
+        const verificationResult = await this.#verification(page, {
           restoreAppointmentSelection: () =>
             this.#restoreAppointmentSelectionAfterVerificationReload(
               page,
               wallDeadlineAt,
             ),
         });
+        if (this.#runUntil === "VERIFICATION_FILLED") {
+          if (verificationResult !== "FILLED") {
+            return failure("RUN_UNTIL_VERIFICATION_FILL_UNCONFIRMED");
+          }
+          return this.#actionRequired({
+            finalState: PageState.INTERACTION_GATE,
+            transitions,
+            lastMarker,
+            reason: "RUN_UNTIL_VERIFICATION_FILLED",
+          });
+        }
       } catch (error) {
+        if (error instanceof PostNavigationObservationTimeoutError) {
+          return this.#stalled(
+            PageState.INTERACTION_GATE,
+            transitions,
+            lastMarker,
+            "POST_NAVIGATION_OBSERVATION_TIMEOUT",
+          );
+        }
         if (error instanceof VerificationWorkflowError) {
-          return failure(error.code);
+          return failure(
+            error.code === "VERIFICATION_IMAGE_NOT_FOUND" ||
+              error.code === "VERIFICATION_INPUT_NOT_FOUND"
+              ? "VERIFICATION_CONTROLS_UNRESOLVED"
+              : error.code,
+          );
         }
         throw error;
       }
     }
-    const afterVerification = await this.#bounded(
-      () => observePostVerificationPage(
-        page,
-        this.#extractor,
-        this.#recognizer,
-      ),
+    let afterVerification: { capabilities: PageCapabilities; state: PageState };
+    try {
+      afterVerification = await this.#bounded(
+        () => observePostVerificationPage(
+          page,
+          this.#extractor,
+          this.#recognizer,
+          wallDeadlineAt,
+          this.#runUntil !== null,
+        ),
+        wallDeadlineAt,
+      );
+    } catch (error) {
+      if (error instanceof PostNavigationObservationTimeoutError) {
+        return this.#stalled(
+          PageState.INTERACTION_GATE,
+          transitions,
+          lastMarker,
+          "POST_NAVIGATION_OBSERVATION_TIMEOUT",
+        );
+      }
+      throw error;
+    }
+    const postVerificationShadowBan = await this.#preTerminalShadowBan(
+      page,
+      afterVerification.state,
+      transitions + 1,
+      lastMarker,
       wallDeadlineAt,
     );
+    if (postVerificationShadowBan !== null) return postVerificationShadowBan;
     const runUntilStop = this.#runUntilStop(
       afterVerification.state,
       transitions + 1,
@@ -1091,7 +1305,12 @@ export class TomaDeHuellasAdapter {
     wallDeadlineAt: number,
   ): Promise<boolean> {
     const observed = await this.#bounded(
-      () => observePostActionPage(page, this.#extractor, this.#recognizer),
+      () => observePostActionPage(
+        page,
+        this.#extractor,
+        this.#recognizer,
+        Math.min(wallDeadlineAt, Date.now() + CONTROL_READINESS_TIMEOUT_MS),
+      ),
       wallDeadlineAt,
     );
     if (observed.state !== PageState.INTERACTION_GATE) return false;

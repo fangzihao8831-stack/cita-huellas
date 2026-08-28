@@ -61,7 +61,8 @@ describe("中文统一入口", () => {
     ["2", "OPTIONS"],
     ["3", "SLOT"],
     ["4", "VERIFICATION"],
-    ["5", "REVIEW"],
+    ["5", "VERIFICATION_FILLED"],
+    ["6", "REVIEW"],
   ] as const)(
     "运行到中文选项 %s 时启动同一个 start，并选择停止点 %s",
     async (choice, checkpoint) => {
@@ -114,7 +115,7 @@ describe("中文统一入口", () => {
   });
 
   it("sets both start controls for a checkpoint plus a case limit", async () => {
-    const fixture = cliFixture(["1", "4", "3", "7", "0"]);
+    const fixture = cliFixture(["1", "5", "3", "7", "0"]);
 
     await runChineseCli(fixture.dependencies);
 
@@ -122,7 +123,7 @@ describe("中文统一入口", () => {
       "start",
       undefined,
       {
-        CITA_RUN_UNTIL: "VERIFICATION",
+        CITA_RUN_UNTIL: "VERIFICATION_FILLED",
         CITA_CASE_LIMIT: "7",
       },
     );
@@ -134,7 +135,7 @@ describe("中文统一入口", () => {
     await runChineseCli(fixture.dependencies);
 
     expect(fixture.execute).not.toHaveBeenCalled();
-    expect(fixture.output.join("\n")).toContain("请输入 0 到 5");
+    expect(fixture.output.join("\n")).toContain("请输入 0 到 6");
   });
 
   it("退出时不执行任何现有命令", async () => {
