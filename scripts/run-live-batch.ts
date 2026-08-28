@@ -45,7 +45,10 @@ import {
   withPdfStatus,
   type AppointmentStatusRecord,
 } from "../src/booking/appointment-status-store.js";
-import { loadDiscordNotificationConfig } from "../src/notifications/discord-config.js";
+import {
+  discordNotificationConfigFromUnifiedSettings,
+  type DiscordNotificationConfig,
+} from "../src/notifications/discord-config.js";
 import { DiscordWebhookClient } from "../src/notifications/discord-webhook-client.js";
 import { DiscordRemoteStatus } from "../src/notifications/discord-remote-status.js";
 import { applicantCaseFingerprint } from "../src/security/applicant-case-fingerprint.js";
@@ -60,6 +63,15 @@ import {
   loadUnifiedSettings,
   type UnifiedSettingsSnapshot,
 } from "../src/config/unified-settings.js";
+import {
+  autoFicationsConfigFromUnifiedSettings,
+  autoFicationsConfigForProvince,
+  type AutoFicationsConfig,
+} from "../src/sms/autofications-config.js";
+import {
+  debugModeStateFromUnifiedSettings,
+  type DebugModeState,
+} from "../src/observability/debug-mode.js";
 
 interface BatchApplicantRecord {
   readonly id: string;
@@ -122,6 +134,20 @@ export function liveNetworkSettingsFromUnifiedSettings(
     persistentProfiles: settings.profiles.enabled,
     maxPersistentProfiles: settings.profiles.maxProfiles,
     onExitIpChange: "switch-profile",
+  });
+}
+
+export function integrationSettingsFromUnifiedSettings(
+  settings: UnifiedSettingsSnapshot,
+): Readonly<{
+  autoVerification: AutoFicationsConfig | null;
+  discord: DiscordNotificationConfig;
+  debug: DebugModeState;
+}> {
+  return Object.freeze({
+    autoVerification: autoFicationsConfigFromUnifiedSettings(settings.autoVerification),
+    discord: discordNotificationConfigFromUnifiedSettings(settings.discordWebhook),
+    debug: debugModeStateFromUnifiedSettings(settings.debug),
   });
 }
 
@@ -337,6 +363,7 @@ async function runBatch(
   // One immutable snapshot governs the entire batch. File edits apply next run.
   const unifiedSettings = await loadUnifiedSettings(workspace);
   const settings = liveNetworkSettingsFromUnifiedSettings(unifiedSettings);
+  const integrations = integrationSettingsFromUnifiedSettings(unifiedSettings);
   const caseLimit = unifiedSettings.runtime.caseLimit;
   const source = await readLocalApplicants(sourcePath);
   const restartWork = await buildRestartSafeBatchWork(
@@ -396,7 +423,7 @@ async function runBatch(
       confirmationPending: work.confirmationPending,
     };
   });
-  const discord = createDiscordRemoteStatus(localAppData);
+  const discord = createDiscordRemoteStatus(localAppData, integrations.discord);
   if (discord !== null) {
     try {
       await discord.initialize(selectedWork.map(({ applicant }) => ({
@@ -436,6 +463,8 @@ async function runBatch(
           statusStore,
           appointmentStatusStore,
           discord,
+          integrations.autoVerification,
+          integrations.debug,
         );
         const rotatedAttempt = preserveShadowBanOnRotationFailure(
           applicant.activeDocument,
@@ -511,6 +540,8 @@ async function runOne(
   applicantStatusStore: Pick<ApplicantStatusStore, "disable">,
   appointmentStatusStore: AppointmentStatusStore,
   discord?: DiscordRemoteStatus | null,
+  autoVerification?: AutoFicationsConfig | null,
+  debugModeState?: DebugModeState,
 ): Promise<BatchAttemptResult> {
   const target = applicant.targets[applicant.targetIndex];
   if (target === undefined) throw new FatalBatchAttemptError("INVALID_TARGET_INDEX");
@@ -538,14 +569,18 @@ async function runOne(
         signal,
         workspaceRoot: workspace,
         environment: process.env,
+        ...(autoVerification === undefined ? {} : {
+          autoFicationsConfig: autoFicationsConfigForProvince(
+            target.province,
+            autoVerification,
+          ),
+        }),
+        ...(debugModeState === undefined ? {} : { debugModeState }),
         profileSettings: {
           persistentProfiles: settings.persistentProfiles,
           maxPersistentProfiles: settings.maxPersistentProfiles,
           onExitIpChange: settings.onExitIpChange,
         },
-        ...(process.env.CAPTCHA_MODEL_EVAL_DIR === undefined
-          ? {}
-          : { verificationModelEvalDir: process.env.CAPTCHA_MODEL_EVAL_DIR }),
         verificationLog: (line) => {
           reporter.structuredLine(line);
           const step = discordStep(line);
@@ -742,8 +777,10 @@ export function createDurableConfirmationHandlers(input: {
   };
 }
 
-function createDiscordRemoteStatus(localAppData: string): DiscordRemoteStatus | null {
-  const config = loadDiscordNotificationConfig(process.env);
+function createDiscordRemoteStatus(
+  localAppData: string,
+  config: DiscordNotificationConfig,
+): DiscordRemoteStatus | null {
   if (!config.enabled) return null;
   const client = new DiscordWebhookClient({
     timeoutMs: config.webhookTimeoutMs,

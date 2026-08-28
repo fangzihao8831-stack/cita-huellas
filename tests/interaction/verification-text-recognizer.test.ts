@@ -173,6 +173,27 @@ describe("recognizeVerificationText", () => {
     );
   });
 
+  it("can force the bundled model even when the process environment requests another directory", async () => {
+    vi.stubEnv("CAPTCHA_MODEL_EVAL_DIR", "ENVIRONMENT-MODEL");
+    const process = fakeProcess();
+    const spawn = vi.fn<VerificationModelSpawn>(() => process.child);
+    const promise = recognizeVerificationText(PNG, {
+      allowEnvironmentModelOverride: false,
+      fileExists: () => true,
+      spawn,
+      log: () => undefined,
+    });
+    void promise.catch(() => undefined);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(spawn.mock.calls[0]?.[0]).toBe(
+      join(REPOSITORY_MODEL_DIR, ".venv", "Scripts", "python.exe"),
+    );
+    process.stdout.end("{}");
+    process.emitter.emit("close", 0, null);
+    await expect(promise).rejects.toBeInstanceOf(VerificationTextRecognizerError);
+  });
+
   it("rejects malformed, oversized and over-dimension PNG input before spawning Python", async () => {
     const oversized = Buffer.alloc(MAX_MODEL_INPUT_BYTES + 1);
     PNG.copy(oversized);

@@ -8,6 +8,39 @@ export interface AutoFicationsConfig {
   readonly minimumBalance: number;
 }
 
+export interface UnifiedAutoFicationsCredentials {
+  readonly username: string;
+  readonly apiKey: string;
+}
+
+export function autoFicationsConfigFromUnifiedSettings(
+  credentials: UnifiedAutoFicationsCredentials,
+): AutoFicationsConfig | null {
+  const username = credentials.username.trim();
+  const apiKey = credentials.apiKey.trim();
+  if (username === "" && apiKey === "") return null;
+  if (username === "" || apiKey === "") {
+    throw new Error("INVALID_UNIFIED_SETTINGS:autoVerification credentials");
+  }
+  return Object.freeze({
+    username,
+    apiKey,
+    country: "ES",
+    website: "4146",
+    pollIntervalMs: 20_000,
+    timeoutMs: 180_000,
+    minimumBalance: 2,
+  });
+}
+
+export function autoFicationsConfigForProvince(
+  province: string,
+  config: AutoFicationsConfig | null,
+): AutoFicationsConfig | null {
+  if (resolveProvinceAlias(province) !== "BARCELONA") return null;
+  return config;
+}
+
 export function loadAutoFicationsConfig(
   environment: NodeJS.ProcessEnv = process.env,
 ): AutoFicationsConfig | null {

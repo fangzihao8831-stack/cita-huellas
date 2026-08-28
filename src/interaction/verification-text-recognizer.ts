@@ -73,6 +73,8 @@ export type VerificationModelSpawn = (
 
 export interface VerificationTextRecognizerOptions {
   readonly modelEvalDir?: string;
+  /** Production callers set false so environment cannot replace the bundled model. */
+  readonly allowEnvironmentModelOverride?: boolean;
   readonly timeoutMs?: number;
   readonly log?: (message: string) => void;
   /** Test seam for proving the exact executable, arguments and stdin bytes. */
@@ -126,7 +128,9 @@ export async function recognizeVerificationText(
   validateModelInput(image);
   const configuredDir = [
     options.modelEvalDir,
-    process.env.CAPTCHA_MODEL_EVAL_DIR,
+    ...(options.allowEnvironmentModelOverride === false
+      ? []
+      : [process.env.CAPTCHA_MODEL_EVAL_DIR]),
   ].find((value) => value !== undefined && value.trim() !== "");
   const modelDir =
     configuredDir === undefined

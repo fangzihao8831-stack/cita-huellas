@@ -5,10 +5,16 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 
 import {
+  debugModeStateFromUnifiedSettings,
   readDebugModeState,
   readDebugModeSettings,
   setDebugModeEnabled,
 } from "../../src/observability/debug-mode.js";
+
+test("creates an authoritative batch debug snapshot from unified settings", () => {
+  expect(debugModeStateFromUnifiedSettings(true)).toEqual({ configured: true, enabled: true });
+  expect(debugModeStateFromUnifiedSettings(false)).toEqual({ configured: true, enabled: false });
+});
 
 const workspaces: string[] = [];
 

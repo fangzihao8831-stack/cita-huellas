@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -31,6 +31,7 @@ import type { LiveNetworkRoute } from "../src/network/index.js";
 import type { AuthoritativeBaselineOutcome } from "../src/browser/index.js";
 import type { LocalApplicant } from "../src/security/local-applicant-source.js";
 import { LatestLiveBrowserRetention } from "../src/app/live-browser-retention.js";
+import { VerificationStorage } from "../src/interaction/verification-storage.js";
 
 describe("Barcelona SMS contact identity", () => {
   it("uses the preallocated provider number for the CONTACT form so later code polling targets that number", async () => {
@@ -63,6 +64,56 @@ const route: LiveNetworkRoute = {
 };
 
 describe("runTimelineEnabled", () => {
+  it("keeps PDF publication independent from disabled Debug diagnostics", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-debug-pdf-"));
+    try {
+      const storage = new VerificationStorage({
+        workspaceRoot,
+        debugModeState: { configured: true, enabled: false },
+      });
+      await expect(storage.store({
+        image: Buffer.from("diagnostic-png"), source: "IMAGE", width: 220,
+        height: 80, bytes: 14,
+      })).resolves.toBeNull();
+
+      const pdfPath = join(workspaceRoot, "output", "pdf", "receipt.pdf");
+      const exporter = {
+        publishWithEvidence: vi.fn(async () => {
+          await mkdir(join(workspaceRoot, "output", "pdf"), { recursive: true });
+          await writeFile(pdfPath, "%PDF-1.7\n%%EOF", "ascii");
+          return {
+            uri: `file:///${pdfPath.replaceAll("\\", "/")}`,
+            sha256: `sha256:${"a".repeat(64)}`,
+            byteLength: 14,
+          };
+        }),
+      };
+      await publishApplicantConfirmationBestEffort({
+        applicant,
+        bookingCase: await runCase(),
+        runId: "run-debug-off-pdf",
+        session: {} as never,
+        confirmation: {
+          locator: "LOC-DEBUG-OFF",
+          procedure: "POLICIA-TOMA DE HUELLA",
+          office: "OFICINA A",
+          date: "2026-08-28",
+          time: "10:30",
+          source: "CREATED_BY_THIS_ATTEMPT" as never,
+          confirmedAt: "2026-08-27T12:00:00.000Z",
+        },
+        receipt: { fetchReceipt: async () => Buffer.from("%PDF-1.7\n%%EOF", "ascii") },
+        exporter: exporter as never,
+      });
+
+      expect(exporter.publishWithEvidence).toHaveBeenCalledOnce();
+      await expect(access(pdfPath)).resolves.toBeUndefined();
+      await expect(access(join(workspaceRoot, "reports", "verification-samples")))
+        .rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
   it("does not retain the live browser for an autonomous control timeout", () => {
     expect(shouldRetainBrowserForManualIntervention({
       outcome: RunOutcome.ACTION_REQUIRED,
@@ -189,6 +240,27 @@ describe("runTimelineEnabled", () => {
     } finally {
       await rm(workspaceRoot, { recursive: true, force: true });
     }
+  });
+
+  it("uses the supplied batch debug snapshot instead of rereading legacy config", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-debug-"));
+    await writeFile(join(workspaceRoot, "debug.local.json"), '{"enabled":true}\n');
+    const execute = vi.fn<ApplicantAttemptExecution>(async () => ({
+      outcome: RunOutcome.NO_AVAILABILITY,
+      finalState: PageState.NO_SLOTS,
+      transitions: 1,
+      lastMarker: null,
+      reason: "NO_SLOTS",
+    } as const));
+    await runApplicantAttempt(applicant, { province: "MADRID", acceptableOffices: [] }, route, {
+      workspaceRoot,
+      debugModeState: { configured: true, enabled: false },
+      execute,
+    });
+    expect(execute.mock.calls[0]?.[0]).toMatchObject({
+      debugModeState: { configured: true, enabled: false },
+    });
+    await rm(workspaceRoot, { recursive: true, force: true });
   });
 
   it("does not construct a timeline monitor in normal mode", async () => {

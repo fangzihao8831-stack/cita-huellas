@@ -18,6 +18,25 @@ export interface DiscordNotificationConfig {
   readonly webhookRetryBaseMs: number;
 }
 
+export function discordNotificationConfigFromUnifiedSettings(
+  configuredWebhook: string,
+): DiscordNotificationConfig {
+  const trimmed = configuredWebhook.trim();
+  let configuredWebhookUrl: string | undefined;
+  if (trimmed !== "") {
+    try {
+      configuredWebhookUrl = validateWebhookValue(trimmed);
+    } catch {
+      throw new Error("INVALID_UNIFIED_SETTINGS:discordWebhook");
+    }
+  }
+  return {
+    enabled: configuredWebhookUrl !== undefined,
+    ...(configuredWebhookUrl === undefined ? {} : { webhookUrl: configuredWebhookUrl }),
+    ...DISCORD_NOTIFICATION_DEFAULTS,
+  };
+}
+
 function optionalValue(environment: NodeJS.ProcessEnv, name: string): string | undefined {
   const raw = environment[name];
   if (raw === undefined || raw.trim() === "") return undefined;
@@ -57,6 +76,14 @@ function webhookUrl(environment: NodeJS.ProcessEnv, name: string): string | unde
   const raw = optionalValue(environment, name);
   if (raw === undefined) return undefined;
 
+  try {
+    return validateWebhookValue(raw);
+  } catch {
+    throw new Error(`INVALID_${name}`);
+  }
+}
+
+function validateWebhookValue(raw: string): string {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -83,7 +110,7 @@ function webhookUrl(environment: NodeJS.ProcessEnv, name: string): string | unde
     || parsed.hash !== ""
     || !validPath
   ) {
-    throw new Error(`INVALID_${name}`);
+    throw new Error("INVALID_DISCORD_WEBHOOK");
   }
   return parsed.toString();
 }

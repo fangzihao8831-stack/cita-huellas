@@ -94,6 +94,7 @@ import {
   fillBarcelonaSmsCode,
   isBarcelonaSmsCodeRequired,
   loadBarcelonaAutoFicationsConfig,
+  type AutoFicationsConfig,
 } from "../sms/index.js";
 import {
   DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
@@ -118,6 +119,8 @@ export interface ApplicantAttemptExecutionInput {
   readonly signal?: AbortSignal;
   readonly workspaceRoot: string;
   readonly environment: NodeJS.ProcessEnv;
+  readonly debugModeState: DebugModeState;
+  readonly autoFicationsConfig?: AutoFicationsConfig | null;
   readonly clock: () => Date;
   readonly profileSettings: PersistentProfileRuntimeSettings;
   readonly verificationModelEvalDir?: string;
@@ -158,6 +161,8 @@ export interface RunApplicantAttemptOptions {
   readonly signal?: AbortSignal;
   readonly workspaceRoot?: string;
   readonly environment?: NodeJS.ProcessEnv;
+  readonly debugModeState?: DebugModeState;
+  readonly autoFicationsConfig?: AutoFicationsConfig | null;
   readonly publicEntryUrl?: string;
   readonly procedureEntryUrl?: string;
   readonly verificationModelEvalDir?: string;
@@ -331,7 +336,8 @@ export async function runApplicantAttempt(
     now,
   });
   const workspaceRoot = options.workspaceRoot ?? process.cwd();
-  const debugModeState = await readApplicantAttemptDebugModeState(workspaceRoot);
+  const debugModeState = options.debugModeState ??
+    await readApplicantAttemptDebugModeState(workspaceRoot);
   const execute = options.execute ?? ((input) => executeLiveApplicantAttempt(
     input,
     options.publicEntryUrl ?? PUBLIC_ENTRY_URL,
@@ -346,6 +352,10 @@ export async function runApplicantAttempt(
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     workspaceRoot,
     environment: options.environment ?? process.env,
+    debugModeState,
+    ...(options.autoFicationsConfig === undefined
+      ? {}
+      : { autoFicationsConfig: options.autoFicationsConfig }),
     clock,
     routing,
     profileSettings: options.profileSettings ?? {
@@ -394,10 +404,12 @@ async function executeLiveApplicantAttempt(
   let retainBrowserForManualIntervention = false;
   try {
     await latestLiveBrowserRetention.close();
-    const smsConfig = loadBarcelonaAutoFicationsConfig(
-      input.bookingCase.provincePreference,
-      input.environment,
-    );
+    const smsConfig = input.autoFicationsConfig === undefined
+      ? loadBarcelonaAutoFicationsConfig(
+          input.bookingCase.provincePreference,
+          input.environment,
+        )
+      : input.autoFicationsConfig;
     if (smsConfig !== null) {
       smsSession = new BarcelonaSmsSession({
         client: new AutoFicationsClient(smsConfig),
@@ -1080,6 +1092,7 @@ async function runVerification(input: {
       let recognition;
       try {
         recognition = await recognizeVerificationText(captured.image, {
+          allowEnvironmentModelOverride: false,
           ...(input.modelEvalDir === undefined
             ? {}
             : { modelEvalDir: input.modelEvalDir }),

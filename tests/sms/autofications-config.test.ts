@@ -1,11 +1,37 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  autoFicationsConfigFromUnifiedSettings,
+  autoFicationsConfigForProvince,
   loadAutoFicationsConfig,
   loadBarcelonaAutoFicationsConfig,
 } from "../../src/sms/autofications-config.js";
 
 describe("AutoFications configuration", () => {
+  it("uses only unified credentials with fixed safe provider defaults", () => {
+    const config = autoFicationsConfigFromUnifiedSettings({
+      username: " account-1 ", apiKey: " secret-key ",
+    });
+    expect(config).toEqual({
+      username: "account-1", apiKey: "secret-key", country: "ES", website: "4146",
+      pollIntervalMs: 20_000, timeoutMs: 180_000, minimumBalance: 2,
+    });
+    expect(autoFicationsConfigFromUnifiedSettings({ username: "", apiKey: "" }))
+      .toBeNull();
+    expect(autoFicationsConfigForProvince("MADRID", config)).toBeNull();
+    expect(autoFicationsConfigForProvince("barcelona", config)).toBe(config);
+  });
+
+  it("rejects partial unified credentials without exposing the secret", () => {
+    const secret = "must-not-leak";
+    expect(() => autoFicationsConfigFromUnifiedSettings({ username: "", apiKey: secret }))
+      .toThrow("INVALID_UNIFIED_SETTINGS:autoVerification credentials");
+    try {
+      autoFicationsConfigFromUnifiedSettings({ username: "", apiKey: secret });
+    } catch (error) {
+      expect(String(error)).not.toContain(secret);
+    }
+  });
   it("loads the Barcelona service with a provider-safe polling interval", () => {
     expect(loadAutoFicationsConfig({
       AUTOFICATIONS_USERNAME: " account-1 ",

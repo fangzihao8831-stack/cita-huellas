@@ -12,6 +12,7 @@ import {
   routeNextAttemptFailClosed,
   selectRestartSafeBatchWork,
   liveNetworkSettingsFromUnifiedSettings,
+  integrationSettingsFromUnifiedSettings,
   type DurableConfirmationRuntimeState,
 } from "../../scripts/run-live-batch.js";
 import {
@@ -40,6 +41,31 @@ function runtimeState(): DurableConfirmationRuntimeState {
 }
 
 describe("live batch active identity wiring", () => {
+  it("maps integrations and debug only from the unified batch snapshot", () => {
+    const secret = "snapshot-secret";
+    const integrations = integrationSettingsFromUnifiedSettings({
+      schemaVersion: 1,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
+      network: { mode: "direct-only", proxyType: "http", routeCooldownSeconds: 300 },
+      profiles: { enabled: true, maxProfiles: 25 },
+      autoVerification: { username: "snapshot-user", apiKey: secret },
+      discordWebhook: "https://discord.com/api/webhooks/100/snapshot-token",
+      debug: false,
+    });
+
+    expect(integrations.autoVerification).toMatchObject({
+      username: "snapshot-user", apiKey: secret, country: "ES", website: "4146",
+    });
+    expect(integrations.discord).toMatchObject({ enabled: true });
+    expect(integrations.debug).toEqual({ configured: true, enabled: false });
+    expect(JSON.stringify({
+      ...integrations,
+      autoVerification: integrations.autoVerification === null ? null : {
+        ...integrations.autoVerification, apiKey: "********",
+      },
+      discord: { ...integrations.discord, webhookUrl: "********" },
+    })).not.toContain(secret);
+  });
   it("maps the authoritative unified snapshot without consulting legacy network settings", () => {
     const settings = liveNetworkSettingsFromUnifiedSettings({
       schemaVersion: 1,

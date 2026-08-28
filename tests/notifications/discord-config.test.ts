@@ -2,12 +2,35 @@ import { describe, expect, it } from "vitest";
 
 import {
   DISCORD_NOTIFICATION_DEFAULTS,
+  discordNotificationConfigFromUnifiedSettings,
   loadDiscordNotificationConfig,
 } from "../../src/notifications/discord-config.js";
 
 const LIVE_URL = "https://discord.com/api/webhooks/100/live-token";
 
 describe("Discord notification configuration", () => {
+  it("uses a blank unified webhook as disabled and fixed internal defaults", () => {
+    expect(discordNotificationConfigFromUnifiedSettings("")).toEqual({
+      enabled: false,
+      browserStuckMs: 30_000,
+      browserRepeatMs: 300_000,
+      webhookTimeoutMs: 10_000,
+      webhookMaxRetries: 5,
+      webhookRetryBaseMs: 1_000,
+    });
+    expect(discordNotificationConfigFromUnifiedSettings(LIVE_URL)).toMatchObject({
+      enabled: true, webhookUrl: LIVE_URL,
+    });
+  });
+
+  it("rejects a unified webhook without exposing its value", () => {
+    const secret = "https://example.test/api/webhooks/123/private-token";
+    expect(() => discordNotificationConfigFromUnifiedSettings(secret))
+      .toThrow("INVALID_UNIFIED_SETTINGS:discordWebhook");
+    try { discordNotificationConfigFromUnifiedSettings(secret); } catch (error) {
+      expect(String(error)).not.toContain(secret);
+    }
+  });
   it("is disabled by default and supplies operational defaults", () => {
     expect(loadDiscordNotificationConfig({})).toEqual({
       enabled: false,

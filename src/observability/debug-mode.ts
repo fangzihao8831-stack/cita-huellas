@@ -12,6 +12,10 @@ export interface DebugModeState extends DebugModeSettings {
   readonly configured: boolean;
 }
 
+export function debugModeStateFromUnifiedSettings(enabled: boolean): DebugModeState {
+  return Object.freeze({ configured: true, enabled });
+}
+
 export async function readDebugModeSettings(
   workspaceRoot: string,
 ): Promise<DebugModeSettings> {
