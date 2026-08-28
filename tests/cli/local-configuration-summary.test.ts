@@ -17,61 +17,24 @@ describe("本地配置安全摘要", () => {
     );
   });
 
-  it("只返回网络、持久档案和验证码状态，不带代理地址或任意敏感字段", async () => {
+  it("只返回掩码后的统一设置和代理是否配置", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "cita-cli-"));
     directories.push(workspace);
-    await writeFile(
-      join(workspace, "network.local.json"),
-      JSON.stringify({
-        networkMode: "smart-auto",
-        proxyFile: "proxies.local.txt",
-        persistentProfiles: true,
-        maxPersistentProfiles: 25,
-        onExitIpChange: "switch-profile",
-        applicantDocument: "X1234567Z",
-        webhookUrl: "https://example.test/private-token",
-      }),
-    );
-    await writeFile(
-      join(workspace, "verification.local.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        enabled: true,
-        directory: "reports/private-contact-name",
-      }),
-    );
+    await writeFile(join(workspace, "proxies.local.txt"), "127.0.0.1:8080\n");
 
     const summary = await loadLocalConfigurationSummary(workspace);
 
-    expect(summary).toEqual({
-      networkMode: "SMART_AUTO",
-      proxyConfigured: true,
-      persistentProfiles: true,
-      maxPersistentProfiles: 25,
-      onExitIpChange: "switch-profile",
-      verificationStorageEnabled: true,
-    });
-    expect(JSON.stringify(summary)).not.toContain("X1234567Z");
-    expect(JSON.stringify(summary)).not.toContain("private-token");
-    expect(JSON.stringify(summary)).not.toContain("private-contact-name");
+    expect(summary.proxyConfigured).toBe(true);
+    expect(summary.settings).toMatchObject({ runtime: { concurrentBrowsers: 1 }, profiles: { maxProfiles: 25 } });
   });
 
-  it("对无效持久档案字段安全降级", async () => {
+  it("摘要中的秘密始终掩码", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "cita-cli-"));
     directories.push(workspace);
-    await writeFile(
-      join(workspace, "network.local.json"),
-      JSON.stringify({
-        persistentProfiles: "true",
-        maxPersistentProfiles: 1_001,
-        onExitIpChange: "continue",
-      }),
-    );
-
-    await expect(loadLocalConfigurationSummary(workspace)).resolves.toMatchObject({
-      persistentProfiles: null,
-      maxPersistentProfiles: null,
-      onExitIpChange: null,
-    });
+    await writeFile(join(workspace, ".env"), "AUTOFICATIONS_USERNAME=user\nAUTOFICATIONS_API_KEY=private-secret\nDISCORD_NOTIFICATIONS_ENABLED=true\nDISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/123/private-webhook\n");
+    const summary = await loadLocalConfigurationSummary(workspace);
+    expect(JSON.stringify(summary)).not.toContain("private-secret");
+    expect(JSON.stringify(summary)).not.toContain("private-webhook");
+    expect(summary.settings).toMatchObject({ autoVerification: { username: "user", apiKey: "********" }, discordWebhook: "********" });
   });
 });

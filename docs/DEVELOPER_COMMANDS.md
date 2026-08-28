@@ -22,7 +22,7 @@ npm start
 | `scripts/run-live-batch.ts` | 正式预约入口。读取申请人，分配按顺序轮转的网络路线，打开浏览器并执行预约。 |
 | `scripts/execute-cancellation.ts` | 接收预约号和申请人 ID，使用申请人资料进入网页取消。 |
 | `scripts/inspect-live-status.ts` | 查看 `applicant.local.json` 中有多少申请人启用或停用。 |
-| `scripts/configure-network-mode.ts` | 修改直连/代理模式、代理类型、并发和等待设置。 |
+| `scripts/configure-network-mode.ts` | 集中设置的非交互写入器：普通字段用 `--set=<字段路径> --value=<值>`；secret 字段只接受 `--value-env=<环境变量名>`，原子写入 `settings.local.json`。 |
 | `scripts/configure-debug-mode.ts` | 开启、关闭或查看统一 Debug 模式。 |
 | `scripts/configure-verification-storage.ts` | 旧命令兼容入口；现在与统一 Debug 模式使用同一个开关。 |
 | `scripts/recognize-verification.py` | 本地验证码模型入口，由 TypeScript 自动调用。 |
@@ -61,6 +61,8 @@ npm start
 
 ## 并发和网络路线
 
+统一设置中的 `concurrentBrowsers` 是活动浏览器上限；`caseLimit` 默认 `null`（全部），只限制新预约，恢复已有/未知结果、PDF 修复等安全工作始终绕过它。`attemptIntervalSeconds` 是相邻浏览器的**启动间隔**：默认 15 秒时按 0、15、30、45 秒启动，前面的浏览器不必结束，仍可并行。
+
 路线按配置顺序循环：
 
 ```text
@@ -75,7 +77,7 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 没有可用路线时，批次等待 `cycleDelaySeconds` 后重新检查。路线占用和冷却只在当前进程内保存；程序重启后重新开始。
 
-`proxies.local.txt` 按行读取。没有协议时使用 `network.local.json` 的 `proxyType`；完整 URL 必须与该类型一致。带认证的 HTTP/HTTPS 和 SOCKS5 会先建立本机无认证桥接，Chrome 只看到回环地址，不会在启动参数中携带代理密码。
+`proxies.local.txt` 按行读取。没有协议时使用 `settings.local.json` 的 `network.proxyType`；完整 URL 必须与该类型一致。带认证的 HTTP/HTTPS 和 SOCKS5 会先建立本机无认证桥接，Chrome 只看到回环地址，不会在启动参数中携带代理密码。
 
 ## 浏览器身份和隔离
 
@@ -100,13 +102,15 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 ### 持久档案规则
 
-网络配置默认值：`persistentProfiles: true`、`maxPersistentProfiles: 25`、`onExitIpChange: "switch-profile"`。
+统一设置默认值：`profiles.enabled: true`、`profiles.maxProfiles: 25`。出口 IP 变化时按实际出口 IP 自动切换或创建对应 Profile。
 
 - 档案只按**已验证的真实出口 IP**匹配，不按申请人、代理端口或路线匹配；相同 IP 复用同一份 Cookie、网站存储和 HTTP 磁盘缓存。
-- 启动时经两个 HTTPS IP 查询服务验证出口 IP，因此会增加少量网络流量。验证到新 IP 时，`switch-profile` 会切换到该 IP 原有档案或创建新档案；`stop` 会停止本次运行。
+- 真实出口 IP 是程序通过当前路线请求 Cloudflare `https://www.cloudflare.com/cdn-cgi/trace` 得到的 `ip`；不是代理文本中的主机，也不是目标网站跳转后的地址。
+- 启动时只经上述 Cloudflare trace 查询验证出口 IP，因此会增加少量网络流量。验证到新 IP 时会切换到该 IP 原有档案或创建新档案。
 - 同一物理档案同一时间只能被一个浏览器打开；正常结束必须 `context.close()`，关闭重开后仍可复用磁盘缓存。进程异常时操作系统释放独占锁。
-- `maxPersistentProfiles` 是全局可用档案槽位数。超过时只清理最久未使用且未锁定的档案；降低上限可能先触发安全 maintenance reset，避免删除正在使用的资料。
-- `persistentProfiles: false` 时每次都是 fresh Context，不保留 Cookie 或 HTTP 缓存。
+- `profiles.maxProfiles` 是全局可用档案槽位数。超过时只清理最久未使用且未锁定的档案。
+- LRU 表示先清理“最久没有使用”的档案；已锁定（正在使用）的档案绝不删除。如果代理频繁换出口 IP，会更快轮换掉旧档案。
+- `profiles.enabled: false` 时每次都是 fresh Context，不保留 Cookie 或 HTTP 缓存。
 
 持久档案仅用于状态连续和减少重复静态资源下载；它不绕过验证码、限流、访问控制或网站的检测规则。
 
@@ -132,6 +136,8 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 ## 申请人和 Oficina
 
 旧配置继续有效：
+
+首次没有 `settings.local.json` 时，程序会从旧 `network.local.json`、`debug.local.json` 和受支持的 `.env` 键迁移一次。迁移后统一文件具有最高优先级，旧文件保留但不再覆盖。申请人文件和代理列表仍独立保存。集中菜单的中文说明、默认值、范围、秘密掩码和 JSON annotation 都来自同一个字段目录。
 
 ```json
 {
@@ -185,6 +191,8 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 7. 启用 Discord 时发送姓名、预约号和经过验证的 PDF。
 
 程序不会使用截图代替 PDF。
+
+已验证 PDF 无论 Normal 还是 Debug 都保存，并且不属于诊断清理对象。Debug 总开关只统一控制 HAR、Timeline、页面截图、Console/PageError 与验证码样本。
 
 Discord 严格只使用 `DISCORD_WEBHOOK_URL`；旧的 `DISCORD_LIVE_WEBHOOK_URL` / `DISCORD_BOOKED_WEBHOOK_URL` 不再作为运行时回退，旧 `.env` 必须显式迁移到新键。每个申请人固定一条消息，运行状态、发现时段和网站确认都 PATCH 原消息；PDF 生成后以 multipart PATCH 附加到同一条消息。PDF 附加任务会持久保存并在重启后重试；失败时状态卡不会误报“PDF 已附加”。
 

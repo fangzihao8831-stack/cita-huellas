@@ -53,7 +53,8 @@ The application reads these files from the repository root:
 | File | Purpose |
 | --- | --- |
 | `applicant.local.json` | Applicant identity, contact details, targets, and enabled state |
-| `network.local.json` | Network mode, proxy type, concurrency, cooldowns, and retry timing |
+| `settings.local.json` | Unified annotated runtime, network, Profile, AutoVerification, Discord, and Debug settings |
+| `network.local.json` | Legacy first-run migration source; ignored after unified settings exist |
 | `proxies.local.txt` | Optional proxy list |
 | `verification.local.json` | Optional legacy CAPTCHA output-directory setting; Debug mode controls whether images are saved |
 | `debug.local.json` | Local Normal/Debug mode setting managed by `npm run debug:*` |
@@ -107,6 +108,10 @@ Targets for one applicant are attempted sequentially. An empty `offices` array o
 
 Copy `network.example.json` to `network.local.json`, or configure networking from the application's settings menu.
 
+The Chinese “集中设置” menu now writes `settings.local.json`. Every value carries a Chinese `annotation` generated from the same definition registry used by the menu, so the explanation beside a value cannot drift from the program. On first use, supported values are imported from legacy `network.local.json`, `debug.local.json`, and `.env`; those files are retained for rollback, but cannot override an existing unified file. Applicant records and `proxies.local.txt` remain separate.
+
+`caseLimit: null` means all new applicants; a number limits only new bookings, never recovery/repair work that prevents duplicate submissions. `concurrentBrowsers` is the active-browser ceiling. `attemptIntervalSeconds: 15` means browser starts are spaced 15 seconds apart (0, 15, 30…), while already-started browsers continue concurrently.
+
 Add one proxy per line to `proxies.local.txt`. Supported forms:
 
 ```text
@@ -124,17 +129,20 @@ The network settings offer these defaults:
 
 ```json
 {
-  "persistentProfiles": true,
-  "maxPersistentProfiles": 25,
-  "onExitIpChange": "switch-profile"
+  "profiles": {
+    "enabled": { "value": true, "annotation": "..." },
+    "maxProfiles": { "value": 25, "annotation": "..." }
+  }
 }
 ```
 
-With persistent profiles enabled, the application verifies the real egress IP through two HTTPS services before selecting a profile. The profile is keyed only by that verified IP: ports, routes, and applicants do not create separate profiles. The same IP reuses its Cookies and HTTP disk cache after a normal close and restart; a different IP switches to its own profile. Each physical profile is used serially, so two browser processes never open it at the same time.
+With `profiles.enabled` enabled, the application verifies the real egress IP through Cloudflare `/cdn-cgi/trace` before selecting a profile. The profile is keyed only by that verified IP: ports, routes, and applicants do not create separate profiles. The same IP reuses its Cookies and HTTP disk cache after a normal close and restart; a different IP switches to its own profile. Each physical profile is used serially, so two browser processes never open it at the same time.
 
 The IP checks add a small amount of network traffic. Persistent state improves continuity and can reduce repeated static downloads, but it does not bypass CAPTCHA, rate limits, access controls, or site detection.
 
-`maxPersistentProfiles` is the global number of usable profile slots. When a new IP needs a slot beyond the limit, the least-recently-used unlocked profile is removed. Reducing the limit may first require a safe maintenance reset when the active profiles cannot be removed. Set `persistentProfiles` to `false` to use a fresh profile for every attempt; that mode does not retain Cookies or HTTP cache.
+`profiles.maxProfiles` is the global number of usable profile slots. When a new IP needs a slot beyond the limit, the least-recently-used unlocked profile is removed. Set `profiles.enabled` to `false` to use a fresh profile for every attempt; that mode does not retain Cookies or HTTP cache.
+
+The Profile key is the real public exit IP returned by Cloudflare's `/cdn-cgi/trace` through the selected route—not the hostname written in the proxy file and not a destination redirect address. At capacity, LRU removes only the least-recently-used unlocked Profile; an in-use locked Profile is never deleted.
 
 ### Environment variables
 
@@ -187,6 +195,8 @@ output/pdf/
 ```
 
 If PDF export or notification fails after the website confirms the appointment, the applicant remains disabled to prevent a duplicate submission. Check the website, `output/pdf`, and Discord manually before re-enabling that applicant.
+
+Verified PDFs are business records, not Debug artifacts: they are saved with Debug off and are not removed by diagnostic cleanup. The single Debug switch controls HAR, Timeline, screenshots, browser errors, and CAPTCHA samples together.
 
 ## Cancellation
 

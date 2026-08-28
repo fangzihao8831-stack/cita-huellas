@@ -108,7 +108,7 @@ describe("single-file live network settings", () => {
       .toThrow("INVALID_NETWORK_CONFIG");
   });
 
-  it("keeps persistent-profile settings while migrating a legacy network file", async () => {
+  it("统一设置脚本迁移旧网络值并只修改指定字段", async () => {
     const temporaryWorkspace = await mkdtemp(join(tmpdir(), "cita-network-"));
     directories.push(temporaryWorkspace);
     await writeFile(
@@ -127,51 +127,45 @@ describe("single-file live network settings", () => {
     await execFile(process.execPath, [
       tsxCli,
       configureNetworkMode,
-      "--mode=direct-only",
-      "--config=network.local.json",
+      "--set=profiles.maxProfiles",
+      "--value=1000",
     ], { cwd: temporaryWorkspace });
 
     const migrated = JSON.parse(await readFile(
-      join(temporaryWorkspace, "network.local.json"),
+      join(temporaryWorkspace, "settings.local.json"),
       "utf8",
     )) as Record<string, unknown>;
     expect(migrated).toMatchObject({
-      persistentProfiles: false,
-      maxPersistentProfiles: 1_000,
-      onExitIpChange: "stop",
+      profiles: { enabled: { value: false }, maxProfiles: { value: 1_000 } },
+      network: { mode: { value: "direct-only" } },
     });
   });
 
-  it("keeps persistent-profile settings while migrating inline proxy metadata", async () => {
+  it("统一设置脚本拒绝无效值且不破坏原文件", async () => {
     const temporaryWorkspace = await mkdtemp(join(tmpdir(), "cita-network-"));
     directories.push(temporaryWorkspace);
-    await writeFile(
-      join(temporaryWorkspace, "network.local.json"),
-      JSON.stringify({
-        networkMode: "direct-only",
-        proxyType: "http",
-        proxies: [],
-        persistentProfiles: false,
-        maxPersistentProfiles: 1_000,
-        onExitIpChange: "stop",
-      }),
-    );
-
     await execFile(process.execPath, [
       tsxCli,
       configureNetworkMode,
-      "--mode=direct-only",
-      "--config=network.local.json",
+      "--set=debug",
+      "--value=true",
     ], { cwd: temporaryWorkspace });
+    const path = join(temporaryWorkspace, "settings.local.json");
+    const before = await readFile(path, "utf8");
+    await expect(execFile(process.execPath, [tsxCli, configureNetworkMode, "--set=debug", "--value=PRIVATE_INVALID_VALUE"], { cwd: temporaryWorkspace })).rejects.toThrow();
+    expect(await readFile(path, "utf8")).toBe(before);
+    expect(before).not.toContain("PRIVATE_INVALID_VALUE");
+  });
 
-    const migrated = JSON.parse(await readFile(
-      join(temporaryWorkspace, "network.local.json"),
-      "utf8",
-    )) as Record<string, unknown>;
-    expect(migrated).toMatchObject({
-      persistentProfiles: false,
-      maxPersistentProfiles: 1_000,
-      onExitIpChange: "stop",
+  it("秘密字段拒绝命令行明文，只接受环境变量来源且错误不回显秘密", async () => {
+    const temporaryWorkspace = await mkdtemp(join(tmpdir(), "cita-network-"));
+    directories.push(temporaryWorkspace);
+    const secret = "https://discord.com/api/webhooks/123/PRIVATE_COMMAND_LINE_SECRET";
+    await expect(execFile(process.execPath, [
+      tsxCli, configureNetworkMode, "--set=discordWebhook", `--value=${secret}`,
+    ], { cwd: temporaryWorkspace })).rejects.toMatchObject({
+      stderr: expect.not.stringContaining(secret),
+      stdout: expect.not.stringContaining(secret),
     });
   });
 });

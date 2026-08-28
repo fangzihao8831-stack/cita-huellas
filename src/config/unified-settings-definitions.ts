@@ -41,3 +41,33 @@ export const UNIFIED_SETTINGS_DEFAULTS = Object.freeze({
   discordWebhook: "",
   debug: false,
 });
+
+export type UnifiedSettingsFieldKind = "integer" | "nullable-integer" | "enum" | "boolean" | "string" | "secret";
+
+export interface UnifiedSettingsFieldDefinition {
+  readonly path: string;
+  readonly category: string;
+  readonly label: string;
+  readonly annotation: string;
+  readonly kind: UnifiedSettingsFieldKind;
+  readonly defaultValue: unknown;
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly choices?: readonly string[];
+}
+
+/** 单一 UI/序列化字段目录；菜单不得另行复制字段说明。 */
+export const UNIFIED_SETTINGS_DEFINITIONS: readonly UnifiedSettingsFieldDefinition[] = Object.freeze([
+  { path: "runtime.concurrentBrowsers", category: "运行", label: "同时运行的浏览器", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.concurrentBrowsers, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.concurrentBrowsers, ...UNIFIED_SETTINGS_CONSTRAINTS.concurrentBrowsers },
+  { path: "runtime.caseLimit", category: "运行", label: "新预约数量上限", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.caseLimit, kind: "nullable-integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.caseLimit, ...UNIFIED_SETTINGS_CONSTRAINTS.caseLimit },
+  { path: "runtime.attemptIntervalSeconds", category: "运行", label: "浏览器启动间隔（秒）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.attemptIntervalSeconds, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.attemptIntervalSeconds, ...UNIFIED_SETTINGS_CONSTRAINTS.attemptIntervalSeconds },
+  { path: "network.mode", category: "网络", label: "路线模式", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.mode, kind: "enum", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.mode, choices: UNIFIED_SETTINGS_CONSTRAINTS.networkModes },
+  { path: "network.proxyType", category: "网络", label: "代理类型", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.proxyType, kind: "enum", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.proxyType, choices: UNIFIED_SETTINGS_CONSTRAINTS.proxyTypes },
+  { path: "network.routeCooldownSeconds", category: "网络", label: "路线冷却（秒）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.routeCooldownSeconds, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.routeCooldownSeconds, ...UNIFIED_SETTINGS_CONSTRAINTS.routeCooldownSeconds },
+  { path: "profiles.enabled", category: "Profile", label: "复用 Profile", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.enabled, kind: "boolean", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.enabled },
+  { path: "profiles.maxProfiles", category: "Profile", label: "Profile 保留上限", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.maxProfiles, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.maxProfiles, ...UNIFIED_SETTINGS_CONSTRAINTS.maxProfiles },
+  { path: "autoVerification.username", category: "AutoVerification", label: "用户名", annotation: UNIFIED_SETTINGS_ANNOTATIONS.autoVerification.username, kind: "string", defaultValue: UNIFIED_SETTINGS_DEFAULTS.autoVerification.username },
+  { path: "autoVerification.apiKey", category: "AutoVerification", label: "API Key", annotation: UNIFIED_SETTINGS_ANNOTATIONS.autoVerification.apiKey, kind: "secret", defaultValue: UNIFIED_SETTINGS_DEFAULTS.autoVerification.apiKey },
+  { path: "discordWebhook", category: "Discord", label: "Webhook", annotation: UNIFIED_SETTINGS_ANNOTATIONS.discordWebhook, kind: "secret", defaultValue: UNIFIED_SETTINGS_DEFAULTS.discordWebhook },
+  { path: "debug", category: "Debug", label: "调试资料", annotation: UNIFIED_SETTINGS_ANNOTATIONS.debug, kind: "boolean", defaultValue: UNIFIED_SETTINGS_DEFAULTS.debug },
+]);

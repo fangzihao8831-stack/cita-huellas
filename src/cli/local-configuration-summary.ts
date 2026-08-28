@@ -1,79 +1,25 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { loadUnifiedSettings, maskUnifiedSettingsSummary } from "../config/unified-settings.js";
 
 export interface SafeConfigurationSummary {
-  readonly networkMode: string | null;
+  readonly settings: Readonly<Record<string, unknown>>;
   readonly proxyConfigured: boolean;
-  readonly persistentProfiles: boolean | null;
-  readonly maxPersistentProfiles: number | null;
-  readonly onExitIpChange: "switch-profile" | "stop" | null;
-  readonly verificationStorageEnabled: boolean;
 }
 
-export async function loadLocalConfigurationSummary(
-  workspaceRoot: string,
-): Promise<SafeConfigurationSummary> {
-  const [network, verification] = await Promise.all([
-    readJsonObject(resolve(workspaceRoot, "network.local.json")),
-    readJsonObject(resolve(workspaceRoot, "verification.local.json")),
-  ]);
-  return Object.freeze({
-    networkMode: safeMode(network.networkMode),
-    proxyConfigured:
-      typeof network.proxyFile === "string" && network.proxyFile.trim().length > 0,
-    persistentProfiles: safeBoolean(network.persistentProfiles),
-    maxPersistentProfiles: safeMaxPersistentProfiles(network.maxPersistentProfiles),
-    onExitIpChange: safeOnExitIpChange(network.onExitIpChange),
-    verificationStorageEnabled: verification.enabled === true,
-  });
+export async function loadLocalConfigurationSummary(workspaceRoot: string): Promise<SafeConfigurationSummary> {
+  const settings = maskUnifiedSettingsSummary(await loadUnifiedSettings(workspaceRoot));
+  return Object.freeze({ settings, proxyConfigured: await hasProxyEntries(resolve(workspaceRoot, "proxies.local.txt")) });
 }
 
-async function readJsonObject(
-  path: string,
-): Promise<Readonly<Record<string, unknown>>> {
+async function hasProxyEntries(path: string): Promise<boolean> {
   try {
-    const value: unknown = JSON.parse(await readFile(path, "utf8"));
-    return isRecord(value) ? value : {};
-  } catch {
-    return {};
+    return (await readFile(path, "utf8")).split(/\r?\n/).some((line) => {
+      const trimmed = line.trim();
+      return trimmed !== "" && !trimmed.startsWith("#");
+    });
+  } catch (error) {
+    if (error instanceof Error && (error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
-}
-
-function safeMode(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  switch (value.trim().toLowerCase()) {
-    case "direct-only":
-      return "DIRECT_ONLY";
-    case "direct-then-proxy":
-      return "DIRECT_THEN_PROXY";
-    case "proxy-only":
-      return "PROXY_ONLY";
-    case "smart-auto":
-      return "SMART_AUTO";
-    case "smart-proxy":
-      return "SMART_PROXY";
-    default:
-      return null;
-  }
-}
-
-function safeBoolean(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null;
-}
-
-function safeMaxPersistentProfiles(value: unknown): number | null {
-  return typeof value === "number" &&
-      Number.isSafeInteger(value) &&
-      value >= 1 &&
-      value <= 1_000
-    ? value
-    : null;
-}
-
-function safeOnExitIpChange(value: unknown): "switch-profile" | "stop" | null {
-  return value === "switch-profile" || value === "stop" ? value : null;
-}
-
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
