@@ -861,8 +861,10 @@ export class LiveAppointmentNavigator {
     const onFrameNavigated = (frame: import("playwright").Frame): void => {
       if (frame !== page.mainFrame()) return;
       budget.navigationSequence += 1;
-      budget.criticalProxyFailure = false;
-      budget.proxyTransportFailure = false;
+      if (/^https?:/i.test(frame.url())) {
+        budget.criticalProxyFailure = false;
+        budget.proxyTransportFailure = false;
+      }
     };
     const onRequestFailed = (request: import("playwright").Request): void => {
       if (!this.#initialRequestUsesProxy) return;

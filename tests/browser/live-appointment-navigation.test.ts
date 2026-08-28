@@ -610,6 +610,83 @@ describe("LiveAppointmentNavigator authoritative lookup", { timeout: 15_000 }, (
     }
   });
 
+  it("preserves a tunnel failure when Chromium commits its network error page", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-proxy-tunnel-neterror-page");
+    const page = await session.page();
+    const mainFrameUrls: string[] = [];
+    page.on("framenavigated", (frame) => {
+      if (frame === page.mainFrame()) mainFrameUrls.push(frame.url());
+    });
+    await page.route(`${server.origin}/options`, async (route) => {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "document",
+        failure: () => ({ errorText: "net::ERR_TUNNEL_CONNECTION_FAILED" }),
+      } as unknown as Request);
+      await route.abort("failed");
+    });
+    try {
+      await expect(navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        {
+          procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+          initialRequestUsesProxy: true,
+          maxNoProgressPolls: 2,
+        },
+      ).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-proxy-tunnel-neterror-page",
+      })).rejects.toMatchObject({ code: "PROXY_TRANSPORT_ERROR" });
+      expect(mainFrameUrls).toContain("chrome-error://chromewebdata/");
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("clears an earlier tunnel failure after a successful HTTP navigation", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-proxy-tunnel-then-http-unknown");
+    const page = await session.page();
+    await page.route(`${server.origin}/options`, async (route) => {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "document",
+        failure: () => ({ errorText: "net::ERR_TUNNEL_CONNECTION_FAILED" }),
+      } as unknown as Request);
+      await route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body: "<main>Unknown target response</main>",
+      });
+    });
+    try {
+      await expect(navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        {
+          procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+          initialRequestUsesProxy: true,
+          maxNoProgressPolls: 2,
+        },
+      ).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-proxy-tunnel-then-http-unknown",
+      })).rejects.toMatchObject({ code: "NO_PROGRESS" });
+      expect(page.url()).toBe(`${server.origin}/options`);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
   it("cools a responsive proxy when the appointment target itself times out", async () => {
     const slowTarget = await localServer((_request, response) => {
       setTimeout(() => response.end("<main></main>"), 1_000);

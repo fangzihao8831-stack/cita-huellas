@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir } from "node:fs/promises";
+import { appendFile, mkdir, open, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import type {
@@ -118,6 +118,23 @@ function responseCookieNames(value: string | undefined): string[] {
 
 function errorDigest(error: unknown): string {
   return digest(error instanceof Error ? error.name : typeof error);
+}
+
+async function reserveScreenshotPath(
+  directory: string,
+  stem: string,
+): Promise<{ name: string; path: string }> {
+  for (let occurrence = 1; ; occurrence += 1) {
+    const name = occurrence === 1 ? `${stem}.png` : `${stem}-${occurrence}.png`;
+    const path = resolve(directory, name);
+    try {
+      const reservation = await open(path, "wx");
+      await reservation.close();
+      return { name, path };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
 }
 
 async function captureStructure(
@@ -370,14 +387,23 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       const current = await captureStructure(input.page, input.capabilities);
       const previousElements = new Set(this.#previous?.elements ?? []);
       const currentElements = new Set(current.elements);
-      const screenshotName = `${String(input.transition).padStart(3, "0")}-${input.phase.toLowerCase()}.png`;
-      const screenshot = `${this.#screenshotReference}/${screenshotName}`;
+      const screenshotStem = `${String(input.transition).padStart(3, "0")}-${input.phase.toLowerCase()}`;
       await mkdir(this.#screenshotsDirectory, { recursive: true });
-      await input.page.screenshot({
-        path: resolve(this.#screenshotsDirectory, screenshotName),
-        fullPage: true,
-        animations: "disabled",
-      });
+      const reservedScreenshot = await reserveScreenshotPath(
+        this.#screenshotsDirectory,
+        screenshotStem,
+      );
+      const screenshot = `${this.#screenshotReference}/${reservedScreenshot.name}`;
+      try {
+        await input.page.screenshot({
+          path: reservedScreenshot.path,
+          fullPage: true,
+          animations: "disabled",
+        });
+      } catch (error) {
+        await unlink(reservedScreenshot.path).catch(() => undefined);
+        throw error;
+      }
       const record = {
         event: "PAGE_STATE",
         phase: input.phase,

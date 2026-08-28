@@ -39,11 +39,12 @@ class FakePage extends EventEmitter {
     return {};
   }
 
-  public screenshot(options?: unknown): Promise<void> {
+  public async screenshot(options?: unknown): Promise<void> {
     this.screenshotCount += 1;
     this.screenshotOptions.push(options);
-    if (this.screenshotError !== null) return Promise.reject(this.screenshotError);
-    return Promise.resolve();
+    if (this.screenshotError !== null) throw this.screenshotError;
+    const path = (options as { path?: unknown } | undefined)?.path;
+    if (typeof path === "string") await writeFile(path, "fake screenshot");
   }
 }
 
@@ -57,6 +58,74 @@ async function readTimeline(directory: string): Promise<Record<string, unknown>[
 }
 
 describe("JsonlPageChangeMonitor diagnostics", () => {
+  test("keeps both screenshots when a later workflow stage reuses a transition", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-reused-transition",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+
+    for (const state of ["OFFICE", "IDENTITY"] as const) {
+      await monitor.observe({
+        page: page as never,
+        phase: "AFTER",
+        transition: 2,
+        state: state as never,
+        capabilities: emptyCapabilities({ path: "/citar" }),
+      });
+    }
+    await monitor.close();
+
+    const pageStates = (await readTimeline(outputDirectory)).filter(
+      (entry) => entry.event === "PAGE_STATE",
+    );
+    const references = pageStates.map((entry) => entry.screenshot);
+    const screenshotsDirectory = (await readdir(outputDirectory)).find(
+      (name) => name.endsWith("-screens"),
+    );
+    if (!screenshotsDirectory) throw new Error("screenshots directory was not written");
+
+    expect(new Set(references).size).toBe(2);
+    expect(await readdir(join(outputDirectory, screenshotsDirectory))).toHaveLength(2);
+  });
+
+  test("does not overwrite a screenshot when the same run is resumed", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+
+    for (const state of ["OFFICE", "IDENTITY"] as const) {
+      const monitor = new JsonlPageChangeMonitor({
+        outputDirectory,
+        caseId: "case",
+        runId: "run-resumed-transition",
+      });
+      monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+      await monitor.observe({
+        page: page as never,
+        phase: "AFTER",
+        transition: 2,
+        state: state as never,
+        capabilities: emptyCapabilities({ path: "/citar" }),
+      });
+      await monitor.close();
+    }
+
+    const pageStates = (await readTimeline(outputDirectory)).filter(
+      (entry) => entry.event === "PAGE_STATE",
+    );
+    const references = pageStates.map((entry) => entry.screenshot);
+    const screenshotsDirectory = (await readdir(outputDirectory)).find(
+      (name) => name.endsWith("-screens"),
+    );
+    if (!screenshotsDirectory) throw new Error("screenshots directory was not written");
+
+    expect(new Set(references).size).toBe(2);
+    expect(await readdir(join(outputDirectory, screenshotsDirectory))).toHaveLength(2);
+  });
+
   test("records page errors without changing the business classification", async () => {
     const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
     const page = new FakePage();
