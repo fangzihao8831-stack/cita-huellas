@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,7 +27,10 @@ test("turns debug mode on and reports its status", async () => {
 
   expect(enabled.stdout).toContain("Debug 模式：已开启");
   expect(status.stdout).toContain("Debug 模式：已开启");
-  expect(status.stdout).toContain("debug.local.json");
+  expect(status.stdout).toContain("settings.local.json");
+  const document = JSON.parse(await readFile(join(cwd, "settings.local.json"), "utf8"));
+  expect(document.debug.value).toBe(true);
+  expect(document.debug.annotation).toBeTypeOf("string");
 });
 
 test("turns debug mode off", async () => {
@@ -37,6 +40,18 @@ test("turns debug mode off", async () => {
   const disabled = await run(cwd, "--off");
 
   expect(disabled.stdout).toContain("Debug 模式：已关闭");
+  const document = JSON.parse(await readFile(join(cwd, "settings.local.json"), "utf8"));
+  expect(document.debug.value).toBe(false);
+});
+
+test("status reads the authoritative unified setting instead of legacy debug.local.json", async () => {
+  const cwd = await workspace();
+  await run(cwd, "--off");
+  await writeFile(join(cwd, "debug.local.json"), '{"enabled":true}\n');
+
+  const status = await run(cwd, "--status");
+
+  expect(status.stdout).toContain("Debug 模式：已关闭");
 });
 
 async function run(cwd: string, argument: string) {

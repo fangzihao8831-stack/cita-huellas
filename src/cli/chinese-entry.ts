@@ -10,9 +10,6 @@ export type ExistingCommand =
   | "debug:on"
   | "debug:off"
   | "debug:status"
-  | "verification:on"
-  | "verification:off"
-  | "verification:status"
   | "cancel:execute";
 
 export interface ChineseCliDependencies {

@@ -203,9 +203,6 @@ async function writeReleasePackage() {
       "debug:on": "node dist/scripts/configure-debug-mode.js --on",
       "debug:off": "node dist/scripts/configure-debug-mode.js --off",
       "debug:status": "node dist/scripts/configure-debug-mode.js --status",
-      "verification:on": "node dist/scripts/configure-debug-mode.js --on",
-      "verification:off": "node dist/scripts/configure-debug-mode.js --off",
-      "verification:status": "node dist/scripts/configure-debug-mode.js --status",
       "cancel:execute":
         "node dist/scripts/execute-cancellation.js",
     },

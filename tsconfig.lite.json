@@ -12,7 +12,6 @@
     "scripts/cita.ts",
     "scripts/configure-debug-mode.ts",
     "scripts/configure-network-mode.ts",
-    "scripts/configure-verification-storage.ts",
     "scripts/execute-cancellation.ts",
     "scripts/inspect-live-status.ts",
     "scripts/run-live-batch.ts"

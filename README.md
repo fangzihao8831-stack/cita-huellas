@@ -57,8 +57,8 @@ The application reads these files from the repository root:
 | `network.local.json` | Legacy first-run migration source; ignored after unified settings exist |
 | `proxies.local.txt` | Optional proxy list |
 | `verification.local.json` | Optional legacy CAPTCHA output-directory setting; Debug mode controls whether images are saved |
-| `debug.local.json` | Local Normal/Debug mode setting managed by `npm run debug:*` |
-| `.env` | Discord and SMS-provider settings |
+| `debug.local.json` | Legacy Debug value imported only when `settings.local.json` is first created; ignored afterward |
+| `.env` | Legacy Discord and AutoVerification credentials imported only when `settings.local.json` is first created; ignored afterward for those settings |
 
 These files are excluded by `.gitignore`. Do not commit them.
 
@@ -144,15 +144,9 @@ The IP checks add a small amount of network traffic. Persistent state improves c
 
 The Profile key is the real public exit IP returned by Cloudflare's `/cdn-cgi/trace` through the selected route—not the hostname written in the proxy file and not a destination redirect address. At capacity, LRU removes only the least-recently-used unlocked Profile; an in-use locked Profile is never deleted.
 
-### Environment variables
+### Integration settings
 
-Copy `.env.example` to `.env` and fill only the integrations you use:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Discord notifications are optional. SMS-provider credentials are required only for the supported SMS flow.
+Configure Discord and AutoVerification in the Chinese “集中设置” menu. Their authoritative values are stored in `settings.local.json`: a blank Discord webhook disables Discord, and blank AutoVerification username and API key disable SMS verification. An existing `.env` is only a first-run migration input when the unified settings file does not yet exist; changing it later does not change these integrations.
 
 ## Application menu
 
@@ -163,7 +157,7 @@ Run `npm start` to open the Chinese command-line menu:
 3. Configure settings
 4. Cancel an appointment
 
-Before a run, choose whether to process every enabled applicant, one applicant, or the first `N` applicants. You can also stop at one of these checkpoints:
+Before a run, the program uses the persistent `runtime.caseLimit` value from the unified settings (`null` means every enabled applicant). You can also stop at one of these checkpoints:
 
 - Applicant data prepared
 - Appointment availability found
@@ -234,9 +228,7 @@ npm run debug:off
 npm run debug:status
 ```
 
-The older `npm run verification:on`, `verification:off`, and `verification:status` commands remain as compatibility aliases for the same Debug switch. They no longer enable CAPTCHA-image capture independently.
-
-The setting is stored in the ignored local file `debug.local.json`. A running attempt keeps the mode it started with, so restart the attempt after changing the setting.
+The setting is stored in the `debug` field of the ignored local file `settings.local.json`. The legacy `debug.local.json` file is read only during one-time migration when the unified settings file does not exist. A running attempt keeps the mode it started with, so restart the attempt after changing the setting.
 
 Debug mode writes:
 

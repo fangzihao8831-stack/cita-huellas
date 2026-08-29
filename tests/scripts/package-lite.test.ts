@@ -43,13 +43,7 @@ test("lite release package exposes all debug mode commands", async () => {
   expect(packageScript).toContain(
     '"debug:status": "node dist/scripts/configure-debug-mode.js --status"',
   );
-  expect(packageScript).toContain(
-    '"verification:on": "node dist/scripts/configure-debug-mode.js --on"',
-  );
-  expect(packageScript).toContain(
-    '"verification:off": "node dist/scripts/configure-debug-mode.js --off"',
-  );
-  expect(packageScript).toContain(
-    '"verification:status": "node dist/scripts/configure-debug-mode.js --status"',
-  );
+  expect(packageScript).not.toContain('"verification:on"');
+  expect(packageScript).not.toContain('"verification:off"');
+  expect(packageScript).not.toContain('"verification:status"');
 });

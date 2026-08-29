@@ -27,7 +27,7 @@ export function existingCommandOutputPolicy(
     ? { stdout: "FORWARD", stderr: "FORWARD" }
     : command === "status:live"
     ? { stdout: "CAPTURE", stderr: "DISCARD" }
-    : command.startsWith("debug:") || command.startsWith("verification:")
+    : command.startsWith("debug:")
     ? { stdout: "FORWARD", stderr: "DISCARD" }
     : { stdout: "DISCARD", stderr: "DISCARD" };
 }
@@ -106,19 +106,16 @@ function compiledCommand(command: ExistingCommand): {
     case "network:setup":
       return { script: "configure-network-mode.js", arguments: [] };
     case "debug:on":
-    case "verification:on":
       return {
         script: "configure-debug-mode.js",
         arguments: ["--on"],
       };
     case "debug:off":
-    case "verification:off":
       return {
         script: "configure-debug-mode.js",
         arguments: ["--off"],
       };
     case "debug:status":
-    case "verification:status":
       return {
         script: "configure-debug-mode.js",
         arguments: ["--status"],

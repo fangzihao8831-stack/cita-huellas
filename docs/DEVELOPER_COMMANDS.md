@@ -24,7 +24,6 @@ npm start
 | `scripts/inspect-live-status.ts` | 查看 `applicant.local.json` 中有多少申请人启用或停用。 |
 | `scripts/configure-network-mode.ts` | 集中设置的非交互写入器：普通字段用 `--set=<字段路径> --value=<值>`；secret 字段只接受 `--value-env=<环境变量名>`，原子写入 `settings.local.json`。 |
 | `scripts/configure-debug-mode.ts` | 开启、关闭或查看统一 Debug 模式。 |
-| `scripts/configure-verification-storage.ts` | 旧命令兼容入口；现在与统一 Debug 模式使用同一个开关。 |
 | `scripts/recognize-verification.py` | 本地验证码模型入口，由 TypeScript 自动调用。 |
 | `scripts/package-lite.mjs` | 构建并验证 Windows 轻量发布包，不参与预约。 |
 
@@ -194,7 +193,7 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 已验证 PDF 无论 Normal 还是 Debug 都保存，并且不属于诊断清理对象。Debug 总开关只统一控制 HAR、Timeline、页面截图、Console/PageError 与验证码样本。
 
-Discord 严格只使用 `DISCORD_WEBHOOK_URL`；旧的 `DISCORD_LIVE_WEBHOOK_URL` / `DISCORD_BOOKED_WEBHOOK_URL` 不再作为运行时回退，旧 `.env` 必须显式迁移到新键。每个申请人固定一条消息，运行状态、发现时段和网站确认都 PATCH 原消息；PDF 生成后以 multipart PATCH 附加到同一条消息。PDF 附加任务会持久保存并在重启后重试；失败时状态卡不会误报“PDF 已附加”。
+Discord 运行时只使用统一设置中的 `discordWebhook`；留空即禁用。旧 `.env` 的 `DISCORD_WEBHOOK_URL` 仅在首次创建 `settings.local.json` 时迁移一次，之后修改 `.env` 不会覆盖统一设置；旧的 `DISCORD_LIVE_WEBHOOK_URL` / `DISCORD_BOOKED_WEBHOOK_URL` 不作为回退。每个申请人固定一条消息，运行状态、发现时段和网站确认都 PATCH 原消息；PDF 生成后以 multipart PATCH 附加到同一条消息。PDF 附加任务会持久保存并在重启后重试；失败时状态卡不会误报“PDF 已附加”。
 
 ## 取消预约
 
@@ -226,9 +225,7 @@ npm run debug:off
 npm run debug:status
 ```
 
-旧的 `npm run verification:on`、`verification:off` 和 `verification:status` 仍可使用，但只是上述 Debug 命令的兼容别名，不再单独控制验证码图片。Normal 模式下不会出现“验证码保存已开启但实际不保存”的状态。
-
-命令把设置写入项目根目录的 `debug.local.json`。该文件已被 Git 忽略。每次 attempt 开始时读取一次设置；运行中修改模式不会改变已经启动的 attempt，需要重新开始一次运行。
+命令会原子地读写项目根目录的 `settings.local.json` 中 `debug` 字段。`debug.local.json` 只在首次生成统一设置文件时迁移一次，此后不再覆盖统一设置。每次 attempt 开始时读取一次设置；运行中修改模式不会改变已经启动的 attempt，需要重新开始一次运行。
 
 Debug 模式保存：
 
