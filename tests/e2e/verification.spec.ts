@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
-import { findEarliestSlot } from "../../src/handlers/index.js";
+import { createTomaDeHuellasHandlers, findEarliestSlot } from "../../src/handlers/index.js";
+import { AppointmentIntent, PageState } from "../../src/domain/index.js";
 import {
   advanceAfterVerification,
   discardVerification,
@@ -10,11 +11,134 @@ import {
 } from "../../src/interaction/verification.js";
 import {
   CapabilityExtractor,
+  HandlerRegistry,
+  emptyCapabilities,
   hasCapability,
+  markCapability,
 } from "../../src/recognition/index.js";
 
 const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+function handlerDependencies(
+  page: Parameters<typeof createTomaDeHuellasHandlers>[0]["page"],
+  captureFilled: (label: string) => Promise<void>,
+) {
+  return {
+    page,
+    bookingCase: {
+      caseId: "case-filled",
+      procedure: "POLICÍA-TOMA DE HUELLAS",
+      appointmentIntent: AppointmentIntent.CREATE_NEW,
+      acceptableOffices: [],
+      documentType: "NIE",
+      documentNumber: "X1234567A",
+      fullName: "Applicant Name",
+      nationality: "España",
+      email: "applicant@example.test",
+      phone: "600000000",
+    } as never,
+    runId: "run-filled",
+    selectedSlot: { remember: () => undefined },
+    finalSubmitDispatcher: {
+      binding: { caseId: "case-filled", runId: "run-filled" },
+      dispatch: async <T>(command: { perform(): Promise<T> }) => command.perform(),
+    } as never,
+    captureFilled,
+    actionDelayMs: 0,
+  };
+}
+
+test("captures identity fields after filling and before continuing", async ({ page }) => {
+  await page.setContent(`
+    <input id="txtIdCitado"><input id="txtDesCitado">
+    <button id="accept">Aceptar</button>
+    <script>window.continued = false; accept.onclick = () => window.continued = true;</script>
+  `);
+  const snapshots: unknown[] = [];
+  const captureFilled = async (label: string) => {
+    snapshots.push({
+      label,
+      document: await page.locator("#txtIdCitado").inputValue(),
+      name: await page.locator("#txtDesCitado").inputValue(),
+      continued: await page.evaluate(() => (window as unknown as { continued: boolean }).continued),
+    });
+  };
+  const capabilities = markCapability(emptyCapabilities(), "identityFields", "test");
+  const handler = new HandlerRegistry(createTomaDeHuellasHandlers(
+    handlerDependencies(page, captureFilled),
+  )).resolve(PageState.IDENTITY, capabilities, "POLICÍA-TOMA DE HUELLAS");
+
+  await handler.execute({ state: PageState.IDENTITY, capabilities, procedure: "POLICÍA-TOMA DE HUELLAS" });
+
+  expect(snapshots).toEqual([{
+    label: "identity-filled",
+    document: "X1234567A",
+    name: "APPLICANT NAME",
+    continued: false,
+  }]);
+});
+
+test("captures contact fields after filling and before continuing", async ({ page }) => {
+  await page.setContent(`
+    <input id="txtEmailCitado" type="email"><input id="emailDOS" type="email">
+    <input id="txtTelefonoCitado" type="tel"><button id="btnSiguiente">Siguiente</button>
+    <script>window.continued = false; btnSiguiente.onclick = () => window.continued = true;</script>
+  `);
+  const snapshots: unknown[] = [];
+  const captureFilled = async (label: string) => {
+    snapshots.push({
+      label,
+      email: await page.locator("#txtEmailCitado").inputValue(),
+      repeat: await page.locator("#emailDOS").inputValue(),
+      phone: await page.locator("#txtTelefonoCitado").inputValue(),
+      continued: await page.evaluate(() => (window as unknown as { continued: boolean }).continued),
+    });
+  };
+  const capabilities = markCapability(emptyCapabilities(), "contactFields", "test");
+  const handler = new HandlerRegistry(createTomaDeHuellasHandlers(
+    handlerDependencies(page, captureFilled),
+  )).resolve(PageState.CONTACT, capabilities, "POLICÍA-TOMA DE HUELLAS");
+
+  await handler.execute({ state: PageState.CONTACT, capabilities, procedure: "POLICÍA-TOMA DE HUELLAS" });
+
+  expect(snapshots).toEqual([{
+    label: "contact-filled",
+    email: "applicant@example.test",
+    repeat: "applicant@example.test",
+    phone: "600000000",
+    continued: false,
+  }]);
+});
+
+test("captures a completed office selection immediately before continuing", async ({ page }) => {
+  await page.setContent(`
+    <label for="office">Oficina</label>
+    <select id="office"><option value="">Seleccione</option><option value="ANY">Cualquier oficina</option></select>
+    <button id="siguiente">Siguiente</button>
+    <script>window.continued = false; siguiente.onclick = () => window.continued = true;</script>
+  `);
+  const snapshots: unknown[] = [];
+  const captureFilled = async (label: string) => {
+    snapshots.push({
+      label,
+      office: await page.locator("#office").inputValue(),
+      continued: await page.evaluate(() => (window as unknown as { continued: boolean }).continued),
+    });
+  };
+  const capabilities = markCapability(emptyCapabilities(), "officeSelection", "test");
+  const handler = new HandlerRegistry(createTomaDeHuellasHandlers(
+    handlerDependencies(page, captureFilled),
+  )).resolve(PageState.OFFICE, capabilities, "POLICÍA-TOMA DE HUELLAS");
+
+  await handler.execute({ state: PageState.OFFICE, capabilities, procedure: "POLICÍA-TOMA DE HUELLAS" });
+
+  expect(snapshots).toEqual([{
+    label: "office-filled",
+    office: "ANY",
+    continued: false,
+  }]);
+});
 
 test("selects the earliest date before comparing the appointment time", async ({
   page,
@@ -254,6 +378,39 @@ test('fills input[name="txtCaptcha"] when #captcha is absent', async ({
 
   expect(result.selector).toBe('input[name="txtCaptcha"]');
   await expect(page.locator('input[name="txtCaptcha"]')).toHaveValue("A1B2C");
+});
+
+test("captures the verification form only after the answer remains stable", async ({ page }) => {
+  await page.setContent('<input id="captcha">');
+  const observedValues: string[] = [];
+
+  await fillVerificationAnswer(page, {
+    answer: "A1B2C",
+    confidence: 1,
+    accepted: true,
+    review: false,
+  }, {
+    onFilled: async () => {
+      observedValues.push(await page.locator("#captcha").inputValue());
+    },
+  });
+
+  expect(observedValues).toEqual(["A1B2C"]);
+});
+
+test("a verification diagnostic capture failure does not fail a valid fill", async ({ page }) => {
+  await page.setContent('<input id="captcha">');
+
+  await expect(fillVerificationAnswer(page, {
+    answer: "A1B2C",
+    confidence: 1,
+    accepted: true,
+    review: false,
+  }, {
+    onFilled: async () => {
+      throw new Error("diagnostic capture failed");
+    },
+  })).resolves.toMatchObject({ settledValue: "A1B2C" });
 });
 
 test("waits briefly for the verification input to appear", async ({ page }) => {

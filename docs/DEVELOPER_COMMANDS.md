@@ -10,7 +10,7 @@
 npm start
 ```
 
-从源码运行时，首次需要 `npm install`；安装结束时会自动下载 Playwright Chromium。再按照 [`../tools/captcha-model/README.md`](../tools/captcha-model/README.md) 使用 Python 3.11 建立验证码 `.venv`。以后同样只运行 `npm start`。
+从源码运行时，先安装 Python 3.11，并确认 `py -3.11 --version` 可用。首次执行 `npm install` 时会自动创建并完整验证验证码 `.venv`，随后下载 Playwright Chromium。以后同样只运行 `npm start`。需要单独重建或检查验证码环境时运行 `npm run captcha:setup`。
 
 菜单负责开始预约、查看状态、修改网络设置和取消预约。普通用户不需要直接运行底层脚本。
 
@@ -25,6 +25,7 @@ npm start
 | `scripts/configure-network-mode.ts` | 集中设置的非交互写入器：普通字段用 `--set=<字段路径> --value=<值>`；secret 字段只接受 `--value-env=<环境变量名>`，原子写入 `settings.local.json`。 |
 | `scripts/configure-debug-mode.ts` | 开启、关闭或查看统一 Debug 模式。 |
 | `scripts/recognize-verification.py` | 本地验证码模型入口，由 TypeScript 自动调用。 |
+| `scripts/setup-captcha-runtime.mjs` | 创建并验证本地 Python 3.11 验证码环境；健康环境会直接复用。 |
 | `scripts/package-lite.mjs` | 构建并验证 Windows 轻量发布包，不参与预约。 |
 
 项目没有人工验证码脚本。验证码截图、识别、填写、刷新和最多四次尝试都在正式流程中自动完成。

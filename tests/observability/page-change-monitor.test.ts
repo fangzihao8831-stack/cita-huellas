@@ -68,7 +68,7 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
     });
     monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
 
-    for (const state of ["OFFICE", "IDENTITY"] as const) {
+    for (const state of ["UNKNOWN_PAGE", "NO_SLOTS"] as const) {
       await monitor.observe({
         page: page as never,
         phase: "AFTER",
@@ -89,6 +89,10 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
     if (!screenshotsDirectory) throw new Error("screenshots directory was not written");
 
     expect(new Set(references).size).toBe(2);
+    expect(references).toEqual([
+      expect.stringMatching(/-screens\/000001-page-state-after\.png$/),
+      expect.stringMatching(/-screens\/000002-page-state-after\.png$/),
+    ]);
     expect(await readdir(join(outputDirectory, screenshotsDirectory))).toHaveLength(2);
   });
 
@@ -96,7 +100,7 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
     const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
     const page = new FakePage();
 
-    for (const state of ["OFFICE", "IDENTITY"] as const) {
+    for (const state of ["UNKNOWN_PAGE", "NO_SLOTS"] as const) {
       const monitor = new JsonlPageChangeMonitor({
         outputDirectory,
         caseId: "case",
@@ -123,7 +127,44 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
     if (!screenshotsDirectory) throw new Error("screenshots directory was not written");
 
     expect(new Set(references).size).toBe(2);
+    expect(references).toEqual([
+      expect.stringMatching(/-screens\/000001-page-state-after\.png$/),
+      expect.stringMatching(/-screens\/000002-page-state-after\.png$/),
+    ]);
     expect(await readdir(join(outputDirectory, screenshotsDirectory))).toHaveLength(2);
+  });
+
+  test("resumes after the highest sequence even when the screenshot label changes", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const first = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-resumed-label",
+    });
+    first.start(page as never, { routeId: "route", routeKind: "PROXY" });
+    await first.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 1,
+      state: "UNKNOWN_PAGE" as never,
+      capabilities: emptyCapabilities({ path: "/office" }),
+    });
+    await first.close();
+
+    const resumed = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-resumed-label",
+    });
+    resumed.start(page as never, { routeId: "route", routeKind: "PROXY" });
+    await resumed.captureFilled(page as never, "identity-filled");
+    await resumed.close();
+
+    const filled = (await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "FILLED_SCREENSHOT",
+    );
+    expect(filled?.screenshot).toMatch(/-screens\/000002-identity-filled\.png$/);
   });
 
   test("records page errors without changing the business classification", async () => {
@@ -399,10 +440,70 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
         failure: "net::ERR_TUNNEL_CONNECTION_FAILED",
       },
     });
-    expect(failure?.screenshot).toMatch(/-screens\/failure-\d+\.png$/);
+    expect(failure?.screenshot).toMatch(/-screens\/000001-failure\.png$/);
   });
 
-  test("captures an unmasked screenshot for a CONTACT page", async () => {
+  test("orders page, filled and failure screenshots with one run-wide sequence", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-shared-screenshot-sequence",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+
+    await monitor.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 9,
+      state: "UNKNOWN_PAGE" as never,
+      capabilities: emptyCapabilities({ path: "/office" }),
+    });
+    await monitor.captureFilled(page as never, "identity-filled");
+    await monitor.recordFailure(new Error("later failure"));
+    await monitor.close();
+
+    const timeline = await readTimeline(outputDirectory);
+    expect(timeline.find((entry) => entry.event === "PAGE_STATE")?.screenshot)
+      .toMatch(/-screens\/000001-page-state-after\.png$/);
+    expect(timeline.find((entry) => entry.event === "FILLED_SCREENSHOT")?.screenshot)
+      .toMatch(/-screens\/000002-identity-filled\.png$/);
+    expect(timeline.find((entry) => entry.event === "ATTEMPT_ERROR")?.screenshot)
+      .toMatch(/-screens\/000003-failure\.png$/);
+  });
+
+  test("a filled screenshot failure never rejects the business flow", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    page.screenshotError = new Error("screenshot write failed");
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-filled-failure",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+
+    await expect(monitor.captureFilled(page as never, "contact-filled"))
+      .resolves.toBeUndefined();
+    await monitor.close();
+  });
+
+  test.each([
+    "PROVINCE",
+    "PROCEDURE",
+    "INFORMATION",
+    "ACCESS_BRANCH",
+    "IDENTITY",
+    "OPTIONS",
+    "OFFICE",
+    "CONTACT",
+    "SLOT",
+    "INTERACTION_GATE",
+    "REVIEW",
+  ])(
+    "defers the %s screenshot until the form has been filled",
+    async (state) => {
     const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
     const page = new FakePage();
     const monitor = new JsonlPageChangeMonitor({
@@ -416,7 +517,7 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
       page: page as never,
       phase: "AFTER",
       transition: 2,
-      state: "CONTACT" as never,
+      state: state as never,
       capabilities: emptyCapabilities({ path: "/icpplustieb/acentrada" }),
     });
     await monitor.close();
@@ -424,17 +525,14 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
     const pageState = (await readTimeline(outputDirectory)).find(
       (entry) => entry.event === "PAGE_STATE",
     );
-    expect(page.screenshotCount).toBe(1);
-    expect(page.screenshotOptions).toEqual([
-      expect.objectContaining({ fullPage: true, animations: "disabled" }),
-    ]);
-    expect(page.screenshotOptions[0]).not.toHaveProperty("mask");
+    expect(page.screenshotCount).toBe(0);
     expect(pageState).toMatchObject({
-      state: "CONTACT",
+      state,
+      screenshot: null,
+      screenshotDeferredUntilFilled: true,
     });
-    expect(pageState).not.toHaveProperty("screenshotSkipped");
-    expect(pageState?.screenshot).toMatch(/-screens\/002-after\.png$/);
-  });
+    },
+  );
 
   test("captures a failure screenshot after entering an IDENTITY state", async () => {
     const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
@@ -466,7 +564,7 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
       expect.objectContaining({ fullPage: true, animations: "disabled" }),
     ]);
     expect(page.screenshotOptions[0]).not.toHaveProperty("mask");
-    expect(failure?.screenshot).toMatch(/-screens\/failure-\d+\.png$/);
+    expect(failure?.screenshot).toMatch(/-screens\/000001-failure\.png$/);
   });
 
   test("does not save a failure screenshot when the page navigated after the safe observation", async () => {

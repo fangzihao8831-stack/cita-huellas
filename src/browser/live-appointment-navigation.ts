@@ -44,7 +44,10 @@ import {
   normalizeText,
   type PageCapabilities,
 } from "../recognition/index.js";
-import type { PageChangeObserver } from "../observability/index.js";
+import type {
+  ActionScreenshotLabel,
+  PageChangeObserver,
+} from "../observability/index.js";
 import {
   BrowserActionSequence,
   type BrowserActionSleep,
@@ -914,6 +917,15 @@ export class LiveAppointmentNavigator {
     await budget.actions.click(page, locator, { timeout });
   }
 
+  async #captureFilled(page: Page, label: ActionScreenshotLabel): Promise<void> {
+    if (!this.#pageChangeObserver?.captureFilled) return;
+    try {
+      await this.#pageChangeObserver.captureFilled(page, label);
+    } catch {
+      // Diagnostics must never alter navigation.
+    }
+  }
+
   async #navigateToOptions(
     page: Page,
     bookingCase: BookingCase,
@@ -1207,6 +1219,7 @@ export class LiveAppointmentNavigator {
           await this.#beforeProcedureSubmit?.(page, procedure);
         }
         const accept = await requireSemanticControl(page, ACCEPT, "province continue");
+        await this.#captureFilled(page, "province-filled");
         await this.#clickStateAction(page, accept, budget, timeout);
         if (office) budget.officeSelectionSubmitted = true;
         return;
@@ -1222,6 +1235,7 @@ export class LiveAppointmentNavigator {
         if (!procedure) throw new LiveNavigationError("PROCEDURE_UNAVAILABLE");
         await this.#beforeProcedureSubmit?.(page, procedure);
         const accept = await requireSemanticControl(page, ACCEPT, "procedure continue");
+        await this.#captureFilled(page, "procedure-filled");
         await this.#clickStateAction(page, accept, budget, timeout);
         return;
       }
@@ -1265,6 +1279,7 @@ export class LiveAppointmentNavigator {
           await this.#beforeProcedureSubmit?.(page, procedure);
         }
         const accept = await requireSemanticControl(page, ACCEPT, "office continue");
+        await this.#captureFilled(page, "office-filled");
         await this.#clickStateAction(page, accept, budget, timeout);
         budget.officeSelectionSubmitted = true;
         return;
@@ -1279,6 +1294,7 @@ export class LiveAppointmentNavigator {
           "information continue",
           timeout,
         );
+        await this.#captureFilled(page, "information-ready");
         await this.#clickStateAction(page, control, budget, timeout);
         return;
       }
@@ -1288,6 +1304,7 @@ export class LiveAppointmentNavigator {
           ACCESS_WITHOUT_CERTIFICATE,
           "access without certificate",
         );
+        await this.#captureFilled(page, "access-branch-ready");
         await this.#clickStateAction(page, access, budget, timeout);
         return;
       }
@@ -1335,6 +1352,7 @@ export class LiveAppointmentNavigator {
           );
         }
         const accept = await requireSemanticControl(page, ACCEPT, "identity continue");
+        await this.#captureFilled(page, "identity-filled");
         await this.#clickStateAction(page, accept, budget, timeout);
         return;
       }
@@ -1362,6 +1380,7 @@ export class LiveAppointmentNavigator {
       throw new LiveNavigationError("UNSAFE_OPTIONS_ACTION");
     }
     const before = await this.#observe(page);
+    await this.#captureFilled(page, "options-ready");
     await budget.actions.click(page, control, {
       timeout: boundTimeout(budget, this.#transitionDwellMs),
     });

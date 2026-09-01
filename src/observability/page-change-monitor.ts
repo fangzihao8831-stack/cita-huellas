@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, open, unlink } from "node:fs/promises";
+import { appendFile, mkdir, open, readdir, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import type {
@@ -35,8 +35,24 @@ export interface PageChangeObservation {
   readonly diagnostics?: PageDiagnostics;
 }
 
+export type ActionScreenshotLabel =
+  | "province-filled"
+  | "procedure-filled"
+  | "information-ready"
+  | "access-branch-ready"
+  | "identity-filled"
+  | "options-ready"
+  | "office-filled"
+  | "contact-filled"
+  | "slot-filled"
+  | "slot-confirmation-ready"
+  | "verification-filled"
+  | "review-filled"
+  | "confirmed-ready";
+
 export interface PageChangeObserver {
   observe(input: PageChangeObservation): Promise<void>;
+  captureFilled?(page: Page, label: ActionScreenshotLabel): Promise<void>;
 }
 
 export interface RunTimelineRoute {
@@ -62,6 +78,20 @@ interface PageStructure {
 
 function digest(value: string): string {
   return `sha256:${createHash("sha256").update(value).digest("hex")}`;
+}
+
+function screenshotWaitsForCompletedForm(state: PageState): boolean {
+  return state === "PROVINCE" ||
+    state === "PROCEDURE" ||
+    state === "INFORMATION" ||
+    state === "ACCESS_BRANCH" ||
+    state === "IDENTITY" ||
+    state === "OPTIONS" ||
+    state === "OFFICE" ||
+    state === "CONTACT" ||
+    state === "SLOT" ||
+    state === "INTERACTION_GATE" ||
+    state === "REVIEW";
 }
 
 function safeToken(value: string | null): string | null {
@@ -122,15 +152,16 @@ function errorDigest(error: unknown): string {
 
 async function reserveScreenshotPath(
   directory: string,
-  stem: string,
-): Promise<{ name: string; path: string }> {
-  for (let occurrence = 1; ; occurrence += 1) {
-    const name = occurrence === 1 ? `${stem}.png` : `${stem}-${occurrence}.png`;
+  label: string,
+  firstSequence: number,
+): Promise<{ name: string; path: string; sequence: number }> {
+  for (let sequence = firstSequence; ; sequence += 1) {
+    const name = `${String(sequence).padStart(6, "0")}-${label}.png`;
     const path = resolve(directory, name);
     try {
       const reservation = await open(path, "wx");
       await reservation.close();
-      return { name, path };
+      return { name, path, sequence };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
@@ -194,6 +225,8 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
   #page: Page | null = null;
   #route: RunTimelineRoute | null = null;
   #sequence = 0;
+  #screenshotSequence = 0;
+  #screenshotReservations = Promise.resolve();
   #observerErrors = 0;
   #closed = false;
   #lastDiagnostics: PageChangeObservation["diagnostics"];
@@ -387,22 +420,26 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       const current = await captureStructure(input.page, input.capabilities);
       const previousElements = new Set(this.#previous?.elements ?? []);
       const currentElements = new Set(current.elements);
-      const screenshotStem = `${String(input.transition).padStart(3, "0")}-${input.phase.toLowerCase()}`;
-      await mkdir(this.#screenshotsDirectory, { recursive: true });
-      const reservedScreenshot = await reserveScreenshotPath(
-        this.#screenshotsDirectory,
-        screenshotStem,
+      const screenshotDeferredUntilFilled = screenshotWaitsForCompletedForm(
+        input.state,
       );
-      const screenshot = `${this.#screenshotReference}/${reservedScreenshot.name}`;
-      try {
-        await input.page.screenshot({
-          path: reservedScreenshot.path,
-          fullPage: true,
-          animations: "disabled",
-        });
-      } catch (error) {
-        await unlink(reservedScreenshot.path).catch(() => undefined);
-        throw error;
+      let screenshot: string | null = null;
+      if (!screenshotDeferredUntilFilled) {
+        await mkdir(this.#screenshotsDirectory, { recursive: true });
+        const reservedScreenshot = await this.#reserveScreenshot(
+          `page-state-${input.phase.toLowerCase()}`,
+        );
+        screenshot = `${this.#screenshotReference}/${reservedScreenshot.name}`;
+        try {
+          await input.page.screenshot({
+            path: reservedScreenshot.path,
+            fullPage: true,
+            animations: "disabled",
+          });
+        } catch (error) {
+          await unlink(reservedScreenshot.path).catch(() => undefined);
+          throw error;
+        }
       }
       const record = {
         event: "PAGE_STATE",
@@ -420,6 +457,9 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
         elementCount: current.elements.length,
         capabilities: current.capabilities,
         screenshot,
+        ...(screenshotDeferredUntilFilled
+          ? { screenshotDeferredUntilFilled: true }
+          : {}),
         diagnostics,
       };
       this.#previous = current;
@@ -427,6 +467,32 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       await this.#write;
     } catch (error) {
       this.#recordObserverError("PAGE_STATE", error);
+    }
+  }
+
+  public async captureFilled(
+    page: Page,
+    label: ActionScreenshotLabel,
+  ): Promise<void> {
+    if (!this.#persist) return;
+    try {
+      await mkdir(this.#screenshotsDirectory, { recursive: true });
+      const reserved = await this.#reserveScreenshot(label);
+      const screenshot = `${this.#screenshotReference}/${reserved.name}`;
+      try {
+        await page.screenshot({
+          path: reserved.path,
+          fullPage: true,
+          animations: "disabled",
+        });
+      } catch (error) {
+        await unlink(reserved.path).catch(() => undefined);
+        throw error;
+      }
+      this.#enqueue({ event: "FILLED_SCREENSHOT", label, screenshot });
+      await this.#write;
+    } catch (error) {
+      this.#recordObserverError("FILLED_SCREENSHOT", error);
     }
   }
 
@@ -469,16 +535,21 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       currentContentHash === this.#lastObservedContentHash
     ) {
       finalUrl = safeRequestTarget(this.#page.url()).path;
-      const screenshotName = `failure-${String(this.#sequence + 1).padStart(3, "0")}.png`;
-      screenshot = `${this.#screenshotReference}/${screenshotName}`;
+      let reservedPath: string | null = null;
       try {
         await mkdir(this.#screenshotsDirectory, { recursive: true });
+        const reserved = await this.#reserveScreenshot("failure");
+        reservedPath = reserved.path;
+        screenshot = `${this.#screenshotReference}/${reserved.name}`;
         await this.#page.screenshot({
-          path: resolve(this.#screenshotsDirectory, screenshotName),
+          path: reserved.path,
           fullPage: true,
           animations: "disabled",
         });
       } catch {
+        if (reservedPath !== null) {
+          await unlink(reservedPath).catch(() => undefined);
+        }
         screenshot = null;
       }
     }
@@ -533,6 +604,30 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       this.#observerErrors += 1;
       void error;
     });
+  }
+
+  async #reserveScreenshot(label: string): Promise<{
+    name: string;
+    path: string;
+    sequence: number;
+  }> {
+    let result: { name: string; path: string; sequence: number } | undefined;
+    const reservation = this.#screenshotReservations.then(async () => {
+      const existing = await readdir(this.#screenshotsDirectory).catch(() => []);
+      const highestExisting = existing.reduce((highest, name) => {
+        const match = /^(\d{6})-/.exec(name);
+        return match === null ? highest : Math.max(highest, Number(match[1]));
+      }, 0);
+      result = await reserveScreenshotPath(
+        this.#screenshotsDirectory,
+        label,
+        Math.max(this.#screenshotSequence, highestExisting) + 1,
+      );
+      this.#screenshotSequence = result.sequence;
+    });
+    this.#screenshotReservations = reservation.catch(() => undefined);
+    await reservation;
+    return result!;
   }
 
   #recordObserverError(operation: string, error: unknown): void {

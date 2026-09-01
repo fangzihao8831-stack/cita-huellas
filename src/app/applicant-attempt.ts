@@ -636,6 +636,14 @@ async function executeLiveApplicantAttempt(
         recovery,
         storage: verificationStorage,
         stopAfterFill: input.runUntil === "VERIFICATION_FILLED",
+        ...(pageChangeObserver?.captureFilled === undefined
+          ? {}
+          : {
+              captureFilled: () => pageChangeObserver?.captureFilled?.(
+                observedPage,
+                "verification-filled",
+              ),
+            }),
         ...(smsSession === null ? {} : { smsSession }),
         ...(input.verificationModelEvalDir === undefined
           ? {}
@@ -1071,6 +1079,7 @@ async function runVerification(input: {
   readonly recovery: VerificationReloadRecovery;
   readonly storage: VerificationStorage;
   readonly stopAfterFill: boolean;
+  readonly captureFilled?: () => Promise<void> | void;
   readonly smsSession?: Pick<BarcelonaSmsSession, "waitForCode">;
   readonly modelEvalDir?: string;
   readonly log?: (message: string) => void;
@@ -1124,6 +1133,9 @@ async function runVerification(input: {
       await fillVerificationAnswer(input.page, recognition, {
         inputTimeoutMs: CONTROL_READINESS_TIMEOUT_MS,
         actionSequence: input.actions,
+        ...(input.captureFilled === undefined
+          ? {}
+          : { onFilled: input.captureFilled }),
       });
       if (input.stopAfterFill) return "FILLED";
       await advanceAfterVerification(input.page, {

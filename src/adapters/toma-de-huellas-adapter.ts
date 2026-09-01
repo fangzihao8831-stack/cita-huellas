@@ -34,7 +34,10 @@ import {
 } from "../runtime/browser-action-sequence.js";
 import type { FinalSubmitDispatcher } from "../runtime/single-submit-dispatcher.js";
 import type { RunBoundBrowserContext } from "../runtime/run-browser-context.js";
-import type { PageChangeObserver } from "../observability/index.js";
+import type {
+  ActionScreenshotLabel,
+  PageChangeObserver,
+} from "../observability/index.js";
 import { VerificationWorkflowError } from "../interaction/verification.js";
 import { createDomReviewSummaryProvider } from "./dom-production-providers.js";
 import type { RunUntilCheckpoint } from "./run-until-policy.js";
@@ -436,6 +439,12 @@ export class TomaDeHuellasAdapter {
         ? {}
         : { randomOfficeIndex: this.#randomOfficeIndex }),
       actionSequence: this.#actionSequence,
+      ...(this.#pageChangeObserver?.captureFilled === undefined
+        ? {}
+        : {
+            captureFilled: (label: ActionScreenshotLabel) =>
+              this.#pageChangeObserver!.captureFilled!(page, label),
+          }),
       ...(this.#contactPhoneProvider === undefined
         ? {}
         : { contactPhoneProvider: this.#contactPhoneProvider }),

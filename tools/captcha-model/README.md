@@ -34,15 +34,22 @@ TypeScript 调用端先检查字节数、PNG 签名、IHDR 宽高和像素数；
 目前仓库只有一个带人工标签的样本 `3rp8n.png`。它只用于防止该样本回归，
 不能据此宣称对其他验证码具有泛化准确率；增加准确率结论前必须扩充独立标注集。
 
-在新机器上使用 Python 3.11 重建：
+源码安装会自动处理本目录。先安装 Python 3.11，并确认以下命令返回精确的 3.11 版本：
 
 ```powershell
-cd tools/captcha-model
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+py -3.11 --version
+npm install
 ```
 
-重建后可运行仓库中的固定样本检查：
+也可以单独运行：
+
+```powershell
+npm run captcha:setup
+```
+
+安装脚本会核对 Python 版本、锁定依赖版本、模型和字符集的字节数与 SHA-256，以及固定样本的完整识别结果。健康的 `.venv` 会直接复用；缺失或损坏时先在同级临时目录重建，全部验证通过后才替换正式目录。失败会返回非零退出码并保留原有环境。
+
+重建后仍可运行仓库中的固定样本检查：
 
 ```powershell
 npx vitest run tests/interaction/verification-text-recognizer.test.ts

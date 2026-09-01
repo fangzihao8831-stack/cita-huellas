@@ -12,6 +12,7 @@ import type {
   BrowserActionSleep,
 } from "../runtime/browser-action-sequence.js";
 import type { FinalSubmitDispatcher } from "../runtime/single-submit-dispatcher.js";
+import type { ActionScreenshotLabel } from "../observability/page-change-monitor.js";
 import type { RandomIndex } from "./semantic-locator.js";
 
 interface SelectedSlotSink {
@@ -29,6 +30,10 @@ export interface TomaDeHuellasHandlerDependencies {
   readonly actionSequence?: BrowserActionSequence;
   readonly actionDelayMs?: number;
   readonly actionSleep?: BrowserActionSleep;
+  /** Best-effort diagnostic snapshot after a form is complete, before navigation. */
+  readonly captureFilled?: (
+    label: ActionScreenshotLabel,
+  ) => Promise<void> | void;
   /** Bounded readiness window supplied by the adapter's per-state policy. */
   readonly controlReadinessTimeoutMs?: number;
 }

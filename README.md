@@ -36,9 +36,9 @@ cd cita-huellas
 npm install
 ```
 
-`npm install` downloads the Playwright-managed Chromium build. The project does not use the system-installed Google Chrome.
+`npm install` automatically creates and fully verifies the local CAPTCHA environment, then downloads the Playwright-managed Chromium build. It requires an exact Python 3.11 installation available through `py -3.11`; the project does not use the system-installed Google Chrome. A healthy CAPTCHA environment is reused, while a missing or damaged one is rebuilt without replacing the previous environment until all checks pass.
 
-Set up the local CAPTCHA environment by following [`tools/captcha-model/README.md`](tools/captcha-model/README.md), then create the local configuration files described below.
+If setup needs to be repeated separately, run `npm run captcha:setup`. Then create the local configuration files described below.
 
 Start the application:
 

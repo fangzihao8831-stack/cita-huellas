@@ -37,6 +37,7 @@ import type {
   TomaDeHuellasHandlerDependencies,
   VerifiedPageHandler,
 } from "./types.js";
+import type { ActionScreenshotLabel } from "../observability/page-change-monitor.js";
 import {
   BrowserActionSequence,
 } from "../runtime/index.js";
@@ -396,6 +397,15 @@ export function createTomaDeHuellasHandlers(
       ? {}
       : { sleep: dependencies.actionSleep }),
   });
+  const captureFilled = async (
+    label: ActionScreenshotLabel,
+  ): Promise<void> => {
+    try {
+      await dependencies.captureFilled?.(label);
+    } catch {
+      // Diagnostics must never alter the appointment flow.
+    }
+  };
   const definitions: HandlerDefinition[] = [
     {
       state: PageState.PROVINCE,
@@ -434,10 +444,12 @@ export function createTomaDeHuellasHandlers(
           officeSelected || hasProcedureGroup ? 3_000 : 0,
           actions,
         );
+        const accept = await requireSemanticControl(page, ACCEPT, "entry submit");
+        await captureFilled("province-filled");
         return click(
           actions,
           page,
-          await requireSemanticControl(page, ACCEPT, "entry submit"),
+          accept,
           "entry-selection-complete",
         );
       },
@@ -470,10 +482,12 @@ export function createTomaDeHuellasHandlers(
           actions,
         );
         if (!procedure) throw new Error("required control not found: procedure");
+        const accept = await requireSemanticControl(page, ACCEPT, "procedure submit");
+        await captureFilled("procedure-filled");
         return click(
           actions,
           page,
-          await requireSemanticControl(page, ACCEPT, "procedure submit"),
+          accept,
           "procedure-selected",
         );
       },
@@ -498,6 +512,7 @@ export function createTomaDeHuellasHandlers(
           "information continue",
           3_000,
         );
+        await captureFilled("information-ready");
         return click(actions, page, control, "information-accepted");
       },
       postStates: [
@@ -511,17 +526,15 @@ export function createTomaDeHuellasHandlers(
       state: PageState.ACCESS_BRANCH,
       capability: "accessMethod",
       precondition: async () => canResolveControls(page, [ACCESS_WITHOUT_CLAVE]),
-      execute: async () =>
-        click(
-          actions,
+      execute: async () => {
+        const control = await requireSemanticControl(
           page,
-          await requireSemanticControl(
-            page,
-            ACCESS_WITHOUT_CLAVE,
-            "access branch",
-          ),
-          "access-branch-selected",
-        ),
+          ACCESS_WITHOUT_CLAVE,
+          "access branch",
+        );
+        await captureFilled("access-branch-ready");
+        return click(actions, page, control, "access-branch-selected");
+      },
       postStates: [PageState.IDENTITY],
     },
     {
@@ -564,10 +577,12 @@ export function createTomaDeHuellasHandlers(
             actions,
           );
         }
+        const accept = await requireSemanticControl(page, ACCEPT, "identity submit");
+        await captureFilled("identity-filled");
         return click(
           actions,
           page,
-          await requireSemanticControl(page, ACCEPT, "identity submit"),
+          accept,
           "identity-entered",
         );
       },
@@ -588,14 +603,16 @@ export function createTomaDeHuellasHandlers(
       execute: async () => {
         const recovery =
           bookingCase.appointmentIntent === AppointmentIntent.RECOVER_EXISTING;
+        const control = await requireSemanticControl(
+          page,
+          recovery ? CONSULT_APPOINTMENT : REQUEST_APPOINTMENT,
+          recovery ? "consult appointment" : "request appointment",
+        );
+        await captureFilled("options-ready");
         return click(
           actions,
           page,
-          await requireSemanticControl(
-            page,
-            recovery ? CONSULT_APPOINTMENT : REQUEST_APPOINTMENT,
-            recovery ? "consult appointment" : "request appointment",
-          ),
+          control,
           recovery ? "existing-appointment-requested" : "new-appointment-requested",
         );
       },
@@ -619,10 +636,12 @@ export function createTomaDeHuellasHandlers(
           true,
           dependencies.randomOfficeIndex,
         );
+        const next = await requireSemanticControl(page, NEXT, "office continue");
+        await captureFilled("office-filled");
         return click(
           actions,
           page,
-          await requireSemanticControl(page, NEXT, "office continue"),
+          next,
           "office-selected",
         );
       },
@@ -649,10 +668,12 @@ export function createTomaDeHuellasHandlers(
           ? bookingCase.phone
           : await dependencies.contactPhoneProvider();
         await actions.fill(page, phone, contactPhone);
+        const next = await requireSemanticControl(page, NEXT, "contact continue");
+        await captureFilled("contact-filled");
         return click(
           actions,
           page,
-          await requireSemanticControl(page, NEXT, "contact continue"),
+          next,
           "contact-entered",
         );
       },
@@ -672,14 +693,17 @@ export function createTomaDeHuellasHandlers(
         // Deliberately retain only a constant run-local marker, never a live
         // slot value/token that could be replayed by another run.
         dependencies.selectedSlot.remember("selected-in-this-run");
+        const next = await requireSemanticControl(page, NEXT, "slot continue");
+        await captureFilled("slot-filled");
         await click(
           actions,
           page,
-          await requireSemanticControl(page, NEXT, "slot continue"),
+          next,
           "slot-selected",
         );
         const confirmation = await waitForSlotConfirmation(page);
         if (confirmation) {
+          await captureFilled("slot-confirmation-ready");
           await click(actions, page, confirmation, "slot-reservation-confirmed");
         }
         return { changed: true, marker: "slot-selected" };
@@ -711,6 +735,7 @@ export function createTomaDeHuellasHandlers(
           REVIEW_SUBMIT,
           "final submit",
         );
+        await captureFilled("review-filled");
         await dependencies.finalSubmitDispatcher.dispatch({
           bookingCaseId: bookingCase.caseId,
           operation: bookingCase.appointmentIntent,
@@ -724,17 +749,15 @@ export function createTomaDeHuellasHandlers(
       state: PageState.CONFIRMED,
       capability: "successNumber",
       precondition: async () => canResolveControls(page, [CONFIRMED_CONTINUE]),
-      execute: async () =>
-        click(
-          actions,
+      execute: async () => {
+        const control = await requireSemanticControl(
           page,
-          await requireSemanticControl(
-            page,
-            CONFIRMED_CONTINUE,
-            "confirmation continue",
-          ),
-          "confirmation-observed",
-        ),
+          CONFIRMED_CONTINUE,
+          "confirmation continue",
+        );
+        await captureFilled("confirmed-ready");
+        return click(actions, page, control, "confirmation-observed");
+      },
       postStates: [PageState.RECEIPT],
     },
   ];

@@ -62,6 +62,8 @@ export interface VerificationFillResult {
 export interface VerificationFillOptions {
   readonly inputTimeoutMs?: number;
   readonly actionSequence?: BrowserActionSequence;
+  /** Best-effort diagnostics invoked only after the entered value is stable. */
+  readonly onFilled?: () => Promise<void> | void;
 }
 
 export interface VerificationReloadOptions {
@@ -229,6 +231,12 @@ export async function fillVerificationAnswer(
   }
   if (settledValue !== decision.answer) {
     throw new VerificationWorkflowError("VERIFICATION_FILL_FAILED");
+  }
+
+  try {
+    await options.onFilled?.();
+  } catch {
+    // Diagnostics must never change a valid verification result.
   }
 
   return {
