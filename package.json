@@ -4,9 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "postinstall": "npm run captcha:setup && npm run browser:install",
+    "postinstall": "npm run captcha:setup",
     "captcha:setup": "node scripts/setup-captcha-runtime.mjs",
-    "browser:install": "playwright install chromium",
     "start": "tsx scripts/cita.ts",
     "build": "tsc -p tsconfig.build.json",
     "build:lite": "tsc -p tsconfig.lite.json",

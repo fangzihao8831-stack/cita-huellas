@@ -28,7 +28,7 @@ export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
     apiKey: "AutoVerification API Key；摘要和日志中不得显示完整值。",
   }),
   discordWebhook: "Discord Webhook；留空表示关闭，摘要和日志中不得显示完整值。",
-  debug: "开启后保存 HAR、Timeline、页面截图、浏览器错误和验证码样本。",
+  debug: "开启后保存 Timeline、页面截图、浏览器错误和验证码样本；AdsPower CDP 不提供 HAR。",
 });
 
 export const UNIFIED_SETTINGS_DEFAULTS = Object.freeze({

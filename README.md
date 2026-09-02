@@ -1,6 +1,6 @@
 # Cita Huellas Assistant
 
-A Windows-first TypeScript and Playwright application for running Spanish fingerprint-appointment workflows from a local machine. It manages multiple applicants, isolated browser sessions, optional proxy rotation, CAPTCHA recognition, appointment receipts, SMS verification, and Discord notifications.
+A Windows-first TypeScript application for running Spanish fingerprint-appointment workflows from a local machine. It uses AdsPower for every live browser and keeps the existing appointment, proxy, CAPTCHA, receipt, SMS, and Discord logic.
 
 > [!IMPORTANT]
 > This project can submit and cancel real appointments. Review your applicant data and use the built-in stop points before allowing a final submission.
@@ -11,7 +11,7 @@ A Windows-first TypeScript and Playwright application for running Spanish finger
 - Search provinces, procedures, offices, and available appointment times
 - Run applicants concurrently while keeping each applicant's targets sequential
 - Use direct connections or rotate authenticated HTTP/HTTPS and SOCKS5 proxies
-- Optionally reuse persistent browser profiles by verified egress IP
+- Use AdsPower's persistent profiles, reusing the profile for the verified exit IP
 - Capture and recognize CAPTCHAs with a local Python model
 - Stop at selectable checkpoints, including immediately before final submission
 - Detect existing appointments before creating another one
@@ -29,7 +29,8 @@ A Windows-first TypeScript and Playwright application for running Spanish finger
 - Node.js 24
 - npm
 - Python 3.11 for the local CAPTCHA model
-- Network access for Playwright to install Chromium
+- AdsPower 7.7.18 or newer, installed and running with its Local API enabled
+- Network access for the appointment site and the configured proxy routes
 
 ## Quick start
 
@@ -39,7 +40,7 @@ cd cita-huellas
 npm install
 ```
 
-`npm install` automatically creates and fully verifies the local CAPTCHA environment, then downloads the Playwright-managed Chromium build. It requires an exact Python 3.11 installation available through `py -3.11`; the project does not use the system-installed Google Chrome. A healthy CAPTCHA environment is reused, while a missing or damaged one is rebuilt without replacing the previous environment until all checks pass.
+`npm install` only creates and verifies the local CAPTCHA environment. It does not download or install a browser. Playwright remains installed because the application uses it as a CDP client; AdsPower supplies the actual browser.
 
 If setup needs to be repeated separately, run `npm run captcha:setup`. Then create the local configuration files described below.
 
@@ -57,9 +58,7 @@ The application reads these files from the repository root:
 | --- | --- |
 | `applicant.local.json` | Applicant identity, contact details, targets, and enabled state |
 | `settings.local.json` | Unified annotated runtime, network, Profile, AutoVerification, Discord, and Debug settings |
-| `network.local.json` | Legacy first-run migration source; ignored after unified settings exist |
 | `proxies.local.txt` | Optional proxy list |
-| `verification.local.json` | Optional legacy CAPTCHA output-directory setting; Debug mode controls whether images are saved |
 | `debug.local.json` | Legacy Debug value imported only when `settings.local.json` is first created; ignored afterward |
 | `.env` | Legacy Discord and AutoVerification credentials imported only when `settings.local.json` is first created; ignored afterward for those settings |
 
@@ -177,9 +176,9 @@ fallback, and CAPTCHA refresh restores the selected date, time, and slot.
 
 ### Network and proxies
 
-Copy `network.example.json` to `network.local.json`, or configure networking from the application's settings menu.
+Configure networking from the application's settings menu. The old `network.local.json` and `network.example.json` files are no longer used.
 
-The Chinese “集中设置” menu now writes `settings.local.json`. Every value carries a Chinese `annotation` generated from the same definition registry used by the menu, so the explanation beside a value cannot drift from the program. On first use, supported values are imported from legacy `network.local.json`, `debug.local.json`, and `.env`; those files are retained for rollback, but cannot override an existing unified file. Applicant records and `proxies.local.txt` remain separate.
+The Chinese “集中设置” menu writes `settings.local.json`. Every value carries a Chinese explanation generated from the same definition registry used by the menu. `settings.local.json` is authoritative; `debug.local.json` and supported `.env` values are only first-run migration inputs. Applicant records and `proxies.local.txt` remain separate.
 
 `caseLimit: null` means all new applicants; a number limits only new bookings, never recovery/repair work that prevents duplicate submissions. `concurrentBrowsers` is the active-browser ceiling. `attemptIntervalSeconds: 15` means browser starts are spaced 15 seconds apart (0, 15, 30…), while already-started browsers continue concurrently.
 
@@ -192,28 +191,30 @@ http://username:password@host:port
 socks5://username:password@host:port
 ```
 
-Authenticated proxies are routed through a local bridge before Chromium. Proxy passwords are not added to Chromium command-line arguments.
+Every proxy line must include its protocol. The original proxy host, port, username, and password are sent to AdsPower. The Node bridge is used only for the exit-IP check; its temporary address is never sent to AdsPower. `DIRECT` runs inside AdsPower with `no_proxy`.
 
-### Persistent browser profiles
+AdsPower discovers its Local API address from `%APPDATA%/adspower_global/cwd_global/source/local_api`; no fixed port is written in the application. Start AdsPower before `npm start` and leave Local API enabled.
 
-The network settings offer these defaults:
+### AdsPower profiles
+
+The relevant settings are:
 
 ```json
 {
   "profiles": {
-    "enabled": { "value": true, "annotation": "..." },
-    "maxProfiles": { "value": 25, "annotation": "..." }
+    "maxProfiles": { "value": 15, "annotation": "..." },
+    "protectedIds": { "value": ["k1578wth"], "annotation": "..." }
   }
 }
 ```
 
-With `profiles.enabled` enabled, the application verifies the real egress IP through Cloudflare `/cdn-cgi/trace` before selecting a profile. The profile is keyed only by that verified IP: ports, routes, and applicants do not create separate profiles. The same IP reuses its Cookies and HTTP disk cache after a normal close and restart; a different IP switches to its own profile. Each physical profile is used serially, so two browser processes never open it at the same time.
+The application verifies the real exit IP through Cloudflare `/cdn-cgi/trace` before selecting a profile. The profile key is only that verified IP: proxy ports, routes, and applicants do not create separate identities. The same IP reuses the same AdsPower profile and its stored cookies/cache after a normal stop. One running AdsPower profile belongs to one worker and cannot be shared.
 
-The IP checks add a small amount of network traffic. Persistent state improves continuity and can reduce repeated static downloads, but it does not bypass CAPTCHA, rate limits, access controls, or site detection.
+All AdsPower profiles count toward the limit of 15, including profiles created manually outside this application. When capacity is needed, the application may remove only an inactive, unprotected, unleased profile using LRU order. Protected IDs, active profiles, and leased profiles are never removed. If no profile can be removed, the whole batch stops after its owned resources are cleaned up.
 
-`profiles.maxProfiles` is the global number of usable profile slots. When a new IP needs a slot beyond the limit, the least-recently-used unlocked profile is removed. Set `profiles.enabled` to `false` to use a fresh profile for every attempt; that mode does not retain Cookies or HTTP cache.
+Normal completion stops the AdsPower browser and keeps the profile data. There is no `userDataDir`, physical browser slot, or local browser data directory. Keep `protectedIds` in `settings.local.json`; edit it there rather than through a separate legacy file.
 
-The Profile key is the real public exit IP returned by Cloudflare's `/cdn-cgi/trace` through the selected route—not the hostname written in the proxy file and not a destination redirect address. At capacity, LRU removes only the least-recently-used unlocked Profile; an in-use locked Profile is never deleted.
+The profile key is the real public exit IP returned by Cloudflare through the selected route—not the proxy hostname and not a redirected destination address.
 
 ### Integration settings
 
@@ -243,16 +244,17 @@ Stopping before final submission does not click the final submit button or disab
 For every enabled applicant, the application:
 
 1. Assigns a direct or proxy route.
-2. Starts a fresh context, or when persistent profiles are enabled, the serially locked profile for the verified egress IP.
-3. Checks for an existing appointment.
-4. Selects the configured province, procedure, office, and highest-ranked available slot using the four preference tiers above.
-5. Captures, recognizes, and fills the CAPTCHA.
-6. Verifies applicant details on the confirmation page.
-7. Submits at most once when the full-flow option is selected.
-8. Persists the authoritative confirmation under its immutable appointment locator and classifies whether its date is ideal.
-9. Retrieves and validates a receipt PDF for that locator before any continuous follow-up attempt.
-10. Updates the applicant status and the locator-scoped Discord delivery record, attaching that appointment's verified PDF without replacing an earlier appointment's message or file.
-11. Disables the applicant for a non-continuous or ideal-date confirmation. A continuous outside-window confirmation keeps the applicant enabled and queues another create-new attempt only after the PDF is saved.
+2. Verifies the route's real exit IP and leases the matching AdsPower profile exclusively to the worker.
+3. Starts that AdsPower profile and attaches Playwright to its CDP endpoint.
+4. Checks for an existing appointment.
+5. Selects the configured province, procedure, office, and highest-ranked available slot using the four preference tiers above.
+6. Captures, recognizes, and fills the CAPTCHA.
+7. Verifies applicant details on the confirmation page.
+8. Submits at most once when the full-flow option is selected.
+9. Persists the authoritative confirmation under its immutable appointment locator and classifies whether its date is ideal.
+10. Retrieves and validates a receipt PDF for that locator before any continuous follow-up attempt.
+11. Updates the applicant status and the locator-scoped Discord delivery record, attaching that appointment's verified PDF without replacing an earlier appointment's message or file.
+12. Disables the applicant for a non-continuous or ideal-date confirmation. A continuous outside-window confirmation keeps the applicant enabled and queues another create-new attempt only after the PDF is saved.
 
 An existing appointment is classified with the same ideal-date rule: an ideal
 date is terminal, while only an outside-window appointment for an enabled
@@ -290,7 +292,7 @@ date is outside the ideal window; a disabled applicant is skipped. A pending or
 failed PDF always blocks that new attempt, and a later ideal-date confirmation
 stops the continuous sequence.
 
-Verified PDFs are business records, not Debug artifacts: they are saved with Debug off and are not removed by diagnostic cleanup. The single Debug switch controls HAR, Timeline, screenshots, browser errors, and CAPTCHA samples together.
+Verified PDFs are business records, not Debug artifacts: they are saved with Debug off and are not removed by diagnostic cleanup. The single Debug switch controls Timeline, screenshots, browser errors, and CAPTCHA samples; AdsPower CDP cannot provide a HAR.
 
 ## Cancellation
 
@@ -307,21 +309,21 @@ cancellation. Continuing never cancels or overwrites an older appointment.
 
 ## Privacy and repository safety
 
-The repository ignores local applicant data, environment files, proxy credentials, PDFs, reports, HAR captures, and temporary files. Before committing, verify that none of these paths has been force-added:
+The repository ignores local applicant data, environment files, proxy credentials, PDFs, diagnostic reports, and temporary files. Before committing, verify that none of these paths has been force-added:
 
 ```powershell
 git status --short --ignored
 git ls-files .env applicant.local.json proxies.local.txt reports output tmp
 ```
 
-HAR files can contain session cookies and submitted form data. Never publish them.
+Diagnostic reports can contain session cookies and submitted form data. Never publish them.
 
 ## Diagnostics and debug mode
 
 The application has two diagnostic modes:
 
-- **Normal mode (default):** does not save HAR files, run timelines, diagnostic screenshots, Console/PageError text, or CAPTCHA images.
-- **Debug mode:** saves all of those materials locally so a failed run can be investigated.
+- **Normal mode (default):** does not save Run Timelines, diagnostic screenshots, Console/PageError text, or CAPTCHA images.
+- **Debug mode:** saves those materials locally so a failed run can be investigated. HAR capture is unavailable for the AdsPower CDP connection and is recorded as unavailable instead.
 
 Use these commands before starting the next run:
 
@@ -337,7 +339,6 @@ Debug mode writes:
 
 | Directory | Contents |
 | --- | --- |
-| `reports/network-har/` | Full HAR with embedded request and response content |
 | `reports/run-timelines/` | JSONL timeline, page-state changes, network metadata, readable Console warnings/errors, and PageError messages/stacks |
 | `reports/run-timelines/*-screens/` | Full-page diagnostic screenshots for every observed page state |
 | `reports/verification-samples/` | CAPTCHA images used by the recognizer |
@@ -345,7 +346,7 @@ Debug mode writes:
 Debug screenshot capture records every observed page state, including visible form fields and content. Console and PageError text is limited in length, but it is stored as readable text rather than only a fingerprint.
 
 > [!WARNING]
-> Debug artifacts are sensitive. HAR files can contain cookies, session identifiers, submitted forms, and complete responses. Timelines, page text, Console output, screenshots, and CAPTCHA images may also reveal personal or verification data. Keep `reports/` local, do not commit it, and remove or mask sensitive values before sharing any file.
+> Debug artifacts are sensitive. Timelines, page text, Console output, screenshots, and CAPTCHA images may reveal personal or verification data. Keep `reports/` local, do not commit it, and remove or mask sensitive values before sharing any file.
 
 ## Development
 
@@ -386,10 +387,9 @@ output/cita-huellas-assistant-lite.zip
 output/cita-huellas-assistant-lite.report.json
 ```
 
-After extracting the package, install its Chromium build once:
+After extracting the package, make sure AdsPower is installed, running, and has Local API enabled. Then start the application:
 
 ```powershell
-npm run browser:install
 npm start
 ```
 

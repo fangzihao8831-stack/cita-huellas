@@ -47,3 +47,35 @@ test("lite release package exposes all debug mode commands", async () => {
   expect(packageScript).not.toContain('"verification:off"');
   expect(packageScript).not.toContain('"verification:status"');
 });
+
+test("production install only prepares the CAPTCHA runtime", async () => {
+  const packageJson = JSON.parse(
+    await readFile(join(repositoryRoot, "package.json"), "utf8"),
+  );
+
+  expect(packageJson.scripts.postinstall).toBe("npm run captcha:setup");
+  expect(packageJson.scripts).not.toHaveProperty("browser:install");
+  expect(packageJson.scripts.postinstall).not.toContain("playwright");
+  expect(packageJson.dependencies).toHaveProperty("playwright");
+});
+
+test("lite packaging does not install, copy, or promise a local browser", async () => {
+  const packageScript = await readFile(
+    join(repositoryRoot, "scripts", "package-lite.mjs"),
+    "utf8",
+  );
+
+  expect(packageScript).not.toContain("verifyBrowserInstaller");
+  expect(packageScript).not.toContain("browser:install");
+  expect(packageScript).not.toContain("network.example.json");
+  expect(packageScript).toContain('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"');
+  expect(packageScript).toContain("PLAYWRIGHT_RUNTIME_MISSING");
+  expect(packageScript).toContain('PYTHONUTF8: "1"');
+  expect(packageScript).toContain(
+    '"captcha:setup": "node scripts/setup-captcha-runtime.mjs"',
+  );
+  expect(packageScript).toContain("setup-captcha-runtime.mjs");
+  expect(packageScript).toContain(".local-browsers");
+  expect(packageScript).toContain("chrome-headless-shell");
+  expect(packageScript).toContain("cwd: outputRoot");
+});

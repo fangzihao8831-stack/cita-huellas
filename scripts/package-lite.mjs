@@ -71,7 +71,6 @@ async function main() {
   await copyRuntimeAssets();
   await writeReleasePackage();
   await installProductionNodeDependencies();
-  await verifyBrowserInstaller();
   await buildPythonRuntime();
   await verifyModelAssets();
   await verifyCaptchaFixture();
@@ -137,8 +136,14 @@ async function compileRuntime() {
 async function copyRuntimeAssets() {
   const runtimeScripts = join(runtimeRoot, "scripts");
   const runtimeModel = join(runtimeRoot, "tools", "captcha-model");
+  const releaseScripts = join(releaseDirectory, "scripts");
   await mkdir(runtimeScripts, { recursive: true });
   await mkdir(runtimeModel, { recursive: true });
+  await mkdir(releaseScripts, { recursive: true });
+  await copyFile(
+    resolve(workspace, "scripts", "setup-captcha-runtime.mjs"),
+    join(releaseScripts, "setup-captcha-runtime.mjs"),
+  );
   await copyFile(
     resolve(workspace, "scripts", "recognize-verification.py"),
     join(runtimeScripts, "recognize-verification.py"),
@@ -160,7 +165,6 @@ async function copyRuntimeAssets() {
   for (const name of [
     "README.md",
     ".env.example",
-    "network.example.json",
   ]) {
     await copyFile(resolve(workspace, name), join(releaseDirectory, name));
   }
@@ -195,8 +199,8 @@ async function writeReleasePackage() {
       node: ">=24",
     },
     scripts: {
-      postinstall: "npm run browser:install",
-      "browser:install": "playwright install chromium",
+      postinstall: "npm run captcha:setup",
+      "captcha:setup": "node scripts/setup-captcha-runtime.mjs",
       start: "node dist/scripts/cita.js",
       "status:live": "node dist/scripts/inspect-live-status.js",
       "network:setup": "node dist/scripts/configure-network-mode.js",
@@ -263,12 +267,15 @@ async function installProductionNodeDependencies() {
   ))) {
     throw new Error("PDF_CANVAS_RUNTIME_MISSING");
   }
-  if (await exists(join(
+  if (!await exists(join(
     releaseDirectory,
     "node_modules",
     "playwright",
-    ".local-browsers",
+    "package.json",
   ))) {
+    throw new Error("PLAYWRIGHT_RUNTIME_MISSING");
+  }
+  if (await hasBrowserArtifact(join(releaseDirectory, "node_modules"))) {
     throw new Error("BUNDLED_BROWSER_DETECTED");
   }
 }
@@ -293,25 +300,6 @@ async function pruneNodeBuildFiles(nodeModules) {
   }
 }
 
-async function verifyBrowserInstaller() {
-  const npmCli = resolve(
-    dirname(process.execPath),
-    "node_modules",
-    "npm",
-    "bin",
-    "npm-cli.js",
-  );
-  await run(process.execPath, [
-    npmCli,
-    "run",
-    "browser:install",
-    "--",
-    "--dry-run",
-  ], {
-    cwd: releaseDirectory,
-  });
-}
-
 async function buildPythonRuntime() {
   if (process.platform !== "win32") {
     throw new Error("LITE_PACKAGE_REQUIRES_WINDOWS");
@@ -331,6 +319,7 @@ async function buildPythonRuntime() {
     ...process.env,
     PYTHONDONTWRITEBYTECODE: "1",
     PIP_DISABLE_PIP_VERSION_CHECK: "1",
+    PYTHONUTF8: "1",
   };
   await run("py", [
     "-3.11",
@@ -635,8 +624,7 @@ async function verifyReleaseContents() {
     forbiddenPrefixes.some((prefix) => path.startsWith(prefix)) ||
     forbiddenNames.includes(basename(path).toLocaleLowerCase("en")) ||
     /(?:^|\/)__pycache__(?:\/|$)/i.test(path) ||
-    /(?:^|\/)(?:ms-playwright|chromium-\d+|chrome-(?:win|linux|mac)[^/]*)(?:\/|$)/i
-      .test(path) ||
+    hasBrowserArtifactPath(path) ||
     /\.(?:pyc|pyo|sqlite|sqlite3|db|key)$/i.test(path)
   );
   if (violation !== undefined) {
@@ -649,20 +637,35 @@ async function verifyReleaseContents() {
   }
 }
 
+async function hasBrowserArtifact(root) {
+  let found = false;
+  await walk(root, async (path, entry) => {
+    if (hasBrowserArtifactPath(relative(root, path).replaceAll("\\", "/"))) {
+      found = true;
+      return false;
+    }
+    return entry.isDirectory();
+  });
+  return found;
+}
+
+function hasBrowserArtifactPath(path) {
+  return /(?:^|\/)(?:\.local-browsers|ms-playwright|chromium-[^/]+|chrome-headless-shell-[^/]+|chrome-(?:win|linux|mac)[^/]*)(?:\/|$)/i
+    .test(path);
+}
+
 async function createArchive() {
   await run("tar.exe", [
     "-a",
     "-c",
     "-f",
-    archivePath,
-    "-C",
-    outputRoot,
+    `${releaseName}.zip`,
     releaseName,
   ], {
-    cwd: workspace,
+    cwd: outputRoot,
   });
-  const listing = await run("tar.exe", ["-tf", archivePath], {
-    cwd: workspace,
+  const listing = await run("tar.exe", ["-tf", `${releaseName}.zip`], {
+    cwd: outputRoot,
   });
   if (!listing.stdout.includes(`${releaseName}/package.json`)) {
     throw new Error("ARCHIVE_VERIFICATION_FAILED");

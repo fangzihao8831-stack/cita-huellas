@@ -25,7 +25,7 @@ describe("本地配置安全摘要", () => {
     const summary = await loadLocalConfigurationSummary(workspace);
 
     expect(summary.proxyConfigured).toBe(true);
-    expect(summary.settings).toMatchObject({ runtime: { concurrentBrowsers: 1 }, profiles: { maxProfiles: 25 } });
+    expect(summary.settings).toMatchObject({ runtime: { concurrentBrowsers: 1 }, profiles: { maxProfiles: 15 } });
   });
 
   it("摘要中的秘密始终掩码", async () => {

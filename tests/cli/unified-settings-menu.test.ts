@@ -20,12 +20,15 @@ describe("统一设置菜单", () => {
   });
 
   it.each([
-    ["2", "null"], ["1", "4"], ["4", "proxy-only"], ["7", "false"],
-  ])("校验并提交字段 %s 的值 %s", async (field, value) => {
+    ["2", "null", "runtime.caseLimit"],
+    ["1", "4", "runtime.concurrentBrowsers"],
+    ["4", "proxy-only", "network.mode"],
+    ["6", "15", "profiles.maxProfiles"],
+  ])("校验并提交字段 %s 的值 %s", async (field, value, path) => {
     const answers = ["3", field, value, "0", "0"];
     const execute = vi.fn(async () => undefined);
     await runChineseCli({ ask: async () => answers.shift() ?? "0", write: () => undefined, execute, loadConfigurationSummary: async () => ({ settings: {} }) });
-    expect(execute).toHaveBeenCalledWith("network:setup", [`--set=${UNIFIED_SETTINGS_DEFINITIONS[Number(field) - 1]!.path}`, `--value=${value}`]);
+    expect(execute).toHaveBeenCalledWith("network:setup", [`--set=${path}`, `--value=${value}`]);
   });
 
   it("无效值留在输入循环，且错误不回显秘密", async () => {
@@ -38,7 +41,7 @@ describe("统一设置菜单", () => {
   });
 
   it("AutoVerification 用户名和 API Key 一次原子提交，避免半套凭据", async () => {
-    const answers = ["3", "9", "user", "api-secret", "0", "0"];
+    const answers = ["3", "8", "user", "api-secret", "0", "0"];
     const execute = vi.fn(async () => undefined);
     await runChineseCli({ ask: async () => answers.shift() ?? "0", write: () => undefined, execute, loadConfigurationSummary: async () => ({ settings: {} }) });
     expect(execute).toHaveBeenCalledWith("network:setup", [

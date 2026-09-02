@@ -158,7 +158,7 @@ describe("中文统一入口", () => {
     const fixture = cliFixture(["3", "0", "0"], {
       proxyConfigured: true,
       settings: {
-        network: { mode: "smart-auto" }, profiles: { enabled: true, maxProfiles: 25 },
+        network: { mode: "smart-auto" }, profiles: { maxProfiles: 15 },
         autoVerification: { username: "", apiKey: "********" }, discordWebhook: "********", debug: false,
       },
       applicantDocument: "X1234567Z",
@@ -170,7 +170,7 @@ describe("中文统一入口", () => {
 
     const rendered = fixture.output.join("\n");
     expect(rendered).toContain("smart-auto");
-    expect(rendered).toContain("当前：25");
+    expect(rendered).toContain("当前：15");
     expect(rendered).not.toContain("X1234567Z");
     expect(rendered).not.toContain("+34 600 123 456");
     expect(rendered).not.toContain("secret");

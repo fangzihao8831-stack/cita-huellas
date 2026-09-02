@@ -4,13 +4,13 @@
 
 ## 普通用户入口
 
-轻量发布包已经包含 Node 依赖和验证码运行环境，解压并准备本地配置后直接运行：
+轻量发布包已经包含 Node 依赖和验证码运行环境。解压、准备本地配置，并确认 AdsPower 已安装、运行且打开 Local API 后直接运行：
 
 ```powershell
 npm start
 ```
 
-从源码运行时，先安装 Python 3.11，并确认 `py -3.11 --version` 可用。首次执行 `npm install` 时会自动创建并完整验证验证码 `.venv`，随后下载 Playwright Chromium。以后同样只运行 `npm start`。需要单独重建或检查验证码环境时运行 `npm run captcha:setup`。
+从源码运行时，先安装 Python 3.11，并确认 `py -3.11 --version` 可用。首次执行 `npm install` 时只会创建并完整验证验证码 `.venv`，不会下载浏览器。Playwright 只作为 CDP 客户端；真正的浏览器始终由 AdsPower 提供。需要单独重建或检查验证码环境时运行 `npm run captcha:setup`。
 
 菜单负责开始预约、查看状态、修改网络设置和取消预约。普通用户不需要直接运行底层脚本。
 
@@ -38,6 +38,7 @@ npm start
   -> scripts/run-live-batch.ts
   -> LiveBatchCoordinator
   -> runApplicantAttempt(applicant, target, route)
+  -> AdsPower Profile lease -> AdsPower Local API -> Playwright CDP
   -> LiveAppointmentNavigator + TomaDeHuellasAdapter
   -> OCR / final submit / receipt / Discord
 ```
@@ -49,7 +50,7 @@ npm start
 3. `threads` 只控制不同申请人之间的并发；同一申请人由内存活动标记保证不并发。
 4. 同一申请人的 `targets` 按配置顺序串行处理。
 5. 为每次尝试占用一条直连或代理路线，尝试结束后释放、冷却或禁用。
-6. 启动 Playwright 下载的 Chromium：关闭持久档案时每次创建全新 BrowserContext；开启时使用已验证真实出口 IP 对应、串行锁定的档案。
+6. 通过 AdsPower Local API 启动该 Profile，再用 Playwright 连接 AdsPower 返回的 CDP 地址；一个 Profile 同时只能给一个 worker 使用。
 7. 进入公开网站并先查询已有预约。
 8. 按四级 `preferenceTier` 排序，选择省份、手续、Oficina 和最高优先级时段；理想日期不因时间非理想而被过滤。
 9. 自动识别并填写验证码。
@@ -77,47 +78,19 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 
 没有可用路线时，批次等待 `cycleDelaySeconds` 后重新检查。路线占用和冷却只在当前进程内保存；程序重启后重新开始。
 
-`proxies.local.txt` 按行读取。没有协议时使用 `settings.local.json` 的 `network.proxyType`；完整 URL 必须与该类型一致。带认证的 HTTP/HTTPS 和 SOCKS5 会先建立本机无认证桥接，Chrome 只看到回环地址，不会在启动参数中携带代理密码。
+`proxies.local.txt` 按行读取，每一行都必须写协议：`http://`、`https://` 或 `socks5://`。原始代理的协议、主机、端口和认证信息直接交给 AdsPower。Node bridge 只负责出口 IP 预检查，bridge 的临时地址不会交给 AdsPower。`DIRECT` 也在 AdsPower 内运行，使用 `no_proxy`。
+
+AdsPower 的 Local API 地址从 `%APPDATA%/adspower_global/cwd_global/source/local_api` 动态发现，不在代码或配置中写死端口。启动正式命令前请先打开 AdsPower 和 Local API。
 
 ## 浏览器身份和隔离
 
-相关文件：
+生产运行只有一个浏览器来源：AdsPower。程序不会启动本地浏览器，也不会创建 `userDataDir`。Playwright 只通过 `chromium.connectOverCDP()` 连接 AdsPower 返回的调试地址，然后使用 AdsPower 已经创建的默认持久 Context。Cookie、LocalStorage、IndexedDB、Cache 和指纹设置都属于 AdsPower Profile。
 
-- `src/browser/profile/interactive-chromium.ts`：直接启动 Playwright 下载的 Chromium，不查找系统 Google Chrome。
-- `src/browser/profile/stealth-chromium.ts`：唯一的生产启动入口；合并默认 profile，并统一供预约、侦察和 PDF 渲染使用。
-- `src/browser/profile/stable-live-profile.ts`：固定 `es-ES`、`Europe/Madrid` 和 `viewport: null`，忽略 Playwright 的 `--enable-automation` 默认参数。
-- `src/browser/profile/native-live-context.ts`：创建 Context，并拒绝覆盖身份字段。
-- `src/runtime/run-browser-context.ts`：创建运行 Context；持久档案启用时交给真实出口 IP 的档案注册表与独占锁管理。
+Profile 只按 Cloudflare `/cdn-cgi/trace` 验证出的真实出口 IP 匹配，不按申请人、代理端口或路线匹配。一个 worker 租用一个 Profile；同一 Profile 不能被两个 worker 同时打开。
 
-当前实现不随机伪造指纹，而是使用当前电脑真实的：
+最多保留 15 个 AdsPower Profile。这个数字包含 AdsPower 中手动创建的 Profile。需要空间时，只能按 LRU 删除同时满足以下条件的 Profile：未保护、未被租用、当前不活跃。`protectedIds` 中的 ID 永远不会被停止或删除；当前保护名单直接维护在 `settings.local.json`。如果 15 个 Profile 都不能删除，批次整体停止，先清理本批次已拥有的资源。
 
-- 操作系统；
-- Playwright Chromium 版本；
-- 屏幕和 DPR；
-- GPU；
-- 字体；
-- 插件。
-
-生产 Context 禁止覆盖 UA、Client Hints、屏幕、DPR、移动设备和触摸字段；代理切换不会改变其余本机身份。
-
-### 持久档案规则
-
-统一设置默认值：`profiles.enabled: true`、`profiles.maxProfiles: 25`。出口 IP 变化时按实际出口 IP 自动切换或创建对应 Profile。
-
-- 档案只按**已验证的真实出口 IP**匹配，不按申请人、代理端口或路线匹配；相同 IP 复用同一份 Cookie、网站存储和 HTTP 磁盘缓存。
-- 真实出口 IP 是程序通过当前路线请求 Cloudflare `https://www.cloudflare.com/cdn-cgi/trace` 得到的 `ip`；不是代理文本中的主机，也不是目标网站跳转后的地址。
-- 启动时只经上述 Cloudflare trace 查询验证出口 IP，因此会增加少量网络流量。验证到新 IP 时会切换到该 IP 原有档案或创建新档案。
-- 同一物理档案同一时间只能被一个浏览器打开；正常结束必须 `context.close()`，关闭重开后仍可复用磁盘缓存。进程异常时操作系统释放独占锁。
-- `profiles.maxProfiles` 是全局可用档案槽位数。超过时只清理最久未使用且未锁定的档案。
-- LRU 表示先清理“最久没有使用”的档案；已锁定（正在使用）的档案绝不删除。如果代理频繁换出口 IP，会更快轮换掉旧档案。
-- `profiles.enabled: false` 时每次都是 fresh Context，不保留 Cookie 或 HTTP 缓存。
-
-持久档案仅用于状态连续和减少重复静态资源下载；它不绕过验证码、限流、访问控制或网站的检测规则。
-
-浏览器由 Playwright 直接管理，正常关闭时同时结束对应的 Chromium 进程。
-
-启动时会显式传入 `--lang=es-ES`。`navigator.webdriver` stealth 模块会在启动前加入 `--disable-blink-features=AutomationControlled`，不会重复写入该参数。
-任何 `channel` 或 `executablePath` 覆盖都会被拒绝，因此缺少 Playwright Chromium 时会直接报告安装问题，不会悄悄启动系统 Chrome。
+正常结束只停止浏览器并释放租约，Profile 数据保留，下一次仍可按出口 IP 复用。
 
 ## 什么时候会再次尝试申请人
 
@@ -141,9 +114,7 @@ locator，不能直接开始新的 `CREATE_NEW`；Discord 失败可在 PDF 已�
 
 ## 申请人和 Oficina
 
-旧配置继续有效：
-
-首次没有 `settings.local.json` 时，程序会从旧 `network.local.json`、`debug.local.json` 和受支持的 `.env` 键迁移一次。迁移后统一文件具有最高优先级，旧文件保留但不再覆盖。申请人文件和代理列表仍独立保存。集中菜单的中文说明、默认值、范围、秘密掩码和 JSON annotation 都来自同一个字段目录。
+首次没有 `settings.local.json` 时，程序只从 `debug.local.json` 和受支持的 `.env` 键迁移一次。`network.local.json` 和 `network.example.json` 已废弃，不再参与网络设置。迁移后统一文件具有最高优先级，申请人文件和代理列表仍独立保存。集中菜单的中文说明、默认值、范围、秘密掩码和 JSON annotation 都来自同一个字段目录。
 
 ```json
 {
@@ -347,7 +318,7 @@ Discord 消息的既有 payload，它也可能显示在 Discord 中。它属于�
 程序不会使用截图代替 PDF。每个 locator 的文件名和状态都独立保存，后一份 PDF
 不会覆盖较早预约的文件。
 
-已验证 PDF 无论 Normal 还是 Debug 都保存，并且不属于诊断清理对象。Debug 总开关只统一控制 HAR、Timeline、页面截图、Console/PageError 与验证码样本。
+已验证 PDF 无论 Normal 还是 Debug 都保存，并且不属于诊断清理对象。Debug 总开关只统一控制 Timeline、页面截图、Console/PageError 与验证码样本。AdsPower 的 CDP 连接不提供 HAR，程序会记录 HAR 不可用，而不会伪造 HAR 文件。
 
 Discord 运行时只使用统一设置中的 `discordWebhook`；留空即禁用。旧 `.env` 的 `DISCORD_WEBHOOK_URL` 仅在首次创建 `settings.local.json` 时迁移一次，之后修改 `.env` 不会覆盖统一设置；旧的 `DISCORD_LIVE_WEBHOOK_URL` / `DISCORD_BOOKED_WEBHOOK_URL` 不作为回退。每个申请人保留一张运行状态卡；每个 appointment locator 另有独立的确认/PDF 交付状态和幂等键，确认后更新该 locator 的消息，PDF 生成后以 multipart PATCH 附加到同一 locator 的消息。不同 locator 不会互相去重或替换。PDF 附加任务会持久保存并在重启后重试；失败时状态卡不会误报“PDF 已附加”。
 
@@ -372,8 +343,8 @@ Discord 运行时只使用统一设置中的 `discordWebhook`；留空即禁用�
 
 程序现在使用统一的 Normal / Debug 模式：
 
-- **Normal（默认）**：不保存 HAR、Run Timeline、页面诊断截图、Console/PageError 原文或验证码图片，减少运行和磁盘开销；
-- **Debug**：一次开启上述全部本地诊断材料。
+- **Normal（默认）**：不保存 Run Timeline、页面诊断截图、Console/PageError 原文或验证码图片，减少运行和磁盘开销；
+- **Debug**：一次开启上述诊断材料。HAR 在 AdsPower CDP 下不可用。
 
 使用命令：
 
@@ -389,7 +360,6 @@ Debug 模式保存：
 
 | 目录 | 内容 |
 |---|---|
-| `reports/network-har/` | 完整 HAR，包括嵌入的请求和响应内容 |
 | `reports/run-timelines/` | 每个 attempt 的 `.jsonl` 时间线 |
 | `reports/run-timelines/*-screens/` | 允许截图的页面状态对应的全页截图 |
 | `reports/verification-samples/` | 验证码识别时使用的图片 |
@@ -404,11 +374,11 @@ Run Timeline 包括：
 - PageError 的错误名称、可读消息和可读堆栈；
 - 每个观察到的页面状态对应的全页截图。
 
-Console 和 PageError 原文会过滤控制字符，并限制为最多约 4,000 个字符。Debug 截图会保存每一个观察到的页面状态，包括屏幕上可见的输入字段和内容；时间线不会因 `SENSITIVE_STATE` 跳过截图。Run Timeline 不是完整 DOM 副本；需要查看请求或响应正文时使用对应 HAR。
+Console 和 PageError 原文会过滤控制字符，并限制为最多约 4,000 个字符。Debug 截图会保存每一个观察到的页面状态，包括屏幕上可见的输入字段和内容；时间线不会因 `SENSITIVE_STATE` 跳过截图。Run Timeline 不是完整 DOM 副本；AdsPower CDP 下没有可读取的 HAR 正文。
 
-网页出错时，按同一个 attempt 对照 Timeline、截图和 HAR，重点查看页面状态、当前路径、最后的提交响应、Console/PageError，以及页面是否多出 checkbox、按钮或确认步骤。未知页面只记录诊断并停止当前尝试，不猜测按钮，也不点击最终提交。
+网页出错时，按同一个 attempt 对照 Timeline 和截图，重点查看页面状态、当前路径、最后的提交响应、Console/PageError，以及页面是否多出 checkbox、按钮或确认步骤。未知页面只记录诊断并停止当前尝试，不猜测按钮，也不点击最终提交。
 
-**隐私提醒：** `reports/` 只能作为本机调试资料。HAR 可能包含 Cookie、会话、申请资料和完整响应；Timeline、Console/PageError、截图和验证码图片也可能暴露身份或验证信息。截图遮盖输入框不代表整个文件已经脱敏。分享前必须逐项检查并删除或遮盖敏感值。
+**隐私提醒：** `reports/` 只能作为本机调试资料。Timeline、Console/PageError、截图和验证码图片可能暴露身份或验证信息。截图遮盖输入框不代表整个文件已经脱敏。分享前必须逐项检查并删除或遮盖敏感值。
 
 ## 测试和发布
 
@@ -421,7 +391,7 @@ npm run build:lite
 npm run package:lite
 ```
 
-`npm test` 检查代码逻辑和本地浏览器 fixture。`npm run test:e2e` 会真正启动 Playwright 浏览器并操作本地 DOM，但不会访问真实预约网站。
+`npm test` 检查代码逻辑和本地 fixture。`npm run test:e2e` 只操作本地 DOM，不访问真实预约网站。测试若需要浏览器，必须由开发者明确执行 `npx playwright install chromium`；这只服务测试，不属于生产安装或发布包。
 
 修改网页步骤、验证码、最终提交、取消或 PDF 后，还必须实际运行真实网站，并在失败时检查请求和 DOM。真实测试如果创建了预约，结束后必须明确取消。
 
