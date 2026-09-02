@@ -31,6 +31,8 @@
 - Modify: `src/config/unified-settings-definitions.ts`
 - Modify: `src/network/live-network-settings.ts`
 - Modify: `src/network/live-network-route.ts`
+- Modify: `src/network/live-proxy-bridge.ts`
+- Modify: `src/network/prepared-live-route-transport.ts`
 - Modify: `scripts/run-live-batch.ts`
 - Modify: `settings.local.json`
 - Modify: `.env.example`
@@ -99,12 +101,20 @@
 - Modify: `src/app/live-browser.ts`
 - Modify: `src/runtime/run-browser-context.ts`
 - Modify: `src/observability/live-har-capture.ts`
+- Modify: `scripts/execute-cancellation.ts`
+- Modify: `src/browser/public-entry.ts`
+- Modify: `src/scout/province-scout.ts`
+- Modify: `src/receipt/verified-pdf-exporter.ts`
 - Delete obsolete local-launch modules under `src/browser/profile/`
 - Modify: `src/browser/profile/index.ts`
 - Modify: `src/browser/index.ts`
 - Test: `tests/app/live-browser.test.ts`
 - Test: `tests/browser/adspower/adspower-live-context.test.ts`
 - Test: `tests/browser/persistent-live-context.test.ts` (replace with AdsPower coverage or delete when fully superseded)
+- Test: `tests/observability/live-har-capture.test.ts`
+- Test: `tests/scout/province-scout.test.ts`
+- Test: `tests/receipt/verified-pdf-exporter.test.ts`
+- Test: relevant cancellation tests
 
 **Interfaces:**
 - Consumes an AdsPower ready lease and route proxy descriptor.
@@ -113,6 +123,7 @@
 - [ ] Write failing tests proving no local launch occurs and verifying update/start/CDP/bind and stop/release ordering.
 - [ ] Verify failures against the current Chromium runtime.
 - [ ] Implement the AdsPower-only runtime and remove ephemeral/persistent local Chromium branches.
+- [ ] Route cancellation, production scouting, and verified PDF rendering through the AdsPower runtime without changing their domain behavior.
 - [ ] Add failure tests for aborted open, CDP failure, ambiguous stop, and retained ownership; implement cleanup without releasing an uncertain active profile.
 - [ ] Adapt debug diagnostics honestly for an already-created CDP context, run focused tests/typecheck, and commit Task 4 files.
 
@@ -143,6 +154,8 @@
 
 **Files:**
 - Modify: `package.json`
+- Modify: `scripts/package-lite.mjs`
+- Modify: `playwright.config.ts` only if required to keep browser binaries test-only
 - Modify: `README.md`
 - Modify: `docs/DEVELOPER_COMMANDS.md`
 - Modify or delete obsolete local-browser tests and exports only where superseded
@@ -173,4 +186,3 @@
 - [ ] Change the current applicant province/target to Asturias as explicitly requested.
 - [ ] Run the real appointment flow with AdsPower and the real proxy route, collecting current DOM/network evidence.
 - [ ] Stop before irreversible final submission, verify cleanup and Profile persistence, and record exactly how far the real flow reached.
-

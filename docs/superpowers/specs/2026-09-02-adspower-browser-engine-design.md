@@ -7,6 +7,7 @@ Replace every local Chromium launch and local browser-profile directory with Ads
 ## Binding requirements
 
 - AdsPower is the only live browser engine. There is no local Chromium fallback.
+- Every production browser consumer uses AdsPower, including live booking, cancellation, province scouting, and receipt/PDF rendering. Test-only Playwright browser fixtures may remain isolated from production packaging.
 - No live `userDataDir`, physical profile slot, local profile reset, or Chromium-process scan remains.
 - Playwright remains the page automation client and attaches to AdsPower through the CDP endpoint returned by AdsPower.
 - One running AdsPower profile is owned by exactly one worker.
@@ -54,6 +55,8 @@ The AdsPower API address is read from `%APPDATA%/adspower_global/cwd_global/sour
 7. Run the unchanged appointment automation.
 8. On normal completion, stop the AdsPower profile, confirm it is inactive, and release the profile, prepared route, and route lease. A retained manual window keeps its profile lease until it is explicitly closed.
 
+Cancellation, province scouting, and receipt rendering acquire the same AdsPower runtime boundary instead of launching their own Chromium process. They may use purpose-specific pages within an exclusively leased profile, but they may not create local browser contexts or require a downloaded production Chromium binary.
+
 ## Remote profile registry
 
 The local registry stores only logical ownership and recovery metadata. It does not represent physical browser storage.
@@ -90,4 +93,3 @@ Context-creation options that cannot be applied after CDP attachment must be rem
 - Run `npm run typecheck`, `npm test`, `npm run build`, and relevant offline end-to-end tests.
 - Use the installed AdsPower 7.7.18 Local API to verify list/create/start/CDP/stop/delete using only an unprotected test profile.
 - Change the current applicant province to Asturias and run the real flow through AdsPower with the configured real proxy route. Stop before irreversible final submission and preserve evidence of the reached page and network result.
-
