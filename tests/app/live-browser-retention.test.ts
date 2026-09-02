@@ -18,20 +18,27 @@ describe("live browser retention", () => {
     expect(keepLiveBrowserOpen({}, "OPTIONS")).toBe(true);
   });
 
-  it("keeps the newest finished browser and closes the previous one", async () => {
+  it("keeps one finished browser per worker and only replaces that worker", async () => {
     const retention = new LatestLiveBrowserRetention();
     const first = { close: vi.fn(async () => undefined) };
     const second = { close: vi.fn(async () => undefined) };
+    const third = { close: vi.fn(async () => undefined) };
 
-    await retention.retain(first);
+    await retention.retain({ workerId: 1, adsPowerProfileId: "profile-1", owner: first });
     expect(first.close).not.toHaveBeenCalled();
 
-    await retention.retain(second);
-    expect(first.close).toHaveBeenCalledOnce();
+    await retention.retain({ workerId: 2, adsPowerProfileId: "profile-2", owner: second });
+    expect(first.close).not.toHaveBeenCalled();
     expect(second.close).not.toHaveBeenCalled();
 
-    await retention.close();
+    await retention.retain({ workerId: 1, adsPowerProfileId: "profile-3", owner: third });
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(second.close).not.toHaveBeenCalled();
+    expect(third.close).not.toHaveBeenCalled();
+
+    await retention.closeAll();
     expect(second.close).toHaveBeenCalledOnce();
+    expect(third.close).toHaveBeenCalledOnce();
   });
 
   it("serializes concurrent retain and close operations", async () => {
@@ -41,10 +48,14 @@ describe("live browser retention", () => {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const first = { close: vi.fn(async () => { order.push("first-start"); await gate; order.push("first-end"); }) };
     const second = { close: vi.fn(async () => { order.push("second"); }) };
-    await retention.retain(first);
+    await retention.retain({ workerId: 1, adsPowerProfileId: "profile-1", owner: first });
 
-    const replacing = retention.retain(second);
-    const closing = retention.close();
+    const replacing = retention.retain({
+      workerId: 1,
+      adsPowerProfileId: "profile-2",
+      owner: second,
+    });
+    const closing = retention.closeAll();
     await Promise.resolve();
     expect(order).toEqual(["first-start"]);
     release();
@@ -57,24 +68,99 @@ describe("live browser retention", () => {
     const close = vi.fn()
       .mockRejectedValueOnce(new Error("still connected"))
       .mockResolvedValueOnce(undefined);
-    await retention.adoptPending({ close });
+    await retention.adoptPending({ workerId: 1, owner: { close } });
 
-    await expect(retention.close()).rejects.toThrow("still connected");
+    await expect(retention.closeAll()).rejects.toThrow("still connected");
     expect(retention.pendingCount).toBe(1);
-    await expect(retention.close()).resolves.toBeUndefined();
+    await expect(retention.closeAll()).resolves.toBeUndefined();
     expect(retention.pendingCount).toBe(0);
     expect(close).toHaveBeenCalledTimes(2);
   });
 
-  it("does not take ownership of next when closing the retained runtime fails", async () => {
+  it("continues closing every worker when one retained runtime fails", async () => {
     const retention = new LatestLiveBrowserRetention();
     const old = { close: vi.fn(async () => { throw new Error("old close failed"); }) };
     const next = { close: vi.fn(async () => undefined) };
-    await retention.retain(old);
+    await retention.retain({ workerId: 1, adsPowerProfileId: "profile-1", owner: old });
+    await retention.retain({ workerId: 2, adsPowerProfileId: "profile-2", owner: next });
 
-    await expect(retention.retain(next)).rejects.toThrow("old close failed");
-    expect(next.close).not.toHaveBeenCalled();
-    await next.close();
+    await expect(retention.closeAll()).rejects.toThrow("old close failed");
     expect(next.close).toHaveBeenCalledOnce();
+    expect(retention.pendingCount).toBe(1);
+  });
+
+  it("rejects a remote AdsPower profile retained by another worker", async () => {
+    const retention = new LatestLiveBrowserRetention();
+    await retention.retain({
+      workerId: 1,
+      adsPowerProfileId: "same-profile",
+      owner: { close: vi.fn(async () => undefined) },
+    });
+
+    await expect(retention.retain({
+      workerId: 2,
+      adsPowerProfileId: "same-profile",
+      owner: { close: vi.fn(async () => undefined) },
+    })).rejects.toThrow("ADSPOWER_PROFILE_RETENTION_CONFLICT");
+  });
+
+  it("does not allow a pending owner to reserve the same remote profile for another worker", async () => {
+    const retention = new LatestLiveBrowserRetention();
+    await retention.adoptPending({
+      workerId: 1,
+      adsPowerProfileId: "same-pending-profile",
+      owner: { close: vi.fn(async () => undefined) },
+    });
+
+    await expect(retention.retain({
+      workerId: 2,
+      adsPowerProfileId: "same-pending-profile",
+      owner: { close: vi.fn(async () => undefined) },
+    })).rejects.toThrow("ADSPOWER_PROFILE_RETENTION_CONFLICT");
+  });
+
+  it("prepareWorker closes only pending cleanup owned by that worker", async () => {
+    const retention = new LatestLiveBrowserRetention();
+    const worker1 = { close: vi.fn(async () => undefined) };
+    const worker2 = { close: vi.fn(async () => undefined) };
+    await retention.adoptPending({ workerId: 1, adsPowerProfileId: "profile-1", owner: worker1 });
+    await retention.adoptPending({ workerId: 2, adsPowerProfileId: "profile-2", owner: worker2 });
+
+    await retention.prepareWorker(1);
+
+    expect(worker1.close).toHaveBeenCalledOnce();
+    expect(worker2.close).not.toHaveBeenCalled();
+    expect(retention.pendingCount).toBe(1);
+  });
+
+  it("does not replace a worker while its failed cleanup owner is still open", async () => {
+    const retention = new LatestLiveBrowserRetention();
+    const pending = {
+      close: vi.fn()
+        .mockRejectedValueOnce(new Error("still connected"))
+        .mockResolvedValueOnce(undefined),
+    };
+    const next = { close: vi.fn(async () => undefined) };
+    await retention.adoptPending({ workerId: 1, owner: pending });
+
+    await expect(retention.retain({
+      workerId: 1,
+      adsPowerProfileId: "profile-next",
+      owner: next,
+    })).rejects.toThrow("still connected");
+    expect(next.close).not.toHaveBeenCalled();
+    await retention.prepareWorker(1);
+    await retention.retain({ workerId: 1, adsPowerProfileId: "profile-next", owner: next });
+  });
+
+  it("is idempotent after all retained runtimes have closed", async () => {
+    const retention = new LatestLiveBrowserRetention();
+    const owner = { close: vi.fn(async () => undefined) };
+    await retention.retain({ workerId: 1, adsPowerProfileId: "profile-1", owner });
+
+    await retention.closeAll();
+    await retention.closeAll();
+
+    expect(owner.close).toHaveBeenCalledOnce();
   });
 });
