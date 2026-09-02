@@ -185,8 +185,6 @@ The Chinese “集中设置” menu writes `settings.local.json`. Every value ca
 Add one proxy per line to `proxies.local.txt`. Supported forms:
 
 ```text
-host:port
-username:password@host:port
 http://username:password@host:port
 socks5://username:password@host:port
 ```
@@ -210,7 +208,7 @@ The relevant settings are:
 
 The application verifies the real exit IP through Cloudflare `/cdn-cgi/trace` before selecting a profile. The profile key is only that verified IP: proxy ports, routes, and applicants do not create separate identities. The same IP reuses the same AdsPower profile and its stored cookies/cache after a normal stop. One running AdsPower profile belongs to one worker and cannot be shared.
 
-All AdsPower profiles count toward the limit of 15, including profiles created manually outside this application. When capacity is needed, the application may remove only an inactive, unprotected, unleased profile using LRU order. Protected IDs, active profiles, and leased profiles are never removed. If no profile can be removed, the whole batch stops after its owned resources are cleaned up.
+All AdsPower profiles count toward `maxProfiles`, including profiles created manually outside this application. This installation uses 15. AdsPower Local API does not publish the account quota, so another account must set its own real limit in `settings.local.json`; the current profile count is not treated as the quota. When capacity is needed, the application may remove only an inactive, unprotected, unleased profile using LRU order. Protected IDs, active profiles, and leased profiles are never removed. If no profile can be removed, the whole batch stops after its owned resources are cleaned up.
 
 Normal completion stops the AdsPower browser and keeps the profile data. There is no `userDataDir`, physical browser slot, or local browser data directory. Keep `protectedIds` in `settings.local.json`; edit it there rather than through a separate legacy file.
 

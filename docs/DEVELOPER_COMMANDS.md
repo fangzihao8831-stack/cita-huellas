@@ -88,7 +88,7 @@ AdsPower 的 Local API 地址从 `%APPDATA%/adspower_global/cwd_global/source/lo
 
 Profile 只按 Cloudflare `/cdn-cgi/trace` 验证出的真实出口 IP 匹配，不按申请人、代理端口或路线匹配。一个 worker 租用一个 Profile；同一 Profile 不能被两个 worker 同时打开。
 
-最多保留 15 个 AdsPower Profile。这个数字包含 AdsPower 中手动创建的 Profile。需要空间时，只能按 LRU 删除同时满足以下条件的 Profile：未保护、未被租用、当前不活跃。`protectedIds` 中的 ID 永远不会被停止或删除；当前保护名单直接维护在 `settings.local.json`。如果 15 个 Profile 都不能删除，批次整体停止，先清理本批次已拥有的资源。
+最多保留 `settings.local.json` 中 `maxProfiles` 指定的 AdsPower Profile；这台机器配置为 15，其他账号可以填写自己的额度。Local API 不提供套餐上限，`total_count` 只能表示当前数量。所有手动创建的 Profile 也计数。需要空间时，只能按 LRU 删除同时满足以下条件的 Profile：未保护、未被租用、当前不活跃。`protectedIds` 中的 ID 永远不会被停止或删除；当前保护名单直接维护在 `settings.local.json`。达到配置上限且没有 Profile 可以删除时，批次整体停止，先清理本批次已拥有的资源。
 
 正常结束只停止浏览器并释放租约，Profile 数据保留，下一次仍可按出口 IP 复用。
 

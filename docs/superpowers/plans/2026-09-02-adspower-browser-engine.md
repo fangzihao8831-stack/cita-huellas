@@ -43,10 +43,10 @@
 - Test: `tests/scripts/run-live-batch.test.ts`
 
 **Interfaces:**
-- Produces `profiles: { maxProfiles: number; protectedIds: readonly string[] }` with maximum 15.
+- Produces `profiles: { maxProfiles: number; protectedIds: readonly string[] }`; `maxProfiles` is a positive per-deployment limit and is 15 on this installation.
 - Produces a route-owned original proxy descriptor containing protocol/host/port/credentials separately from prepared transport data.
 
-- [ ] Write behavior tests for schema-v2 settings, protection-list validation, maximum 15, removal of the enabled/type switches, and per-URL proxy protocol parsing.
+- [ ] Write behavior tests for schema-v2 settings, protection-list validation, configurable positive limits (including this installation's 15), removal of the enabled/type switches, and per-URL proxy protocol parsing.
 - [ ] Run the focused tests and record the expected failures caused by the old schema and route model.
 - [ ] Implement the smallest schema-v2 migration and route changes; preserve every unrelated setting and behavior.
 - [ ] Update local/example configuration without exposing secrets and remove obsolete legacy-network configuration handling.

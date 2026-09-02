@@ -15,7 +15,7 @@ Replace every local Chromium launch and local browser-profile directory with Ads
 - Existing network modes remain. A direct route uses an AdsPower `no_proxy` profile; a proxy route configures AdsPower with the original proxy entry.
 - The existing pre-browser real exit-IP check remains the logical profile key. The same verified exit IP reuses the same AdsPower profile.
 - The current proxy file contains authenticated SOCKS5 URLs. AdsPower receives the original host, port, username, and password; an ephemeral local proxy bridge must never be persisted in an AdsPower profile.
-- AdsPower may contain at most 15 profiles. All profiles count, including profiles not created by this application.
+- `profiles.maxProfiles` is the per-deployment retention limit. This installation uses 15; another AdsPower account may configure its own positive integer. All visible profiles count, including profiles not created by this application. AdsPower Local API does not expose the account subscription quota, so `total_count` must never be treated as that quota.
 - When capacity is full, delete the least-recently-used profile that is not protected, not leased by this process, and not active in AdsPower.
 - `k1578wth` is initially protected. Every ID in the configured protection list is never stopped for eviction and never deleted.
 - If no deletable profile exists, abort the batch after cleaning up resources owned by the batch.
@@ -39,7 +39,7 @@ Keep runtime concurrency, case limit, attempt interval, network mode, route cool
 
 Profiles configuration contains:
 
-- `maxProfiles`, constrained to 1..15 and set to 15 locally
+- `maxProfiles`, constrained to a positive safe integer and set to 15 locally
 - `protectedIds`, an exact list of AdsPower profile IDs initially containing `k1578wth`
 
 The AdsPower API address is read from `%APPDATA%/adspower_global/cwd_global/source/local_api`. No hard-coded port is used. New profiles use group `0` unless AdsPower requires an existing value returned by the local installation.
@@ -84,7 +84,7 @@ Context-creation options that cannot be applied after CDP attachment must be rem
 - AdsPower unavailable at startup: abort before starting an appointment attempt.
 - Profile is already active or leased: do not share it; report the existing temporary profile-in-use outcome.
 - Protected, active, or leased profiles: never eviction candidates.
-- All 15 profiles unavailable for deletion: abort the whole batch safely.
+- Configured capacity reached with no deletable profile: abort the whole batch safely.
 - CDP attachment failure after start: stop only the profile started by this operation, prove or reconcile its state, then release the lease.
 - Cleanup failure: retain ownership for retry; never release a profile lease while its AdsPower browser may still be active.
 

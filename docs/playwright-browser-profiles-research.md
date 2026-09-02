@@ -36,11 +36,11 @@
 
 同一时间一个 AdsPower Profile 只属于一个 worker。多个 worker 可以并行，但必须拿到不同的 Profile；拿不到时等待、轮换路线，或在没有可清理 Profile 时终止整批。
 
-## Profile 和 15 个上限
+## Profile 和账号配置上限
 
 Profile 的逻辑身份是 Cloudflare `/cdn-cgi/trace` 返回的真实出口 IP。代理文本中的主机、端口、申请人 ID 和目标省份都不会单独生成身份。
 
-AdsPower 中的所有 Profile 都计算在上限内，包括用户手动创建的 Profile。程序最多保留 15 个。
+AdsPower 中的所有 Profile 都计算在 `maxProfiles` 上限内，包括用户手动创建的 Profile。这台机器配置为 15；其他账号应填写自己的真实额度。Local API 没有套餐额度接口，`total_count` 只是当前数量，不能当作账号上限。
 
 需要新 Profile 时，只有同时满足以下条件的 Profile 才能按 LRU 顺序删除：
 
@@ -48,7 +48,7 @@ AdsPower 中的所有 Profile 都计算在上限内，包括用户手动创建�
 - 当前不是 active；
 - 当前没有被任何 worker 租用。
 
-保护名单直接写在 `settings.local.json`，例如 `k1578wth`。保护 ID 永远不会被停止或删除。15 个 Profile 都不能清理时，程序先释放自己已经拿到的资源，然后终止整批。
+保护名单直接写在 `settings.local.json`，例如 `k1578wth`。保护 ID 永远不会被停止或删除。达到配置上限且没有 Profile 可以清理时，程序先释放自己已经拿到的资源，然后终止整批。
 
 正常结束只停止 AdsPower Profile，Profile 内的数据保留。下一次同一个真实出口 IP 可以继续使用原 Profile。
 
