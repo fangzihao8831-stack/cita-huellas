@@ -54,7 +54,7 @@ Result: exit code 0.
 
 ## Commit
 
-Implementation commit: `70aaa1b feat(booking): scope appointment PDFs and Discord delivery`.
+Implementation commit: `f4f7e0d feat(booking): scope appointment PDFs and Discord delivery`.
 
 ## Concerns
 
