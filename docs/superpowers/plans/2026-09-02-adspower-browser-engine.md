@@ -80,17 +80,18 @@
 **Files:**
 - Replace: `src/browser/persistence/persistent-profile-registry.ts`
 - Replace: `src/browser/persistence/persistent-profile-registry-codec.ts`
-- Replace or delete as obsolete: `src/browser/persistence/persistent-profile-key.ts`
+- Modify: `src/browser/persistence/persistent-profile-key.ts` (keep stable exit-IP hashing; remove slot/path concepts)
+- Modify: `src/browser/persistence/persistent-profile-lease.ts` (keep cross-worker/process exclusive ownership)
+- Modify: `src/browser/persistence/persistent-profile-registry-storage.ts` (store logical mapping/recovery metadata only)
 - Delete obsolete: `src/browser/persistence/persistent-profile-assignment-witness.ts`
-- Delete obsolete: `src/browser/persistence/persistent-profile-filesystem.ts`
-- Delete obsolete: `src/browser/persistence/persistent-profile-registry-storage.ts`
+- Delete or reduce to metadata-only support: `src/browser/persistence/persistent-profile-filesystem.ts`
 - Delete obsolete: `src/browser/persistence/persistent-profile-slot-reconciliation.ts`
 - Modify: `src/browser/persistence/index.ts`
 - Test: `tests/browser/persistence/persistent-profile-registry.test.ts`
 
 **Interfaces:**
 - Consumes the AdsPower client and verified exit address.
-- Produces an exclusive ready lease containing logical profile ID, exit-IP hash, AdsPower profile ID, action, and release function.
+- Produces an exclusive ready lease containing logical profile ID, exit-IP hash, AdsPower profile ID, action, lifecycle-aware start/stop functions, and a release function that succeeds only after inactivity is proven.
 - Implements protected-ID filtering, global remote count 15, and remote LRU eviction.
 
 - [ ] Write failing lifecycle tests for reuse, exclusive leases, create below capacity, protection, active-profile exclusion, LRU across all remote profiles, no-candidate fatal capacity, and missing remote mappings.
