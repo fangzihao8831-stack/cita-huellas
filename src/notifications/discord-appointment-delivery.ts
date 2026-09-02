@@ -39,7 +39,38 @@ export interface AppointmentDeliveryApplicant {
   fullName: string;
   documentNumber: string;
   latestResult: string;
+  messageId?: string;
+  pdfAttached?: boolean;
+  pendingPdf?: PendingPdfReference;
   appointments?: Record<string, AppointmentNotificationStatus>;
+}
+
+export interface ApplicantIdentity {
+  readonly id: string;
+  readonly fullName: string;
+  readonly documentNumber: string;
+}
+
+export interface DiscordApplicantStatus extends AppointmentDeliveryApplicant {
+  status: string;
+  currentStep: string;
+  furthestStep: string;
+  startedAt: string;
+  lastHeartbeat: string;
+  lastProgressAt: string;
+  nextAttemptAt: string | null;
+  attempts: number;
+  noSlots: number;
+  temporaryFailures: number;
+  pageFailures: number;
+  rejections: number;
+  recent: string[];
+  needsAction: boolean;
+  confirmed: boolean;
+  anomalyStreak: number;
+  anomalyAlerted: boolean;
+  deliveryOverflow?: number;
+  dedupeKeys?: string[];
 }
 
 export interface AppointmentDeliveryFlushOptions<TItem extends AppointmentDeliveryApplicant> {
@@ -55,6 +86,105 @@ export interface AppointmentDeliveryFlushOptions<TItem extends AppointmentDelive
     identityRotationCount: number,
   ) => Record<string, unknown>;
   persist: () => Promise<void>;
+}
+
+export async function trustedPdfReference(
+  pdfRoot: string,
+  attachment: { filePath: string; fileName: string; sha256: string; byteLength: number },
+): Promise<PendingPdfReference> {
+  if (!/^sha256:[a-f0-9]{64}$/.test(attachment.sha256)) throw new Error("DISCORD_PDF_HASH_INVALID");
+  if (!Number.isSafeInteger(attachment.byteLength) || attachment.byteLength <= 0) throw new Error("DISCORD_PDF_LENGTH_INVALID");
+  if (
+    attachment.fileName !== basename(attachment.fileName) ||
+    attachment.fileName.length === 0 || attachment.fileName.length > 255 ||
+    extname(attachment.fileName).toLowerCase() !== ".pdf" ||
+    /[\u0000-\u001f\u007f]/.test(attachment.fileName)
+  ) throw new Error("DISCORD_PDF_FILE_NAME_INVALID");
+  const root = await realpath(pdfRoot);
+  const actual = await realpath(resolve(attachment.filePath));
+  if (!isContained(root, actual)) throw new Error("DISCORD_PDF_OUTSIDE_ROOT");
+  const fromRoot = relative(root, actual);
+  if (isAbsolute(fromRoot) || fromRoot === "" || fromRoot.startsWith("..")) throw new Error("DISCORD_PDF_OUTSIDE_ROOT");
+  const bytes = await readFile(actual);
+  if (
+    bytes.length !== attachment.byteLength ||
+    `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== attachment.sha256 ||
+    !bytes.subarray(0, 5).equals(Buffer.from("%PDF-", "ascii")) ||
+    !bytes.subarray(Math.max(0, bytes.length - 128)).toString("ascii").includes("%%EOF")
+  ) throw new Error("DISCORD_PDF_INVALID");
+  return { relativePath: fromRoot, fileName: attachment.fileName, sha256: attachment.sha256, byteLength: attachment.byteLength };
+}
+
+export async function flushApplicantPdf<TItem extends AppointmentDeliveryApplicant>(
+  options: AppointmentDeliveryFlushOptions<TItem>,
+): Promise<void> {
+  const { item } = options;
+  if (item.pendingPdf === undefined || item.messageId === undefined || options.transport.editPdf === undefined) return;
+  let bytes: Buffer;
+  try {
+    const root = await realpath(options.pdfRoot);
+    const candidate = resolve(root, item.pendingPdf.relativePath);
+    const actual = await realpath(candidate);
+    if (!isContained(root, actual)) throw new Error("DISCORD_PDF_OUTSIDE_ROOT");
+    bytes = await readFile(actual);
+    if (
+      bytes.length !== item.pendingPdf.byteLength ||
+      `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== item.pendingPdf.sha256
+    ) throw new Error("DISCORD_PDF_INVALID");
+    await options.transport.editPdf(
+      options.webhookUrl,
+      item.messageId,
+      {
+        ...options.buildApplicantPayload(item, options.now, options.identityRotationCount),
+        attachments: [{ id: 0, filename: item.pendingPdf.fileName, description: "预约回执 PDF" }],
+      },
+      { fileName: item.pendingPdf.fileName, data: bytes },
+    );
+  } catch {
+    item.latestResult = "网站已确认，但 PDF 回执附加失败，需要人工检查";
+    return;
+  }
+  delete item.pendingPdf;
+  item.pdfAttached = true;
+  item.latestResult = "网站已确认，PDF 回执已附加";
+  await options.persist();
+}
+
+export function markAppointmentConfirmed(
+  item: AppointmentDeliveryApplicant,
+  locator: string,
+  message: string,
+): void {
+  const appointment = ensureAppointmentNotification(item, locator, message);
+  if (!(appointment.confirmationStatus === "SENT" && appointment.messageId !== undefined)) {
+    appointment.confirmationStatus = "PENDING";
+    appointment.confirmationFailureReason = null;
+  }
+}
+
+export function queueAppointmentPdf(
+  item: AppointmentDeliveryApplicant,
+  locator: string,
+  trusted: PendingPdfReference,
+): boolean {
+  const appointment = ensureAppointmentNotification(item, locator, "网站已确认预约");
+  const existing = appointment.pendingPdf ?? appointment.pdfEvidence;
+  if (existing !== undefined) {
+    if (!samePdfReference(existing, trusted)) throw new Error("DISCORD_APPOINTMENT_PDF_CONFLICT");
+    if (appointment.pdfStatus === "SAVED") return false;
+  }
+  appointment.pendingPdf = trusted;
+  delete appointment.pdfEvidence;
+  appointment.pdfStatus = "PENDING";
+  appointment.pdfFailureReason = null;
+  appointment.pdfAttached = false;
+  return true;
+}
+
+export function cloneAppointmentState(
+  appointments: Record<string, AppointmentNotificationStatus> | undefined,
+): { appointments?: Record<string, AppointmentNotificationStatus> } {
+  return appointments === undefined ? {} : { appointments: structuredClone(appointments) };
 }
 
 export function safeEventKeyPart(value: string): string {
