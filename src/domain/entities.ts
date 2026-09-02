@@ -1,5 +1,10 @@
 import type { AuthorizationRecord } from "./authorization.js";
 import {
+  normalizeAppointmentWindow,
+  type AppointmentTimeRange,
+  type AppointmentWindow,
+} from "./appointment-preferences.js";
+import {
   AppointmentIntent,
   BookingCaseStatus,
   ConfirmationSource,
@@ -32,10 +37,7 @@ export interface CreateAppointmentRequestInput {
   latestDate?: string | null;
 }
 
-interface AcceptableTimeRange {
-  start: string;
-  end: string;
-}
+type AcceptableTimeRange = AppointmentTimeRange;
 
 export interface AppointmentConfirmation {
   confirmationId: string;
@@ -74,6 +76,9 @@ export interface BookingCase {
   acceptableOffices: string[];
   acceptableDates: string[];
   acceptableTimeRanges: AcceptableTimeRange[];
+  /** Requested spelling is retained for compatibility with local applicant JSON. */
+  condition_continuos: boolean;
+  appointmentWindow?: AppointmentWindow;
   appointmentIntent: AppointmentIntent;
   existingAppointmentLocator: string | null;
   authorizationRecord: AuthorizationRecord | null;
@@ -100,6 +105,9 @@ export interface CreateBookingCaseInput {
   acceptableOffices: readonly string[];
   acceptableDates: readonly string[];
   acceptableTimeRanges: readonly AcceptableTimeRange[];
+  /** Defaults to false when omitted by legacy callers. */
+  condition_continuos?: boolean;
+  appointmentWindow?: AppointmentWindow;
   appointmentIntent: AppointmentIntent;
   existingAppointmentLocator: string | null;
   authorizationRecord: AuthorizationRecord | null;
@@ -181,6 +189,8 @@ export function createBookingCase(input: CreateBookingCaseInput): BookingCase {
   );
   const acceptableDates = normalizeDates(input.acceptableDates);
   const acceptableTimeRanges = normalizeTimeRanges(input.acceptableTimeRanges);
+  const conditionContinuos = normalizeConditionContinuos(input.condition_continuos);
+  const appointmentWindow = normalizeAppointmentWindow(input.appointmentWindow);
 
   return {
     caseId,
@@ -198,6 +208,8 @@ export function createBookingCase(input: CreateBookingCaseInput): BookingCase {
     acceptableOffices,
     acceptableDates,
     acceptableTimeRanges,
+    condition_continuos: conditionContinuos,
+    ...(appointmentWindow === undefined ? {} : { appointmentWindow }),
     appointmentIntent: input.appointmentIntent,
     existingAppointmentLocator:
       input.existingAppointmentLocator === null
@@ -434,11 +446,19 @@ function normalizeTimeRanges(
     }
     const start = normalizeTime(range.start, `acceptableTimeRanges[${index}].start`);
     const end = normalizeTime(range.end, `acceptableTimeRanges[${index}].end`);
-    if (start >= end) {
-      throw new RangeError(`acceptableTimeRanges[${index}] start must be before end`);
+    if (start > end) {
+      throw new RangeError(`acceptableTimeRanges[${index}] start must not be after end`);
     }
     return { start, end };
   });
+}
+
+function normalizeConditionContinuos(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new TypeError("condition_continuos must be a boolean");
+  }
+  return value;
 }
 
 function normalizeTime(value: unknown, field: string): string {

@@ -33,6 +33,7 @@ import {
   ErrorKind,
   PageState,
   RunOutcome,
+  appointmentWindowDates,
   createBookingCase,
   recordAppointmentConfirmation,
   type BookingCase,
@@ -322,8 +323,14 @@ export async function runApplicantAttempt(
     provincePreference: target.province,
     procedure: resolveProcedureChoice(applicant.procedure),
     acceptableOffices: target.acceptableOffices,
-    acceptableDates: [],
-    acceptableTimeRanges: [],
+    acceptableDates: applicant.appointmentWindow === undefined
+      ? []
+      : appointmentWindowDates(applicant.appointmentWindow),
+    acceptableTimeRanges: applicant.appointmentWindow?.dailyTimeRanges ?? [],
+    condition_continuos: applicant.condition_continuos ?? false,
+    ...(applicant.appointmentWindow === undefined
+      ? {}
+      : { appointmentWindow: applicant.appointmentWindow }),
     appointmentIntent: routing.mode === "RECOVER_EXISTING"
       ? AppointmentIntent.RECOVER_EXISTING
       : AppointmentIntent.CREATE_NEW,

@@ -18,7 +18,7 @@ describe("readLocalApplicants", () => {
     }));
 
     await expect(readLocalApplicants(source)).resolves.toEqual({
-      applicants: [{ ...applicant("A"), randomize: false }],
+      applicants: [{ ...applicant("A"), randomize: false, condition_continuos: false }],
     });
   });
 
@@ -54,6 +54,48 @@ describe("readLocalApplicants", () => {
     await expect(readLocalApplicants(source)).rejects.toThrow(
       /invalid applicant field: procedure/i,
     );
+  });
+
+  it("normalizes continuous preference defaults and an appointment window", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cita-applicant-preferences-"));
+    const source = join(root, "applicant.local.json");
+    await writeFile(source, JSON.stringify({
+      applicants: [{
+        ...applicant("A"),
+        condition_continuos: true,
+        appointmentWindow: {
+          dateFrom: "2026-09-01",
+          dateTo: "2026-09-07",
+          dailyTimeRanges: [{ start: "09:00", end: "13:00" }],
+        },
+      }],
+    }));
+
+    await expect(readLocalApplicants(source)).resolves.toMatchObject({
+      applicants: [{
+        condition_continuos: true,
+        appointmentWindow: {
+          dateFrom: "2026-09-01",
+          dateTo: "2026-09-07",
+          dailyTimeRanges: [{ start: "09:00", end: "13:00" }],
+        },
+      }],
+    });
+  });
+
+  it.each([
+    [{ condition_continuos: "yes" }, "condition_continuos"],
+    [{ appointmentWindow: { dateFrom: "2026-9-01", dateTo: "2026-09-07" } }, "dateFrom"],
+    [{ appointmentWindow: { dateFrom: "2026-09-08", dateTo: "2026-09-07" } }, "date range"],
+    [{ appointmentWindow: {
+      dateFrom: "2026-09-01", dateTo: "2026-09-07",
+      dailyTimeRanges: [{ start: "13:00", end: "09:00" }],
+    } }, "dailyTimeRanges"],
+  ])("rejects malformed appointment preferences %#", async (extra, message) => {
+    const root = await mkdtemp(join(tmpdir(), "cita-invalid-preferences-"));
+    const source = join(root, "applicant.local.json");
+    await writeFile(source, JSON.stringify({ applicants: [{ ...applicant("A"), ...extra }] }));
+    await expect(readLocalApplicants(source)).rejects.toThrow(new RegExp(message, "i"));
   });
 
   it("rejects duplicate applicant IDs", async () => {

@@ -526,6 +526,38 @@ describe("runApplicantAttempt", () => {
     },
   );
 
+  it("passes normalized applicant preferences into the booking case", async () => {
+    const execute = vi.fn<ApplicantAttemptExecution>().mockResolvedValue({
+      outcome: RunOutcome.NO_AVAILABILITY,
+      finalState: PageState.NO_SLOTS,
+      transitions: 1,
+      lastMarker: null,
+    });
+    const configured = {
+      ...applicant,
+      condition_continuos: true,
+      appointmentWindow: {
+        dateFrom: "2026-09-01",
+        dateTo: "2026-09-03",
+        dailyTimeRanges: [{ start: "09:00", end: "13:00" }],
+      },
+    };
+
+    await runApplicantAttempt(
+      configured,
+      { province: "MADRID", acceptableOffices: [] },
+      route,
+      { execute },
+    );
+
+    expect(execute.mock.calls[0]?.[0].bookingCase).toMatchObject({
+      condition_continuos: true,
+      appointmentWindow: configured.appointmentWindow,
+      acceptableDates: ["2026-09-01", "2026-09-02", "2026-09-03"],
+      acceptableTimeRanges: configured.appointmentWindow.dailyTimeRanges,
+    });
+  });
+
   it("reports a busy persistent slot explicitly without classifying the proxy as failed", async () => {
     await expect(runApplicantAttempt(
       applicant,
