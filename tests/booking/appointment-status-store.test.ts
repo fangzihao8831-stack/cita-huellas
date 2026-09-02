@@ -11,6 +11,7 @@ import {
   createAppointmentStatusRecord,
   latestAppointment,
   withAppointmentConfirmation,
+  withAppointmentResultUnknown,
   withAttemptOutcome,
   withDiscordStatus,
   withPdfStatus,
@@ -106,6 +107,114 @@ describe("AppointmentStatusStore", () => {
     expect(appointmentByLocator(first, "LOC-1")!.confirmation.office).toBe("OFICINA SORIA");
   });
 
+  it("retains existing history while latching a later RESULT_UNKNOWN attempt", () => {
+    const confirmed = withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId,
+        fingerprint,
+        updatedAt: "2026-08-27T10:00:00.000Z",
+      }),
+      confirmation(),
+    );
+
+    const unknown = withAppointmentResultUnknown(confirmed, "2026-08-28T10:00:00.000Z");
+
+    expect(unknown.appointments).toEqual(confirmed.appointments);
+    expect(unknown.appointment.state).toBe("RESULT_UNKNOWN");
+    expect(unknown.updatedAt).toBe("2026-08-28T10:00:00.000Z");
+  });
+
+  it("updates PDF and Discord state only on the selected locator", () => {
+    const first = withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId,
+        fingerprint,
+        updatedAt: "2026-08-27T10:00:00.000Z",
+      }),
+      confirmation(),
+    );
+    const second = withAppointmentConfirmation(first, {
+      ...confirmation(),
+      locator: "LOC-2",
+      date: "2026-09-02",
+      confirmedAt: "2026-08-28T10:02:00.000Z",
+    });
+    const firstPdf = {
+      status: "SAVED" as const,
+      evidence: {
+        uri: "file:///receipts/LOC-1.pdf",
+        sha256: `sha256:${"b".repeat(64)}`,
+        byteLength: 128,
+      },
+      failureReason: null,
+      updatedAt: "2026-08-28T10:03:00.000Z",
+    };
+
+    const progressed = withDiscordStatus(
+      withPdfStatus(second, "LOC-1", firstPdf),
+      {
+        locator: "LOC-2",
+        status: "SENT",
+        failureReason: null,
+        updatedAt: "2026-08-28T10:04:00.000Z",
+      },
+    );
+
+    expect(appointmentByLocator(progressed, "LOC-1")!.pdf).toEqual(firstPdf);
+    expect(appointmentByLocator(progressed, "LOC-1")!.discord.status).toBe("PENDING");
+    expect(appointmentByLocator(progressed, "LOC-2")!.pdf.status).toBe("PENDING");
+    expect(appointmentByLocator(progressed, "LOC-2")!.discord.status).toBe("SENT");
+  });
+
+  it("keeps legacy status views usable after a structured clone", () => {
+    const record = confirmedRecord();
+    const cloned = structuredClone(record) as AppointmentStatusRecord;
+
+    expect(cloned.appointment.state).toBe("CONFIRMED");
+    expect(withAttemptOutcome(cloned, {
+      outcome: "RELOADED",
+      reason: null,
+      province: "SORIA",
+      route: "DIRECT",
+      updatedAt: "2026-08-27T10:06:00.000Z",
+    }).latestAttempt.outcome).toBe("RELOADED");
+  });
+
+  it("serializes concurrent read-modify-write updates without losing appended locators", async () => {
+    const directory = await fixtureDirectory();
+    const store = new AppointmentStatusStore(directory);
+    const initial = createAppointmentStatusRecord({
+      applicantId,
+      fingerprint,
+      updatedAt: "2026-08-27T10:00:00.000Z",
+    });
+    await store.save(initial);
+
+    const firstConfirmation = confirmation();
+    const secondConfirmation = {
+      ...confirmation(),
+      locator: "LOC-2",
+      date: "2026-09-02",
+      confirmedAt: "2026-08-28T10:02:00.000Z",
+    };
+    await Promise.all([
+      store.update(applicantId, fingerprint, (current) => withAppointmentConfirmation(
+        current ?? initial,
+        firstConfirmation,
+      )),
+      store.update(applicantId, fingerprint, (current) => withAppointmentConfirmation(
+        current ?? initial,
+        secondConfirmation,
+      )),
+    ]);
+
+    const loaded = await store.load(applicantId, fingerprint);
+    expect(loaded!.appointments.map(({ confirmation: item }) => item.locator)).toEqual([
+      "LOC-1",
+      "LOC-2",
+    ]);
+  });
+
   it("atomically round-trips a valid record without exposing mutable state", async () => {
     const directory = await fixtureDirectory();
     const store = new AppointmentStatusStore(directory);
@@ -118,7 +227,14 @@ describe("AppointmentStatusStore", () => {
     expect(JSON.parse(await readFile(
       appointmentStatusFile(directory, applicantId, fingerprint),
       "utf8",
-    ))).toEqual(record);
+    ))).toEqual({
+      schemaVersion: 2,
+      applicantId,
+      fingerprint,
+      latestAttempt: record.latestAttempt,
+      appointments: record.appointments,
+      updatedAt: record.updatedAt,
+    });
     expect(await readdir(join(directory, "appointment-status"))).toHaveLength(1);
 
     (saved!.appointment.confirmation as { office: string }).office = "mutated in memory";
@@ -318,7 +434,14 @@ describe("AppointmentStatusStore", () => {
     const pendingSave = overwritingStore.save(updated);
     await started;
     const file = appointmentStatusFile(directory, applicantId, fingerprint);
-    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(original);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({
+      schemaVersion: 2,
+      applicantId,
+      fingerprint,
+      latestAttempt: original.latestAttempt,
+      appointments: original.appointments,
+      updatedAt: original.updatedAt,
+    });
     allowRename();
     await pendingSave;
 

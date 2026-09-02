@@ -75,9 +75,9 @@ interface LegacyAppointmentView {
 }
 
 /**
- * Schema-v2 records expose the ordered history. The non-enumerable legacy
- * views keep the first recovery implementation source-compatible while the
- * on-disk JSON contains only the v2 shape.
+ * Schema-v2 records expose the ordered history. The enumerable legacy views
+ * keep the first recovery implementation source-compatible; the writer
+ * strips them so on-disk JSON contains only the v2 shape.
  */
 export interface AppointmentStatusRecord extends AppointmentStatusRecordCore {
   /** @deprecated Use `appointments` and `latestAppointment`. */
@@ -113,6 +113,10 @@ export interface AppointmentStatusStoreFileSystem {
   readonly rm?: typeof rm;
 }
 
+export type AppointmentStatusUpdater = (
+  current: AppointmentStatusRecord | null,
+) => AppointmentStatusRecord | Promise<AppointmentStatusRecord>;
+
 /**
  * Stores one status file per immutable applicant identity. The directory is
  * intended to be the application's local-data directory, never the applicant
@@ -135,6 +139,59 @@ export class AppointmentStatusStore {
   ): Promise<AppointmentStatusRecord | null> {
     const file = appointmentStatusFile(this.directory, applicantId, fingerprint);
     await AppointmentStatusStore.#tails.get(file);
+    return this.#read(file, applicantId, fingerprint);
+  }
+
+  /**
+   * Atomically reads the current snapshot, applies an updater, and writes the
+   * resulting snapshot while holding the same per-file queue as `save()`.
+   * Callers must derive their result from the callback's current value so
+   * concurrent locator appends cannot overwrite one another.
+   */
+  public async update(
+    applicantId: string,
+    fingerprint: string,
+    updater: AppointmentStatusUpdater,
+  ): Promise<AppointmentStatusRecord> {
+    const file = appointmentStatusFile(this.directory, applicantId, fingerprint);
+    if (typeof updater !== "function") {
+      throw new Error("APPOINTMENT_STATUS_UPDATER_REQUIRED");
+    }
+    return this.#enqueue(file, async () => {
+      const current = await this.#read(file, applicantId, fingerprint);
+      const next = await updater(current);
+      const validated = validateRecord(next);
+      if (validated.applicantId !== applicantId || validated.fingerprint !== fingerprint) {
+        throw new Error("APPOINTMENT_STATUS_IDENTITY_MISMATCH");
+      }
+      await this.#write(file, validated);
+      return cloneRecord(validated);
+    });
+  }
+
+  /** Alias for integrations that name this operation a read-modify-write. */
+  public async mutate(
+    applicantId: string,
+    fingerprint: string,
+    updater: AppointmentStatusUpdater,
+  ): Promise<AppointmentStatusRecord> {
+    return this.update(applicantId, fingerprint, updater);
+  }
+
+  /** Explicit alias for callers that prefer the operation's persistence name. */
+  public async updateRecord(
+    applicantId: string,
+    fingerprint: string,
+    updater: AppointmentStatusUpdater,
+  ): Promise<AppointmentStatusRecord> {
+    return this.update(applicantId, fingerprint, updater);
+  }
+
+  async #read(
+    file: string,
+    applicantId: string,
+    fingerprint: string,
+  ): Promise<AppointmentStatusRecord | null> {
     let raw: string;
     try {
       raw = await readFile(file, "utf8");
@@ -163,10 +220,10 @@ export class AppointmentStatusStore {
     await this.#enqueue(file, () => this.#write(file, validated));
   }
 
-  #enqueue(file: string, work: () => Promise<void>): Promise<void> {
+  #enqueue<T>(file: string, work: () => Promise<T>): Promise<T> {
     const previous = AppointmentStatusStore.#tails.get(file) ?? Promise.resolve();
     const queued = previous.then(work);
-    const retained = queued.catch(() => undefined);
+    const retained = queued.then(() => undefined, () => undefined);
     AppointmentStatusStore.#tails.set(file, retained);
     return queued.finally(() => {
       if (AppointmentStatusStore.#tails.get(file) === retained) {
@@ -179,7 +236,7 @@ export class AppointmentStatusStore {
     await this.#fileSystem.mkdir(dirname(file), { recursive: true, mode: 0o700 });
     const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
     try {
-      await this.#fileSystem.writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, {
+      await this.#fileSystem.writeFile(temporary, `${JSON.stringify(coreRecord(record), null, 2)}\n`, {
         encoding: "utf8",
         mode: 0o600,
       });
@@ -271,7 +328,7 @@ export function withAppointmentResultUnknown(
   updatedAt: string,
 ): AppointmentStatusRecord {
   const current = validateRecord(record);
-  if (current.appointments.length > 0 || current.appointmentState === "CONFIRMED") {
+  if (current.appointmentState === "CONFIRMED") {
     throw new Error("CONFIRMED_APPOINTMENT_CANNOT_BECOME_UNKNOWN");
   }
   return decorateRecord({
@@ -546,7 +603,7 @@ function validateLegacyRecord(value: unknown): {
 function validateV2Record(value: unknown): AppointmentStatusRecord {
   const record = objectWithKeys(value, [
     "schemaVersion", "applicantId", "fingerprint", "latestAttempt", "appointments", "updatedAt",
-  ], ["appointmentState"]);
+  ], ["appointmentState", "appointment", "pdf", "discord"]);
   if (record.schemaVersion !== 2 || !Array.isArray(record.appointments)) invalidRecord();
   const appointments = record.appointments.map(validateAppointmentHistoryEntry);
   const locators = new Set<string>();
@@ -563,7 +620,6 @@ function validateV2Record(value: unknown): AppointmentStatusRecord {
   ) {
     invalidRecord();
   }
-  if (appointmentState === "RESULT_UNKNOWN" && appointments.length > 0) invalidRecord();
   if (appointmentState === "NONE" && appointments.length > 0) invalidRecord();
   if (appointmentState === "CONFIRMED" && appointments.length === 0) invalidRecord();
   const core: AppointmentStatusRecordCore = {
@@ -574,9 +630,48 @@ function validateV2Record(value: unknown): AppointmentStatusRecord {
     appointments,
     updatedAt: requireTimestamp(record.updatedAt, "updatedAt"),
   };
-  return appointmentState === undefined
-    ? decorateRecord(core)
-    : decorateRecord({ ...core, appointmentState });
+  const normalized: AppointmentStatusRecordCore = appointmentState === undefined
+    ? core
+    : { ...core, appointmentState: appointmentState as AppointmentState };
+  validateCompatibilityViews(record, normalized);
+  return decorateRecord(normalized);
+}
+
+/**
+ * A structured clone turns the compatibility accessors into data properties.
+ * Accept them only when they describe the v2 history exactly; stale or
+ * hand-edited legacy views must still fail closed.
+ */
+function validateCompatibilityViews(
+  record: Record<string, unknown>,
+  core: AppointmentStatusRecordCore,
+): void {
+  const latest = core.appointments.at(-1) ?? null;
+  const expectedState = core.appointmentState ?? (
+    latest === null
+      ? (isUnknownAttempt(core.latestAttempt) ? "RESULT_UNKNOWN" : "NONE")
+      : "CONFIRMED"
+  );
+  if (Object.prototype.hasOwnProperty.call(record, "appointment")) {
+    const view = objectWithKeys(record.appointment, ["state", "confirmation"]);
+    if (view.state !== expectedState) invalidRecord();
+    if (view.confirmation === null) {
+      if (latest !== null && expectedState !== "RESULT_UNKNOWN") invalidRecord();
+    } else {
+      if (latest === null || !sameConfirmationValue(
+        latest.confirmation,
+        validateConfirmation(view.confirmation),
+      )) invalidRecord();
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(record, "pdf")) {
+    const expected = latest?.pdf ?? pendingPdfStatus(core.updatedAt);
+    if (!samePdfStatus(expected, validatePdfStatus(record.pdf))) invalidRecord();
+  }
+  if (Object.prototype.hasOwnProperty.call(record, "discord")) {
+    const expected = latest?.discord ?? pendingDiscordStatus(core.updatedAt);
+    if (!sameDiscordStatus(expected, validateDiscordStatus(record.discord))) invalidRecord();
+  }
 }
 
 function validateAppointmentHistoryEntry(value: unknown): AppointmentHistoryEntry {
@@ -682,12 +777,15 @@ function objectWithKeys(
   value: unknown,
   keys: readonly string[],
   optionalKeys: readonly string[] = [],
+  compatibilityKeys: readonly string[] = [],
 ): Record<string, unknown> {
   if (!isObject(value)) invalidRecord();
   const record = value as Record<string, unknown>;
   const allowed = new Set([...keys, ...optionalKeys]);
+  const compatibility = new Set(compatibilityKeys);
   if (
     Object.keys(record).some((key) => !allowed.has(key)) ||
+    Object.keys(record).some((key) => compatibility.has(key) && !isGetterProperty(record, key)) ||
     !keys.every((key) => key in record)
   ) {
     invalidRecord();
@@ -697,6 +795,10 @@ function objectWithKeys(
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isGetterProperty(value: Record<string, unknown>, key: string): boolean {
+  return Object.getOwnPropertyDescriptor(value, key)?.get !== undefined;
 }
 
 function coreRecord(record: AppointmentStatusRecord): AppointmentStatusRecordCore {
@@ -713,17 +815,17 @@ function decorateRecord(core: AppointmentStatusRecordCore): AppointmentStatusRec
   Object.defineProperties(record, {
     appointment: {
       configurable: false,
-      enumerable: false,
+      enumerable: true,
       get: () => legacyAppointmentView(record),
     },
     pdf: {
       configurable: false,
-      enumerable: false,
+      enumerable: true,
       get: () => latestAppointmentView(record)?.pdf ?? pendingPdfStatus(record.updatedAt),
     },
     discord: {
       configurable: false,
-      enumerable: false,
+      enumerable: true,
       get: () => latestAppointmentView(record)?.discord ?? pendingDiscordStatus(record.updatedAt),
     },
   });
@@ -766,6 +868,28 @@ function sameConfirmation(left: ConfirmedAppointment, right: ConfirmedAppointmen
     left.procedure === right.procedure &&
     left.province === right.province &&
     left.documentNumber === right.documentNumber;
+}
+
+function sameConfirmationValue(left: ConfirmedAppointment, right: ConfirmedAppointment): boolean {
+  return sameConfirmation(left, right) && left.confirmedAt === right.confirmedAt;
+}
+
+function samePdfStatus(left: PdfDeliveryState, right: PdfDeliveryState): boolean {
+  if (
+    left.status !== right.status ||
+    left.failureReason !== right.failureReason ||
+    left.updatedAt !== right.updatedAt
+  ) return false;
+  if (left.evidence === null || right.evidence === null) return left.evidence === right.evidence;
+  return left.evidence.uri === right.evidence.uri &&
+    left.evidence.sha256 === right.evidence.sha256 &&
+    left.evidence.byteLength === right.evidence.byteLength;
+}
+
+function sameDiscordStatus(left: DiscordDeliveryState, right: DiscordDeliveryState): boolean {
+  return left.status === right.status &&
+    left.failureReason === right.failureReason &&
+    left.updatedAt === right.updatedAt;
 }
 
 function requireApplicantId(value: unknown): string {
