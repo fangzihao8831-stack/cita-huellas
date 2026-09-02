@@ -34,6 +34,9 @@ Verification:
 npm run typecheck   # passed
 npm run build       # passed
 git diff --check     # passed
+
+npx playwright test tests/e2e/cancellation-preparer.spec.ts --reporter=line
+9 passed (57.8s)
 ```
 
 The full Vitest run completed 975/978 tests. The three failures are pre-existing Task 1 configuration assertions outside Task 4: two still assume the old menu field sequence and one still expects the old profile limit of 25 instead of the v2 limit of 15.
