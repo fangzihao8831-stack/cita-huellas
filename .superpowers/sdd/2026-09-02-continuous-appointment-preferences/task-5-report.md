@@ -115,3 +115,47 @@ Implementation commit: `d15106f fix(booking): harden appointment Discord retries
 
 - The formal live website flow remains a project-level follow-up and was not run; no irreversible appointment submission was performed.
 - Existing unrelated working-tree changes were not staged or modified.
+
+## Fix round 2 — focused state split
+
+### Baseline
+
+Before the refactor, the protected suites passed:
+
+```text
+npm test -- tests/notifications/discord-remote-status.test.ts tests/scripts/run-live-batch.test.ts
+```
+
+Result: exit code 0; 2 test files passed and 57 tests passed.
+
+### GREEN
+
+After moving appointment state operations and shared PDF ownership helpers into `src/notifications/discord-appointment-delivery.ts`:
+
+```text
+npm test -- tests/notifications/discord-remote-status.test.ts tests/scripts/run-live-batch.test.ts
+```
+
+Result: exit code 0; 2 test files passed and 57 tests passed.
+
+```text
+npm run typecheck
+```
+
+Result: exit code 0; TypeScript completed without diagnostics.
+
+The refactored `src/notifications/discord-remote-status.ts` is 794 lines, below the 800-line threshold.
+
+### Changes
+
+- Moved locator confirmation/PDF state mutation, safe map cloning, trusted PDF validation, and applicant/appointment PDF flush helpers behind focused, typed module interfaces.
+- Kept `DiscordRemoteStatus` public overloads and transport compatibility unchanged; no behavior or persisted schema changes were introduced.
+
+### Commit
+
+Implementation commit: `680cfa8 refactor(booking): isolate appointment state delivery`.
+
+### Concerns
+
+- The formal live website flow remains a project-level follow-up and was not run; no irreversible appointment submission was performed.
+- Existing unrelated working-tree changes were not staged or modified.
