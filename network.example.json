@@ -1,9 +1,0 @@
-{
-  "_说明": "threads 控制同时运行的浏览器数量；routeCooldownSeconds 是单个 Route 冷却时间；cycleDelaySeconds 是切换到下一个 Route 前的等待时间；代理每行一个写在 proxies.local.txt。",
-  "networkMode": "smart-auto",
-  "proxyType": "http",
-  "proxyFile": "proxies.local.txt",
-  "threads": 1,
-  "routeCooldownSeconds": 300,
-  "cycleDelaySeconds": 15
-}

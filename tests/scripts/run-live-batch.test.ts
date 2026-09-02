@@ -46,10 +46,10 @@ describe("live batch active identity wiring", () => {
   it("maps integrations and debug only from the unified batch snapshot", () => {
     const secret = "snapshot-secret";
     const integrations = integrationSettingsFromUnifiedSettings({
-      schemaVersion: 1,
+      schemaVersion: 2,
       runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
-      network: { mode: "direct-only", proxyType: "http", routeCooldownSeconds: 300 },
-      profiles: { enabled: true, maxProfiles: 25 },
+      network: { mode: "direct-only", routeCooldownSeconds: 300 },
+      profiles: { maxProfiles: 15, protectedIds: ["k1578wth"] },
       autoVerification: { username: "snapshot-user", apiKey: secret },
       discordWebhook: "https://discord.com/api/webhooks/100/snapshot-token",
       debug: false,
@@ -70,7 +70,7 @@ describe("live batch active identity wiring", () => {
   });
   it("maps the authoritative unified snapshot without consulting legacy network settings", () => {
     const settings = liveNetworkSettingsFromUnifiedSettings({
-      schemaVersion: 1,
+      schemaVersion: 2,
       runtime: {
         concurrentBrowsers: 4,
         caseLimit: 2,
@@ -78,10 +78,9 @@ describe("live batch active identity wiring", () => {
       },
       network: {
         mode: "direct-then-proxy",
-        proxyType: "http",
         routeCooldownSeconds: 420,
       },
-      profiles: { enabled: true, maxProfiles: 25 },
+      profiles: { maxProfiles: 15, protectedIds: ["k1578wth"] },
       autoVerification: { username: "", apiKey: "" },
       discordWebhook: "",
       debug: false,
@@ -89,23 +88,23 @@ describe("live batch active identity wiring", () => {
 
     expect(settings).toEqual({
       networkMode: "DIRECT_THEN_PROXY",
-      proxyType: "HTTP",
       proxyFile: "proxies.local.txt",
       threads: 4,
       routeCooldownSeconds: 420,
       cycleDelaySeconds: 15,
       persistentProfiles: true,
-      maxPersistentProfiles: 25,
+      maxPersistentProfiles: 15,
       onExitIpChange: "switch-profile",
     });
+    expect(settings).not.toHaveProperty("proxyType");
   });
 
-  it("maps disabled Profiles and the supported 1,000-profile boundary", () => {
+  it("maps the v2 Profile limit while keeping every configured protection ID", () => {
     const settings = liveNetworkSettingsFromUnifiedSettings({
-      schemaVersion: 1,
+      schemaVersion: 2,
       runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
-      network: { mode: "proxy-only", proxyType: "socks5", routeCooldownSeconds: 300 },
-      profiles: { enabled: false, maxProfiles: 1_000 },
+      network: { mode: "proxy-only", routeCooldownSeconds: 300 },
+      profiles: { maxProfiles: 15, protectedIds: ["k1578wth", "custom-profile"] },
       autoVerification: { username: "", apiKey: "" },
       discordWebhook: "",
       debug: false,
@@ -113,10 +112,10 @@ describe("live batch active identity wiring", () => {
 
     expect(settings).toMatchObject({
       networkMode: "PROXY_ONLY",
-      proxyType: "SOCKS5",
-      persistentProfiles: false,
-      maxPersistentProfiles: 1_000,
+      persistentProfiles: true,
+      maxPersistentProfiles: 15,
     });
+    expect(settings).not.toHaveProperty("proxyType");
   });
 
   it("limits only new work while always including recovery work", () => {

@@ -9,13 +9,12 @@ import {
 } from "./unified-settings-definitions.js";
 
 export type UnifiedNetworkMode = typeof C.networkModes[number];
-export type UnifiedProxyType = "http" | "socks5";
 
 export interface UnifiedSettingsSnapshot {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 2;
   readonly runtime: Readonly<{ concurrentBrowsers: number; caseLimit: number | null; attemptIntervalSeconds: number }>;
-  readonly network: Readonly<{ mode: UnifiedNetworkMode; proxyType: UnifiedProxyType; routeCooldownSeconds: number }>;
-  readonly profiles: Readonly<{ enabled: boolean; maxProfiles: number }>;
+  readonly network: Readonly<{ mode: UnifiedNetworkMode; routeCooldownSeconds: number }>;
+  readonly profiles: Readonly<{ maxProfiles: number; protectedIds: readonly string[] }>;
   readonly autoVerification: Readonly<{ username: string; apiKey: string }>;
   readonly discordWebhook: string;
   readonly debug: boolean;
@@ -158,23 +157,26 @@ export function maskUnifiedSettingsSummary(settings: UnifiedSettingsSnapshot): R
 
 function parseDocument(value: unknown): UnifiedSettingsSnapshot {
   const root = objectAt(value, "settings", ["schemaVersion", "runtime", "network", "profiles", "autoVerification", "discordWebhook", "debug"]);
-  if (root.schemaVersion !== 1) invalid("schemaVersion");
+  if (root.schemaVersion !== 2) invalid("schemaVersion");
   const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
-  const network = objectAt(root.network, "network", ["mode", "proxyType", "routeCooldownSeconds"]);
-  const profiles = objectAt(root.profiles, "profiles", ["enabled", "maxProfiles"]);
+  const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
+  const profiles = objectAt(root.profiles, "profiles", ["maxProfiles", "protectedIds"]);
   const verification = objectAt(root.autoVerification, "autoVerification", ["username", "apiKey"]);
   return validateSnapshot({
-    schemaVersion: 1,
+    schemaVersion: 2,
     runtime: {
       concurrentBrowsers: leaf(runtime.concurrentBrowsers, "runtime.concurrentBrowsers"),
       caseLimit: leaf(runtime.caseLimit, "runtime.caseLimit"),
       attemptIntervalSeconds: leaf(runtime.attemptIntervalSeconds, "runtime.attemptIntervalSeconds"),
     },
     network: {
-      mode: leaf(network.mode, "network.mode"), proxyType: leaf(network.proxyType, "network.proxyType"),
+      mode: leaf(network.mode, "network.mode"),
       routeCooldownSeconds: leaf(network.routeCooldownSeconds, "network.routeCooldownSeconds"),
     },
-    profiles: { enabled: leaf(profiles.enabled, "profiles.enabled"), maxProfiles: leaf(profiles.maxProfiles, "profiles.maxProfiles") },
+    profiles: {
+      maxProfiles: leaf(profiles.maxProfiles, "profiles.maxProfiles"),
+      protectedIds: leaf(profiles.protectedIds, "profiles.protectedIds"),
+    },
     autoVerification: { username: leaf(verification.username, "autoVerification.username"), apiKey: leaf(verification.apiKey, "autoVerification.apiKey") },
     discordWebhook: leaf(root.discordWebhook, "discordWebhook"), debug: leaf(root.debug, "debug"),
   });
@@ -182,10 +184,10 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
 
 function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
   const root = objectAt(value, "settings", ["schemaVersion", "runtime", "network", "profiles", "autoVerification", "discordWebhook", "debug"]);
-  if (root.schemaVersion !== 1) invalid("schemaVersion");
+  if (root.schemaVersion !== 2) invalid("schemaVersion");
   const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
-  const network = objectAt(root.network, "network", ["mode", "proxyType", "routeCooldownSeconds"]);
-  const profiles = objectAt(root.profiles, "profiles", ["enabled", "maxProfiles"]);
+  const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
+  const profiles = objectAt(root.profiles, "profiles", ["maxProfiles", "protectedIds"]);
   const verification = objectAt(root.autoVerification, "autoVerification", ["username", "apiKey"]);
   const username = stringAt(verification.username, "autoVerification.username");
   const apiKey = stringAt(verification.apiKey, "autoVerification.apiKey");
@@ -193,7 +195,7 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
   const discordWebhook = stringAt(root.discordWebhook, "discordWebhook");
   if (discordWebhook !== "") validateWebhook(discordWebhook);
   return deepFreeze({
-    schemaVersion: 1,
+    schemaVersion: 2,
     runtime: {
       concurrentBrowsers: integerAt(runtime.concurrentBrowsers, "runtime.concurrentBrowsers", C.concurrentBrowsers.minimum, C.concurrentBrowsers.maximum),
       caseLimit: runtime.caseLimit === null ? null : integerAt(runtime.caseLimit, "runtime.caseLimit", C.caseLimit.minimum, C.caseLimit.maximum),
@@ -201,40 +203,38 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
     },
     network: {
       mode: enumAt(network.mode, "network.mode", C.networkModes),
-      proxyType: enumAt(network.proxyType, "network.proxyType", C.proxyTypes),
       routeCooldownSeconds: integerAt(network.routeCooldownSeconds, "network.routeCooldownSeconds", C.routeCooldownSeconds.minimum, C.routeCooldownSeconds.maximum),
     },
-    profiles: { enabled: booleanAt(profiles.enabled, "profiles.enabled"), maxProfiles: integerAt(profiles.maxProfiles, "profiles.maxProfiles", C.maxProfiles.minimum, C.maxProfiles.maximum) },
+    profiles: {
+      maxProfiles: integerAt(profiles.maxProfiles, "profiles.maxProfiles", C.maxProfiles.minimum, C.maxProfiles.maximum),
+      protectedIds: protectedIdsAt(profiles.protectedIds, "profiles.protectedIds"),
+    },
     autoVerification: { username, apiKey }, discordWebhook, debug: booleanAt(root.debug, "debug"),
   });
 }
 
 function toDocument(s: UnifiedSettingsSnapshot): unknown {
   const annotated = (value: unknown, annotation: string) => ({ value, annotation });
-  return { schemaVersion: 1,
+  return { schemaVersion: 2,
     runtime: { concurrentBrowsers: annotated(s.runtime.concurrentBrowsers, A.runtime.concurrentBrowsers), caseLimit: annotated(s.runtime.caseLimit, A.runtime.caseLimit), attemptIntervalSeconds: annotated(s.runtime.attemptIntervalSeconds, A.runtime.attemptIntervalSeconds) },
-    network: { mode: annotated(s.network.mode, A.network.mode), proxyType: annotated(s.network.proxyType, A.network.proxyType), routeCooldownSeconds: annotated(s.network.routeCooldownSeconds, A.network.routeCooldownSeconds) },
-    profiles: { enabled: annotated(s.profiles.enabled, A.profiles.enabled), maxProfiles: annotated(s.profiles.maxProfiles, A.profiles.maxProfiles) },
+    network: { mode: annotated(s.network.mode, A.network.mode), routeCooldownSeconds: annotated(s.network.routeCooldownSeconds, A.network.routeCooldownSeconds) },
+    profiles: { maxProfiles: annotated(s.profiles.maxProfiles, A.profiles.maxProfiles), protectedIds: annotated(s.profiles.protectedIds, A.profiles.protectedIds) },
     autoVerification: { username: annotated(s.autoVerification.username, A.autoVerification.username), apiKey: annotated(s.autoVerification.apiKey, A.autoVerification.apiKey) },
     discordWebhook: annotated(s.discordWebhook, A.discordWebhook), debug: annotated(s.debug, A.debug) };
 }
 
 async function migrateLegacySettings(root: string): Promise<UnifiedSettingsSnapshot> {
-  const network = await optionalJson(resolve(root, "network.local.json"));
   const debug = await optionalJson(resolve(root, "debug.local.json"));
   const env = parseEnv(await optionalText(resolve(root, ".env")));
-  const mode = legacyMode(network.networkMode);
-  const proxyType = network.proxyType === undefined ? D.network.proxyType : String(network.proxyType).toLowerCase();
-  return validateSnapshot({ schemaVersion: 1,
-    runtime: { concurrentBrowsers: network.threads ?? D.runtime.concurrentBrowsers, caseLimit: D.runtime.caseLimit, attemptIntervalSeconds: network.cycleDelaySeconds ?? D.runtime.attemptIntervalSeconds },
-    network: { mode, proxyType, routeCooldownSeconds: network.routeCooldownSeconds ?? D.network.routeCooldownSeconds },
-    profiles: { enabled: network.persistentProfiles ?? D.profiles.enabled, maxProfiles: network.maxPersistentProfiles ?? D.profiles.maxProfiles },
+  return validateSnapshot({ schemaVersion: 2,
+    runtime: D.runtime,
+    network: D.network,
+    profiles: D.profiles,
     autoVerification: { username: env.AUTOFICATIONS_USERNAME ?? "", apiKey: env.AUTOFICATIONS_API_KEY ?? "" },
     discordWebhook: legacyDiscordEnabled(env.DISCORD_NOTIFICATIONS_ENABLED) ? env.DISCORD_WEBHOOK_URL ?? "" : "",
     debug: debug.enabled ?? D.debug } as unknown);
 }
 
-function legacyMode(value: unknown): string { return value === undefined ? D.network.mode : String(value).toLowerCase().replaceAll("_", "-"); }
 function legacyDiscordEnabled(value: string | undefined): boolean { return value === "1" || value?.toLowerCase() === "true"; }
 async function optionalText(path: string): Promise<string> { try { return await readFile(path, "utf8"); } catch (e) { if (isMissing(e)) return ""; throw e; } }
 async function optionalJson(path: string): Promise<Record<string, unknown>> { const source = await optionalText(path); if (!source) return {}; try { const value = JSON.parse(source); return objectAt(value, path, Object.keys(value)); } catch { throw new Error(`INVALID_LEGACY_CONFIG:${path}`); } }
@@ -245,6 +245,12 @@ function integerAt(value: unknown, path: string, min: number, max: number): numb
 function stringAt(value: unknown, path: string): string { if (typeof value !== "string" || /[\0\r\n]/.test(value)) invalid(path); return value.trim(); }
 function booleanAt(value: unknown, path: string): boolean { if (typeof value !== "boolean") invalid(path); return value; }
 function enumAt<T extends string>(value: unknown, path: string, allowed: readonly T[]): T { if (typeof value !== "string" || !allowed.includes(value as T)) invalid(path); return value as T; }
+function protectedIdsAt(value: unknown, path: string): readonly string[] {
+  if (!Array.isArray(value) || value.some((id) =>
+    typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)
+  ) || new Set(value).size !== value.length) invalid(path);
+  return value.slice();
+}
 function validateWebhook(value: string): void { let url: URL; try { url = new URL(value); } catch { invalid("discordWebhook"); } const hosts = new Set(["discord.com", "canary.discord.com", "ptb.discord.com", "discordapp.com", "canary.discordapp.com", "ptb.discordapp.com"]); if (url.protocol !== "https:" || !hosts.has(url.hostname.toLowerCase()) || url.port || url.username || url.password || url.search || url.hash || !/^\/api(?:\/v\d+)?\/webhooks\/\d+\/[^/]+$/.test(url.pathname)) invalid("discordWebhook"); }
 function mask(value: string): string { return value === "" ? "" : "********"; }
 function escapeRegExp(value: string): string { return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }

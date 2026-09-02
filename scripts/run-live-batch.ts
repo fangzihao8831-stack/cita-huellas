@@ -135,12 +135,14 @@ export function liveNetworkSettingsFromUnifiedSettings(
 ): LiveNetworkSettings {
   return Object.freeze({
     networkMode: unifiedNetworkMode(settings.network.mode),
-    proxyType: settings.network.proxyType === "socks5" ? "SOCKS5" : "HTTP",
     proxyFile: "proxies.local.txt",
     threads: settings.runtime.concurrentBrowsers,
     routeCooldownSeconds: settings.network.routeCooldownSeconds,
     cycleDelaySeconds: settings.runtime.attemptIntervalSeconds,
-    persistentProfiles: settings.profiles.enabled,
+    // AdsPower owns persistent profiles for every live attempt. Keep these
+    // transitional fields until the runtime API consumes the v2 profile
+    // contract directly.
+    persistentProfiles: true,
     maxPersistentProfiles: settings.profiles.maxProfiles,
     onExitIpChange: "switch-profile",
   });
@@ -486,7 +488,6 @@ async function runBatch(
     : [];
   const routes = createLiveNetworkRoutes(proxies, {
     includeDirect: liveNetworkModeIncludesDirect(settings.networkMode),
-    proxyType: settings.proxyType,
   });
   const routePool = new LiveNetworkRoutePool(routes, {
     cooldownMs: settings.routeCooldownSeconds * 1_000,

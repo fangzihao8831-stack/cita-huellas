@@ -5,9 +5,8 @@ export const UNIFIED_SETTINGS_CONSTRAINTS = Object.freeze({
   caseLimit: Object.freeze({ minimum: 1, maximum: 100 }),
   attemptIntervalSeconds: Object.freeze({ minimum: 0, maximum: 86_400 }),
   routeCooldownSeconds: Object.freeze({ minimum: 60, maximum: 86_400 }),
-  maxProfiles: Object.freeze({ minimum: 1, maximum: 1_000 }),
+  maxProfiles: Object.freeze({ minimum: 1, maximum: 15 }),
   networkModes: Object.freeze(["direct-only", "direct-then-proxy", "proxy-only", "smart-auto", "smart-proxy"] as const),
-  proxyTypes: Object.freeze(["http", "socks5"] as const),
 });
 
 export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
@@ -18,12 +17,11 @@ export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
   }),
   network: Object.freeze({
     mode: "直连和代理的使用顺序。",
-    proxyType: "代理列表使用 HTTP 还是 SOCKS5。",
     routeCooldownSeconds: "一条路线再次允许使用前的冷却秒数。",
   }),
   profiles: Object.freeze({
-    enabled: "是否按 Cloudflare 检测到的真实公网出口 IP 复用 Cookie 和缓存。",
     maxProfiles: "最多保留多少个 Profile；达到上限后按 LRU 清理最久未使用且未锁定的 Profile。",
+    protectedIds: "永不自动停止或删除的 AdsPower Profile ID 列表。",
   }),
   autoVerification: Object.freeze({
     username: "AutoVerification 用户名；与 API Key 都留空表示关闭。",
@@ -35,14 +33,14 @@ export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
 
 export const UNIFIED_SETTINGS_DEFAULTS = Object.freeze({
   runtime: Object.freeze({ concurrentBrowsers: 1, caseLimit: null as number | null, attemptIntervalSeconds: 15 }),
-  network: Object.freeze({ mode: "direct-then-proxy" as const, proxyType: "http" as const, routeCooldownSeconds: 300 }),
-  profiles: Object.freeze({ enabled: true, maxProfiles: 25 }),
+  network: Object.freeze({ mode: "direct-then-proxy" as const, routeCooldownSeconds: 300 }),
+  profiles: Object.freeze({ maxProfiles: 15, protectedIds: Object.freeze(["k1578wth"]) }),
   autoVerification: Object.freeze({ username: "", apiKey: "" }),
   discordWebhook: "",
   debug: false,
 });
 
-export type UnifiedSettingsFieldKind = "integer" | "nullable-integer" | "enum" | "boolean" | "string" | "secret";
+export type UnifiedSettingsFieldKind = "integer" | "nullable-integer" | "enum" | "boolean" | "string" | "string-list" | "secret";
 
 export interface UnifiedSettingsFieldDefinition {
   readonly path: string;
@@ -62,10 +60,9 @@ export const UNIFIED_SETTINGS_DEFINITIONS: readonly UnifiedSettingsFieldDefiniti
   { path: "runtime.caseLimit", category: "运行", label: "新预约数量上限", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.caseLimit, kind: "nullable-integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.caseLimit, ...UNIFIED_SETTINGS_CONSTRAINTS.caseLimit },
   { path: "runtime.attemptIntervalSeconds", category: "运行", label: "浏览器启动间隔（秒）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.attemptIntervalSeconds, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.attemptIntervalSeconds, ...UNIFIED_SETTINGS_CONSTRAINTS.attemptIntervalSeconds },
   { path: "network.mode", category: "网络", label: "路线模式", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.mode, kind: "enum", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.mode, choices: UNIFIED_SETTINGS_CONSTRAINTS.networkModes },
-  { path: "network.proxyType", category: "网络", label: "代理类型", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.proxyType, kind: "enum", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.proxyType, choices: UNIFIED_SETTINGS_CONSTRAINTS.proxyTypes },
   { path: "network.routeCooldownSeconds", category: "网络", label: "路线冷却（秒）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.routeCooldownSeconds, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.routeCooldownSeconds, ...UNIFIED_SETTINGS_CONSTRAINTS.routeCooldownSeconds },
-  { path: "profiles.enabled", category: "Profile", label: "复用 Profile", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.enabled, kind: "boolean", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.enabled },
   { path: "profiles.maxProfiles", category: "Profile", label: "Profile 保留上限", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.maxProfiles, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.maxProfiles, ...UNIFIED_SETTINGS_CONSTRAINTS.maxProfiles },
+  { path: "profiles.protectedIds", category: "Profile", label: "受保护 Profile ID", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.protectedIds, kind: "string-list", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.protectedIds },
   { path: "autoVerification.username", category: "AutoVerification", label: "用户名", annotation: UNIFIED_SETTINGS_ANNOTATIONS.autoVerification.username, kind: "string", defaultValue: UNIFIED_SETTINGS_DEFAULTS.autoVerification.username },
   { path: "autoVerification.apiKey", category: "AutoVerification", label: "API Key", annotation: UNIFIED_SETTINGS_ANNOTATIONS.autoVerification.apiKey, kind: "secret", defaultValue: UNIFIED_SETTINGS_DEFAULTS.autoVerification.apiKey },
   { path: "discordWebhook", category: "Discord", label: "Webhook", annotation: UNIFIED_SETTINGS_ANNOTATIONS.discordWebhook, kind: "secret", defaultValue: UNIFIED_SETTINGS_DEFAULTS.discordWebhook },

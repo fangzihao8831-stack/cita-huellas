@@ -37,11 +37,14 @@ export interface LiveNetworkRoute {
   readonly kind: "DIRECT" | "PROXY";
   readonly fingerprint: () => string;
   readonly environment: (base: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
+  /** The unmodified proxy endpoint consumed by the AdsPower profile manager. */
+  readonly proxy?: LiveProxyDescriptor;
+  /** Explicit alias for consumers that need to distinguish this from prepared transport data. */
+  readonly originalProxy?: LiveProxyDescriptor;
 }
 
 export interface LiveNetworkRouteOptions {
   readonly includeDirect?: boolean;
-  readonly proxyType?: LiveProxyType;
 }
 
 export type LiveNetworkMode =
@@ -52,6 +55,16 @@ export type LiveNetworkMode =
   | "SMART_PROXY";
 
 export type LiveProxyType = "HTTP" | "SOCKS5";
+
+export type LiveProxyProtocol = "http" | "https" | "socks5";
+
+export interface LiveProxyDescriptor {
+  readonly protocol: LiveProxyProtocol;
+  readonly host: string;
+  readonly port: number;
+  readonly username: string | null;
+  readonly password: string | null;
+}
 
 export function parseLiveProxyType(value: string): LiveProxyType {
   switch (value.trim().toLowerCase()) {
@@ -141,13 +154,12 @@ export function createLiveNetworkRoutes(
   options: LiveNetworkRouteOptions = {},
 ): readonly LiveNetworkRoute[] {
   const includeDirect = options.includeDirect ?? true;
-  const proxyType = options.proxyType ?? "HTTP";
   if (proxyEntries.length > INTERNAL_PROXY_ENTRY_BUDGET) {
     throw new Error("PROXY_POOL_SAFETY_BUDGET_EXCEEDED");
   }
 
-  const normalized = proxyEntries.map((entry) => normalizeProxyEntry(entry, proxyType));
-  if (new Set(normalized).size !== normalized.length) {
+  const normalized = proxyEntries.map((entry) => normalizeProxyEntry(entry));
+  if (new Set(normalized.map(({ url }) => url)).size !== normalized.length) {
     throw new Error("DUPLICATE_PROXY_CONFIGURATION");
   }
   const routes: LiveNetworkRoute[] = [];
@@ -177,9 +189,10 @@ function directRoute(): LiveNetworkRoute {
   });
 }
 
-function proxyRoute(index: number, proxyUrl: string): LiveNetworkRoute {
-  const fingerprint = createHash("sha256").update(proxyUrl).digest("hex");
-  return Object.freeze({
+function proxyRoute(index: number, normalized: NormalizedProxyEntry): LiveNetworkRoute {
+  const fingerprint = createHash("sha256").update(normalized.url).digest("hex");
+  const descriptor = Object.freeze(normalized.descriptor);
+  const route: LiveNetworkRoute = {
     id: `PROXY_${index}`,
     kind: "PROXY" as const,
     fingerprint: () => fingerprint,
@@ -188,45 +201,75 @@ function proxyRoute(index: number, proxyUrl: string): LiveNetworkRoute {
       delete environment.CITA_FORCE_DIRECT;
       return {
         ...environment,
-        CITA_PROXY_URL: proxyUrl,
+        CITA_PROXY_URL: normalized.url,
         CITA_REQUIRE_PROXY: "1",
-        ALL_PROXY: proxyUrl,
-        all_proxy: proxyUrl,
-        HTTP_PROXY: proxyUrl,
-        http_proxy: proxyUrl,
-        HTTPS_PROXY: proxyUrl,
-        https_proxy: proxyUrl,
+        ALL_PROXY: normalized.url,
+        all_proxy: normalized.url,
+        HTTP_PROXY: normalized.url,
+        http_proxy: normalized.url,
+        HTTPS_PROXY: normalized.url,
+        https_proxy: normalized.url,
         NO_PROXY: "",
         no_proxy: "",
       };
     },
+  };
+  // Keep credentials out of incidental route snapshots and logs while exposing
+  // the immutable original descriptor to the AdsPower integration.
+  Object.defineProperties(route, {
+    proxy: { value: descriptor, enumerable: false },
+    originalProxy: { value: descriptor, enumerable: false },
   });
+  return Object.freeze(route);
 }
 
-function normalizeProxyEntry(entry: string, proxyType: LiveProxyType): string {
+interface NormalizedProxyEntry {
+  readonly url: string;
+  readonly descriptor: LiveProxyDescriptor;
+}
+
+function normalizeProxyEntry(entry: string): NormalizedProxyEntry {
   const trimmed = entry.trim();
   if (!trimmed || /[\r\n\0]/.test(trimmed)) {
     throw new Error("INVALID_PROXY_CONFIGURATION");
   }
-  const candidate = /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)
-    ? trimmed
-    : `${formatLiveProxyType(proxyType)}://${trimmed}`;
+  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)) {
+    throw new Error("INVALID_PROXY_CONFIGURATION");
+  }
   try {
-    const proxy = new URL(candidate);
-    const validProtocol = proxyType === "SOCKS5"
-      ? proxy.protocol === "socks5:"
-      : ["http:", "https:"].includes(proxy.protocol);
+    const proxy = new URL(trimmed);
+    const protocol = proxy.protocol.slice(0, -1) as LiveProxyProtocol;
+    const validProtocol = ["http", "https", "socks5"].includes(protocol);
+    const port = proxy.port === ""
+      ? protocol === "http" ? 80 : protocol === "https" ? 443 : 0
+      : Number(proxy.port);
     if (
       !validProtocol ||
       !proxy.hostname ||
-      (proxyType === "SOCKS5" && !isUsableProxyPort(proxy.port)) ||
+      !isUsableProxyPort(String(port)) ||
       (proxy.pathname !== "" && proxy.pathname !== "/") ||
       proxy.search ||
       proxy.hash
     ) throw new Error("invalid proxy URL");
-    decodeURIComponent(proxy.username);
-    decodeURIComponent(proxy.password);
-    return proxy.toString();
+    const username = decodeURIComponent(proxy.username);
+    const password = decodeURIComponent(proxy.password);
+    if ((username === "") !== (password === "") ||
+      /[\0\r\n]/.test(username) || /[\0\r\n]/.test(password)) {
+      throw new Error("invalid proxy credentials");
+    }
+    const host = proxy.hostname.startsWith("[") && proxy.hostname.endsWith("]")
+      ? proxy.hostname.slice(1, -1)
+      : proxy.hostname;
+    return {
+      url: proxy.toString(),
+      descriptor: {
+        protocol,
+        host,
+        port,
+        username: username === "" ? null : username,
+        password: password === "" ? null : password,
+      },
+    };
   } catch {
     throw new Error("INVALID_PROXY_CONFIGURATION");
   }

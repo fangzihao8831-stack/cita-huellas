@@ -14,19 +14,39 @@ async function workspace(): Promise<string> {
   return mkdtemp(join(tmpdir(), "unified-settings-"));
 }
 
-describe("unified settings", () => {
-  it("creates annotated defaults and returns a deeply immutable snapshot", async () => {
+describe("unified settings schema v2", () => {
+  it("creates annotated v2 defaults and returns a deeply immutable snapshot", async () => {
     const root = await workspace();
     const settings = await loadUnifiedSettings(root);
-    expect(settings.runtime).toEqual({ concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 });
-    expect(settings.profiles.maxProfiles).toBe(25);
+
+    expect(settings.schemaVersion).toBe(2);
+    expect(settings.runtime).toEqual({
+      concurrentBrowsers: 1,
+      caseLimit: null,
+      attemptIntervalSeconds: 15,
+    });
+    expect(settings.network).toEqual({
+      mode: "direct-then-proxy",
+      routeCooldownSeconds: 300,
+    });
+    expect(settings.profiles).toEqual({
+      maxProfiles: 15,
+      protectedIds: ["k1578wth"],
+    });
     expect(Object.isFrozen(settings)).toBe(true);
     expect(Object.isFrozen(settings.runtime)).toBe(true);
+    expect(Object.isFrozen(settings.profiles)).toBe(true);
+    expect(Object.isFrozen(settings.profiles.protectedIds)).toBe(true);
+
     const document = JSON.parse(await readFile(join(root, "settings.local.json"), "utf8"));
+    expect(document.schemaVersion).toBe(2);
     expect(document.runtime.caseLimit).toEqual({
       value: null,
       annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.caseLimit,
     });
+    expect(document.network).not.toHaveProperty("proxyType");
+    expect(document.profiles).not.toHaveProperty("enabled");
+    expect(document.profiles.protectedIds.value).toEqual(["k1578wth"]);
   });
 
   it("canonicalizes annotations during load and accepts caseLimit null", async () => {
@@ -35,17 +55,25 @@ describe("unified settings", () => {
     const document = JSON.parse(await readFile(join(root, "settings.local.json"), "utf8"));
     document.runtime.caseLimit = { value: null, annotation: "do something else" };
     await writeFile(join(root, "settings.local.json"), JSON.stringify(document));
+
     expect((await loadUnifiedSettings(root)).runtime.caseLimit).toBeNull();
     const rewritten = JSON.parse(await readFile(join(root, "settings.local.json"), "utf8"));
-    expect(rewritten.runtime.caseLimit.annotation).toBe(UNIFIED_SETTINGS_ANNOTATIONS.runtime.caseLimit);
+    expect(rewritten.runtime.caseLimit.annotation).toBe(
+      UNIFIED_SETTINGS_ANNOTATIONS.runtime.caseLimit,
+    );
   });
 
   it.each([
-    ["runtime.concurrentBrowsers", 0], ["runtime.concurrentBrowsers", 11],
-    ["runtime.caseLimit", 0], ["runtime.caseLimit", 101],
-    ["runtime.attemptIntervalSeconds", -1], ["runtime.attemptIntervalSeconds", 86_401],
-    ["network.routeCooldownSeconds", 59], ["network.routeCooldownSeconds", 86_401],
-    ["profiles.maxProfiles", 0], ["profiles.maxProfiles", 1_001],
+    ["profiles.maxProfiles", 0],
+    ["profiles.maxProfiles", 16],
+    ["runtime.concurrentBrowsers", 0],
+    ["runtime.concurrentBrowsers", 11],
+    ["runtime.caseLimit", 0],
+    ["runtime.caseLimit", 101],
+    ["runtime.attemptIntervalSeconds", -1],
+    ["runtime.attemptIntervalSeconds", 86_401],
+    ["network.routeCooldownSeconds", 59],
+    ["network.routeCooldownSeconds", 86_401],
   ])("rejects an out-of-range %s without echoing its value", async (path, value) => {
     const root = await workspace();
     await loadUnifiedSettings(root);
@@ -53,32 +81,60 @@ describe("unified settings", () => {
     const [section, field] = path.split(".") as [string, string];
     document[section][field].value = value;
     await writeFile(join(root, "settings.local.json"), JSON.stringify(document));
+
     await expect(loadUnifiedSettings(root)).rejects.toThrow(path);
     await expect(loadUnifiedSettings(root)).rejects.not.toThrow(String(value));
   });
 
-  it("requires AutoVerification username and key as a pair", async () => {
-    const root = await workspace();
-    await loadUnifiedSettings(root);
-    const document = JSON.parse(await readFile(join(root, "settings.local.json"), "utf8"));
-    document.autoVerification.apiKey.value = "fixture-secret";
-    await writeFile(join(root, "settings.local.json"), JSON.stringify(document));
-    await expect(loadUnifiedSettings(root)).rejects.toThrow("autoVerification");
-    await expect(loadUnifiedSettings(root)).rejects.not.toThrow("fixture-secret");
-  });
-
-  it("masks secrets in summaries", async () => {
+  it("accepts a validated protection list and preserves its order", async () => {
     const root = await workspace();
     const defaults = await loadUnifiedSettings(root);
     await writeUnifiedSettings(root, {
       ...defaults,
-      autoVerification: { username: "fixture-user", apiKey: "fixture-secret" },
-      discordWebhook: "https://discord.com/api/webhooks/123/fixture-token",
+      profiles: {
+        maxProfiles: 2,
+        protectedIds: ["k1578wth", "custom-profile-2"],
+      },
     });
-    const summary = JSON.stringify(maskUnifiedSettingsSummary(await loadUnifiedSettings(root)));
-    expect(summary).not.toContain("fixture-secret");
-    expect(summary).not.toContain("fixture-token");
-    expect(summary).toContain("********");
+
+    const settings = await loadUnifiedSettings(root);
+    expect(settings.profiles).toEqual({
+      maxProfiles: 2,
+      protectedIds: ["k1578wth", "custom-profile-2"],
+    });
+  });
+
+  it.each([
+    ["duplicate IDs", ["k1578wth", "k1578wth"]],
+    ["blank ID", ["k1578wth", ""]],
+    ["whitespace ID", ["k1578wth", "custom profile"]],
+    ["non-string ID", ["k1578wth", 42]],
+  ])("rejects an invalid protection list: %s", async (_label, protectedIds) => {
+    const root = await workspace();
+    const defaults = await loadUnifiedSettings(root);
+    await expect(writeUnifiedSettings(root, {
+      ...defaults,
+      profiles: {
+        ...defaults.profiles,
+        protectedIds,
+      },
+    } as never)).rejects.toThrow("profiles.protectedIds");
+  });
+
+  it.each([
+    ["network.proxyType", (document: any) => { document.network.proxyType = { value: "http", annotation: "legacy" }; }],
+    ["profiles.enabled", (document: any) => { document.profiles.enabled = { value: true, annotation: "legacy" }; }],
+    ["profiles.persistentProfiles", (document: any) => { document.profiles.persistentProfiles = { value: true, annotation: "legacy" }; }],
+    ["profiles.maxPersistentProfiles", (document: any) => { document.profiles.maxPersistentProfiles = { value: 25, annotation: "legacy" }; }],
+    ["profiles.onExitIpChange", (document: any) => { document.profiles.onExitIpChange = { value: "stop", annotation: "legacy" }; }],
+  ])("rejects removed legacy switch %s", async (expectedPath, mutate) => {
+    const root = await workspace();
+    await loadUnifiedSettings(root);
+    const document = JSON.parse(await readFile(join(root, "settings.local.json"), "utf8"));
+    mutate(document);
+    await writeFile(join(root, "settings.local.json"), JSON.stringify(document));
+
+    await expect(loadUnifiedSettings(root)).rejects.toThrow(expectedPath.split(".").slice(0, 2).join("."));
   });
 
   it.each([
@@ -91,7 +147,34 @@ describe("unified settings", () => {
     const document = JSON.parse(await readFile(join(root, "settings.local.json"), "utf8"));
     mutate(document);
     await writeFile(join(root, "settings.local.json"), JSON.stringify(document));
+
     await expect(loadUnifiedSettings(root)).rejects.toThrow(expectedPath);
+  });
+
+  it("requires AutoVerification username and key as a pair", async () => {
+    const root = await workspace();
+    await loadUnifiedSettings(root);
+    const document = JSON.parse(await readFile(join(root, "settings.local.json"), "utf8"));
+    document.autoVerification.apiKey.value = "fixture-secret";
+    await writeFile(join(root, "settings.local.json"), JSON.stringify(document));
+
+    await expect(loadUnifiedSettings(root)).rejects.toThrow("autoVerification");
+    await expect(loadUnifiedSettings(root)).rejects.not.toThrow("fixture-secret");
+  });
+
+  it("masks secrets in summaries", async () => {
+    const root = await workspace();
+    const defaults = await loadUnifiedSettings(root);
+    await writeUnifiedSettings(root, {
+      ...defaults,
+      autoVerification: { username: "fixture-user", apiKey: "fixture-secret" },
+      discordWebhook: "https://discord.com/api/webhooks/123/fixture-token",
+    });
+
+    const summary = JSON.stringify(maskUnifiedSettingsSummary(await loadUnifiedSettings(root)));
+    expect(summary).not.toContain("fixture-secret");
+    expect(summary).not.toContain("fixture-token");
+    expect(summary).toContain("********");
   });
 
   it.each([
@@ -112,7 +195,9 @@ describe("unified settings", () => {
     const root = await workspace();
     const defaults = await loadUnifiedSettings(root);
     await writeUnifiedSettings(root, { ...defaults, debug: true });
-    await expect((await import("node:fs/promises")).readdir(root)).resolves.toEqual(["settings.local.json"]);
+    await expect((await import("node:fs/promises")).readdir(root)).resolves.toEqual([
+      "settings.local.json",
+    ]);
     expect((await loadUnifiedSettings(root)).debug).toBe(true);
   });
 
@@ -128,11 +213,15 @@ describe("unified settings", () => {
           error.code = "EPERM";
           throw error;
         }
-        if (stage === "install-replacement" && injected++ === 0) throw new Error("fixture install failure");
+        if (stage === "install-replacement" && injected++ === 0) {
+          throw new Error("fixture install failure");
+        }
       },
     })).rejects.toThrow("fixture install failure");
+
     expect(await readFile(join(root, "settings.local.json"), "utf8")).toBe(oldSource);
-    expect((await (await import("node:fs/promises")).readdir(root)).filter((name) => /\.(?:tmp|bak)$/.test(name))).toEqual([]);
+    expect((await (await import("node:fs/promises")).readdir(root))
+      .filter((name) => /\.(?:tmp|bak)$/.test(name))).toEqual([]);
   });
 
   it("recovers the writer's unique validated backup after a process crash", async () => {
@@ -142,10 +231,14 @@ describe("unified settings", () => {
     const oldSource = await readFile(path, "utf8");
     await rename(path, `${path}.123.11111111-1111-4111-8111-111111111111.bak`);
     await writeFile(`${path}.123.22222222-2222-4222-8222-222222222222.tmp`, "partial secret material");
+
     const recovered = await loadUnifiedSettings(root);
-    expect(recovered.runtime.concurrentBrowsers).toBe(1);
+    expect(recovered.schemaVersion).toBe(2);
+    expect(recovered.profiles.protectedIds).toEqual(["k1578wth"]);
     expect(await readFile(path, "utf8")).toBe(oldSource);
-    expect(await (await import("node:fs/promises")).readdir(root)).toEqual(["settings.local.json"]);
+    expect(await (await import("node:fs/promises")).readdir(root)).toEqual([
+      "settings.local.json",
+    ]);
   });
 
   it.each(["multiple backups", "temporary file without backup", "multiple temporary files"])(
@@ -167,6 +260,7 @@ describe("unified settings", () => {
           await writeFile(`${path}.124.44444444-4444-4444-8444-444444444444.tmp`, "partial");
         }
       }
+
       await expect(loadUnifiedSettings(root)).rejects.toThrow("AMBIGUOUS_UNIFIED_SETTINGS_RECOVERY");
       await expect(readFile(path, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     },
@@ -182,6 +276,7 @@ describe("unified settings", () => {
     await writeFile(backup, "old fixture secret");
     await writeFile(temporary, "new fixture secret");
     await writeFile(unknown, "user-owned copy");
+
     await loadUnifiedSettings(root);
     const entries = await (await import("node:fs/promises")).readdir(root);
     expect(entries).toContain("settings.local.json");
@@ -191,38 +286,29 @@ describe("unified settings", () => {
     expect(await readFile(unknown, "utf8")).toBe("user-owned copy");
   });
 
-  it("imports legacy files once and never lets them override the unified file", async () => {
+  it("ignores obsolete network.local.json values on first load", async () => {
     const root = await workspace();
     await writeFile(join(root, "network.local.json"), JSON.stringify({
-      networkMode: "proxy-only", proxyType: "socks5", threads: 3,
-      routeCooldownSeconds: 600, cycleDelaySeconds: 17,
-      persistentProfiles: false, maxPersistentProfiles: 40,
+      networkMode: "proxy-only",
+      proxyType: "socks5",
+      threads: 3,
+      routeCooldownSeconds: 600,
+      cycleDelaySeconds: 17,
+      persistentProfiles: false,
+      maxPersistentProfiles: 40,
+      onExitIpChange: "stop",
     }));
     await writeFile(join(root, "debug.local.json"), JSON.stringify({ enabled: true }));
-    await writeFile(join(root, ".env"), [
-      "AUTOFICATIONS_USERNAME=fixture-user",
-      "AUTOFICATIONS_API_KEY=fixture-key",
-      "DISCORD_NOTIFICATIONS_ENABLED=true",
-      "DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/123/fixture-token",
-    ].join("\n"));
-    const migrated = await loadUnifiedSettings(root);
-    expect(migrated.runtime).toEqual({ concurrentBrowsers: 3, caseLimit: null, attemptIntervalSeconds: 17 });
-    expect(migrated.network).toEqual({ mode: "proxy-only", proxyType: "socks5", routeCooldownSeconds: 600 });
-    expect(migrated.profiles).toEqual({ enabled: false, maxProfiles: 40 });
-    expect(migrated.autoVerification).toEqual({ username: "fixture-user", apiKey: "fixture-key" });
-    expect(migrated.debug).toBe(true);
-    expect(await readFile(join(root, ".env"), "utf8")).toContain("fixture-key");
-    await writeUnifiedSettings(root, { ...migrated, debug: false });
-    await writeFile(join(root, "debug.local.json"), JSON.stringify({ enabled: true }));
-    expect((await loadUnifiedSettings(root)).debug).toBe(false);
-  });
 
-  it("does not accidentally enable a legacy Discord webhook that was disabled", async () => {
-    const root = await workspace();
-    await writeFile(join(root, ".env"), [
-      "DISCORD_NOTIFICATIONS_ENABLED=false",
-      "DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/123/fixture-token",
-    ].join("\n"));
-    expect((await loadUnifiedSettings(root)).discordWebhook).toBe("");
+    const settings = await loadUnifiedSettings(root);
+    expect(settings.schemaVersion).toBe(2);
+    expect(settings.runtime).toEqual({
+      concurrentBrowsers: 1,
+      caseLimit: null,
+      attemptIntervalSeconds: 15,
+    });
+    expect(settings.network).toEqual({ mode: "direct-then-proxy", routeCooldownSeconds: 300 });
+    expect(settings.profiles).toEqual({ maxProfiles: 15, protectedIds: ["k1578wth"] });
+    expect(settings.debug).toBe(true);
   });
 });

@@ -1,19 +1,16 @@
 import {
   formatLiveNetworkMode,
-  formatLiveProxyType,
   parseLiveNetworkMode,
-  parseLiveProxyType,
   type LiveNetworkMode,
-  type LiveProxyType,
 } from "./live-network-route.js";
 
 export interface LiveNetworkSettings {
   readonly networkMode: LiveNetworkMode;
-  readonly proxyType: LiveProxyType;
   readonly proxyFile: string | null;
   readonly threads: number;
   readonly routeCooldownSeconds: number;
   readonly cycleDelaySeconds: number;
+  /** Transitional fields consumed by the pre-AdsPower browser API. */
   readonly persistentProfiles: boolean;
   readonly maxPersistentProfiles: number;
   readonly onExitIpChange: "switch-profile" | "stop";
@@ -21,27 +18,22 @@ export interface LiveNetworkSettings {
 
 export const DEFAULT_LIVE_NETWORK_SETTINGS: LiveNetworkSettings = Object.freeze({
   networkMode: "DIRECT_ONLY",
-  proxyType: "HTTP",
   proxyFile: "proxies.local.txt",
   threads: 1,
   routeCooldownSeconds: 300,
   cycleDelaySeconds: 300,
   persistentProfiles: true,
-  maxPersistentProfiles: 25,
+  maxPersistentProfiles: 15,
   onExitIpChange: "switch-profile",
 });
 
 const ALLOWED_KEYS = new Set([
   "_说明",
   "networkMode",
-  "proxyType",
   "proxyFile",
   "threads",
   "routeCooldownSeconds",
   "cycleDelaySeconds",
-  "persistentProfiles",
-  "maxPersistentProfiles",
-  "onExitIpChange",
 ]);
 
 export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
@@ -63,11 +55,6 @@ export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
   const proxyFile = record.proxyFile === undefined
     ? DEFAULT_LIVE_NETWORK_SETTINGS.proxyFile
     : parseProxyFile(record.proxyFile);
-  const proxyType = record.proxyType === undefined
-    ? DEFAULT_LIVE_NETWORK_SETTINGS.proxyType
-    : typeof record.proxyType === "string"
-      ? parseProxyType(record.proxyType)
-      : invalidConfig();
   const threads = parseIntegerSetting(
     record.threads,
     DEFAULT_LIVE_NETWORK_SETTINGS.threads,
@@ -86,31 +73,17 @@ export function parseLiveNetworkSettings(value: unknown): LiveNetworkSettings {
     1,
     86_400,
   );
-  const persistentProfiles = parseBooleanSetting(
-    record.persistentProfiles,
-    DEFAULT_LIVE_NETWORK_SETTINGS.persistentProfiles,
-  );
-  const maxPersistentProfiles = parseIntegerSetting(
-    record.maxPersistentProfiles,
-    DEFAULT_LIVE_NETWORK_SETTINGS.maxPersistentProfiles,
-    1,
-    1_000,
-  );
-  const onExitIpChange = parseOnExitIpChange(
-    record.onExitIpChange,
-    DEFAULT_LIVE_NETWORK_SETTINGS.onExitIpChange,
-  );
+  // The parser is retained for callers that still read an old live-network
+  // file, but the removed proxy/profile switches are deliberately not
+  // accepted or emitted. The transitional fields remain type-only for the
+  // pre-AdsPower browser API until that API is replaced.
   return Object.freeze({
     networkMode,
-    proxyType,
     proxyFile,
     threads,
     routeCooldownSeconds,
     cycleDelaySeconds,
-    persistentProfiles,
-    maxPersistentProfiles,
-    onExitIpChange,
-  });
+  }) as LiveNetworkSettings;
 }
 
 export function serializeLiveNetworkSettings(
@@ -119,23 +92,11 @@ export function serializeLiveNetworkSettings(
   return {
     _说明: "threads 控制同时运行的浏览器数量；routeCooldownSeconds 是单个 Route 冷却时间；cycleDelaySeconds 是切换到下一个 Route 前的等待时间；代理每行一个写在 proxies.local.txt。",
     networkMode: formatLiveNetworkMode(settings.networkMode),
-    proxyType: formatLiveProxyType(settings.proxyType),
     proxyFile: settings.proxyFile,
     threads: settings.threads,
     routeCooldownSeconds: settings.routeCooldownSeconds,
     cycleDelaySeconds: settings.cycleDelaySeconds,
-    persistentProfiles: settings.persistentProfiles,
-    maxPersistentProfiles: settings.maxPersistentProfiles,
-    onExitIpChange: settings.onExitIpChange,
   };
-}
-
-function parseProxyType(value: string): LiveProxyType {
-  try {
-    return parseLiveProxyType(value);
-  } catch {
-    throw new Error("INVALID_NETWORK_CONFIG");
-  }
 }
 
 function parseIntegerSetting(
@@ -151,21 +112,6 @@ function parseIntegerSetting(
     selected < minimum ||
     selected > maximum
   ) invalidConfig();
-  return selected;
-}
-
-function parseBooleanSetting(value: unknown, fallback: boolean): boolean {
-  const selected = value === undefined ? fallback : value;
-  if (typeof selected !== "boolean") invalidConfig();
-  return selected;
-}
-
-function parseOnExitIpChange(
-  value: unknown,
-  fallback: LiveNetworkSettings["onExitIpChange"],
-): LiveNetworkSettings["onExitIpChange"] {
-  const selected = value === undefined ? fallback : value;
-  if (selected !== "switch-profile" && selected !== "stop") invalidConfig();
   return selected;
 }
 

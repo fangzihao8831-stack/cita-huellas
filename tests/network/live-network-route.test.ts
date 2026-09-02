@@ -12,18 +12,32 @@ import {
 } from "../../src/network/index.js";
 
 describe("live network route pool", () => {
-  it("orders direct first and then each proxy without serializing credentials", () => {
+  it("keeps each URL's original protocol, endpoint, and credentials on the route", () => {
     const routes = createLiveNetworkRoutes([
-      "user-one:pass-one@127.0.0.1:8001",
-      "http://user-two:pass-two@127.0.0.2:8002/",
-    ]);
+      "socks5://user-one:pass-one@127.0.0.1:8001",
+      "https://user-two:p%40ss-two@127.0.0.2:8002/",
+    ], { includeDirect: false });
+
     expect(routes.map(({ id, kind }) => ({ id, kind }))).toEqual([
-      { id: "DIRECT", kind: "DIRECT" },
       { id: "PROXY_1", kind: "PROXY" },
       { id: "PROXY_2", kind: "PROXY" },
     ]);
+    expect(routes[0]?.proxy).toEqual({
+      protocol: "socks5",
+      host: "127.0.0.1",
+      port: 8001,
+      username: "user-one",
+      password: "pass-one",
+    });
+    expect(routes[1]?.originalProxy).toEqual({
+      protocol: "https",
+      host: "127.0.0.2",
+      port: 8002,
+      username: "user-two",
+      password: "p@ss-two",
+    });
     expect(JSON.stringify(routes)).not.toContain("pass-one");
-    expect(JSON.stringify(routes)).not.toContain("127.0.0.1");
+    expect(JSON.stringify(routes)).not.toContain("p%40ss-two");
   });
 
   it("forces direct traffic and removes inherited proxy variables", () => {
@@ -39,13 +53,21 @@ describe("live network route pool", () => {
     expect(environment.HTTPS_PROXY).toBeUndefined();
     expect(environment.CITA_PROXY_URL).toBeUndefined();
     expect(environment.CITA_REQUIRE_PROXY).toBeUndefined();
+    expect(direct!.proxy).toBeUndefined();
   });
 
-  it("makes every proxy route fail closed with matching curl and Chrome settings", () => {
+  it("makes every proxy route carry the original URL while retaining prepared transport environment wiring", () => {
     const [, proxy] = createLiveNetworkRoutes([
-      "fixture-user:fixture-pass@127.0.0.1:8080",
+      "http://fixture-user:fixture-pass@127.0.0.1:8080",
     ]);
     const environment = proxy!.environment({ CITA_FORCE_DIRECT: "1" });
+    expect(proxy!.proxy).toEqual({
+      protocol: "http",
+      host: "127.0.0.1",
+      port: 8080,
+      username: "fixture-user",
+      password: "fixture-pass",
+    });
     expect(environment.CITA_FORCE_DIRECT).toBeUndefined();
     expect(environment.CITA_REQUIRE_PROXY).toBe("1");
     expect(environment.CITA_PROXY_URL).toBe(
@@ -55,39 +77,45 @@ describe("live network route pool", () => {
     expect(environment.NO_PROXY).toBe("");
   });
 
-  it("uses the configured SOCKS5 type for scheme-free proxy entries", () => {
-    const [proxy] = createLiveNetworkRoutes([
-      "fixture-user:fixture-pass@127.0.0.1:1080",
-    ], { includeDirect: false, proxyType: "SOCKS5" });
-    const environment = proxy!.environment({});
-    expect(environment.CITA_PROXY_URL).toBe(
-      "socks5://fixture-user:fixture-pass@127.0.0.1:1080",
-    );
-    expect(environment.CITA_REQUIRE_PROXY).toBe("1");
+  it("parses every proxy protocol from its own URL and rejects scheme-free entries", () => {
+    const routes = createLiveNetworkRoutes([
+      "http://127.0.0.1:8080",
+      "https://127.0.0.2:8443",
+      "socks5://127.0.0.3:1080",
+    ], { includeDirect: false });
+
+    expect(routes.map((route) => route.proxy?.protocol)).toEqual([
+      "http",
+      "https",
+      "socks5",
+    ]);
     expect(() => createLiveNetworkRoutes([
-      "fixture-user:fixture-pass@localhost",
-    ], { includeDirect: false, proxyType: "SOCKS5" }))
-      .toThrow("INVALID_PROXY_CONFIGURATION");
+      "fixture-user:fixture-pass@127.0.0.1:1080",
+    ], { includeDirect: false })).toThrow("INVALID_PROXY_CONFIGURATION");
   });
 
   it("supports proxy-only mode and rejects malformed or duplicate pools", () => {
     expect(createLiveNetworkRoutes([
-      "user:pass@127.0.0.1:8080",
+      "http://user:pass@127.0.0.1:8080",
     ], { includeDirect: false }).map(({ id }) => id)).toEqual(["PROXY_1"]);
     expect(() => createLiveNetworkRoutes([], { includeDirect: false }))
       .toThrow("LIVE_NETWORK_ROUTE_REQUIRED");
     expect(() => createLiveNetworkRoutes(["http://127.0.0.1/path"]))
       .toThrow("INVALID_PROXY_CONFIGURATION");
+    expect(() => createLiveNetworkRoutes(["http://127.0.0.1:8080"]))
+      .not.toThrow();
     expect(() => createLiveNetworkRoutes([
-      "user:pass@127.0.0.1:8080",
+      "http://user:pass@127.0.0.1:8080",
       "http://user:pass@127.0.0.1:8080/",
     ])).toThrow("DUPLICATE_PROXY_CONFIGURATION");
+    expect(() => createLiveNetworkRoutes(["http://user@127.0.0.1:8080"]))
+      .toThrow("INVALID_PROXY_CONFIGURATION");
   });
 
   it("accepts at least 1,000 proxies without a user-configurable pool limit", () => {
     const proxies = Array.from(
       { length: 1_000 },
-      (_, index) => `user:pass@proxy-${index + 1}.test:8080`,
+      (_, index) => `http://proxy-${index + 1}.test:8080`,
     );
 
     const routes = createLiveNetworkRoutes(proxies, { includeDirect: false });
@@ -102,7 +130,7 @@ describe("live network route pool", () => {
   it("retains a broad internal safety budget for accidental enormous pools", () => {
     const proxies = Array.from(
       { length: 10_001 },
-      (_, index) => `proxy-${index + 1}.test:8080`,
+      (_, index) => `http://proxy-${index + 1}.test:8080`,
     );
 
     expect(() => createLiveNetworkRoutes(proxies, { includeDirect: false }))
