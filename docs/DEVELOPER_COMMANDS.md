@@ -1,6 +1,6 @@
 # 开发和维护说明
 
-> 安全规则：同一申请人只能保留一个有效预约。切换省份不代表允许再次预约。程序必须先查询官网；发现已有预约后应记录并停止，不得进入最终提交。官网拒绝重复预约只是额外保护，不能作为程序的主要防线。
+> 安全规则：同一申请人的预约按官网返回的预约号分别保留。普通申请人，或已经得到理想日期的连续申请人，必须停止继续预约；只有 `condition_continuos: true` 且已确认日期在理想窗口外时，才可在当前预约 PDF 已验证保存后继续。任何已有预约都不得自动取消或被覆盖。程序必须先查询官网；发现已有预约后按上述规则记录并停止或继续，不能跳过查询进入最终提交。官网拒绝重复预约只是额外保护，不能作为程序的主要防线。
 
 ## 普通用户入口
 
@@ -51,11 +51,11 @@ npm start
 5. 为每次尝试占用一条直连或代理路线，尝试结束后释放、冷却或禁用。
 6. 启动 Playwright 下载的 Chromium：关闭持久档案时每次创建全新 BrowserContext；开启时使用已验证真实出口 IP 对应、串行锁定的档案。
 7. 进入公开网站并先查询已有预约。
-8. 选择省份、手续、Oficina 和最早符合条件的时间。
+8. 按四级 `preferenceTier` 排序，选择省份、手续、Oficina 和最高优先级时段；理想日期不因时间非理想而被过滤。
 9. 自动识别并填写验证码。
 10. 在确认页核对摘要，当前尝试最多点击一次最终提交。
-11. 网页明确确认后，先把该申请人的同一条 Discord 状态消息改为成功，再取得并验证 PDF，通过 PATCH 把 PDF 附加到原消息。
-12. 将已确认申请人的 `enabled` 原子改为 `false`，避免再次预约。
+11. 网页明确确认后，先按 locator 持久化确认事实，再取得并验证该 locator 的 PDF；每个 locator 有独立的 Discord 确认和 PDF 交付状态。
+12. 非连续申请人或理想日期确认会把申请人的 `enabled` 原子改为 `false`；连续申请人得到窗口外确认时保持启用，但只有 PDF 已验证并持久化后才会排入下一次 `CREATE_NEW`。
 
 每个已识别的可交互页面最多等待 **15 秒**，并且仍受整次 attempt 的总 deadline 限制；继续前需要控件可见、可用，文本/下拉输入还必须可编辑。Normal 自动运行中，超时会记录具体页面的 `*_CONTROLS_TIMEOUT`、关闭浏览器并把该路线按失败处理，随后轮换下一条路线。只有明确的 `CITA_RUN_UNTIL` 手动检查点（或显式 keep-browser 设置）才保留浏览器供人工查看。
 
@@ -129,9 +129,15 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 - 网站超时；
 - 当前页面无法安全识别。
 
-网站发现已有预约或本次预约得到明确确认时，都会停用申请人，避免再次提交。确认后的 PDF/Discord 处理失败不会重新启用申请人。
+网站发现已有预约或本次预约得到明确确认时，程序会按权威确认日期和
+`condition_continuos` 决定停止还是继续：理想日期和普通申请人会停用申请人；
+只有窗口外的连续申请人会继续。PDF 处理失败时保留当前确认并优先恢复该
+locator，不能直接开始新的 `CREATE_NEW`；Discord 失败可在 PDF 已保存后单独重试。
 
-当前轻量版没有 `state.sqlite` 或其他持久数据库，也没有持久化任务/路线租约、fencing token、Discord outbox 或 PDF 恢复队列。批次锁位于 `%LOCALAPPDATA%\cita-huellas-assistant\live\batch-run.lock`；队列、路线占用和冷却只在内存中。
+当前轻量版没有 `state.sqlite` 或其他持久数据库，也没有持久化任务/路线租约
+或 fencing token；批次队列、路线占用和冷却只在内存中。预约确认、每个 locator
+的 PDF/Discord 状态以及 Discord 待发送事件会写入 `%LOCALAPPDATA%` 下的 JSON，
+供重启恢复。批次锁位于 `%LOCALAPPDATA%\cita-huellas-assistant\live\batch-run.lock`。
 
 ## 申请人和 Oficina
 
@@ -172,11 +178,154 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 - 具体 Oficina 配置只接受列表中的名称；
 - 当前没有完整 Oficina 目录，名称必须以网页实际显示为准。
 
+### 连续预约配置和精确 JSON
+
+申请人可选字段的准确形状如下。字段名 `condition_continuos` 按约定保留此拼写：
+
+```json
+{
+  "condition_continuos": true,
+  "appointmentWindow": {
+    "dateFrom": "2026-09-01",
+    "dateTo": "2026-09-07",
+    "dailyTimeRanges": [
+      { "start": "09:00", "end": "13:00" }
+    ]
+  }
+}
+```
+
+`condition_continuos` 省略时在读取申请人时规范化为 `false`；只有显式的
+布尔值才有效。`appointmentWindow` 省略时表示每个有效日期和时间都是理想值。
+如果提供窗口，`dateFrom` 和 `dateTo` 必须是严格的真实 `YYYY-MM-DD` 日期，
+两端都包含，且 `dateFrom` 不能晚于 `dateTo`。`dailyTimeRanges` 可省略或为空，
+这表示理想日期接受所有有效时间；每个时间必须是严格的 24 小时制 `HH:mm`，
+`start` 可以等于 `end`，但不能晚于 `end`。任何无效值都会在打开浏览器或网络
+路线前拒绝配置。
+
+规范化后的申请偏好和 `condition_continuos` 会进入申请人 case fingerprint（申请人
+身份的稳定摘要），修改规范化后的值会产生新的逻辑 case；省略字段和显式
+`condition_continuos: false` 是同一个默认值。`enabled` 不进入 fingerprint。现有
+不带这些字段的申请人保持普通的一次确认后停止行为。
+
+以下例子使用同一个 `2026-09-01` 至 `2026-09-07` 窗口和
+`09:00` 至 `13:00` 的偏好时间：
+
+| 配置或官网确认 | 行为 |
+|---|---|
+| `condition_continuos: false`（或省略），官网确认 `2026-09-08` | 保存这次确认，`continueAfterConfirmation` 为 `false`，原子停用申请人。 |
+| `condition_continuos: true`，官网确认 `2026-09-08` | 保存一个窗口外预约；申请人保持启用，当前 locator 的 PDF 验证并持久化后才排入下一次 `CREATE_NEW`。 |
+| `condition_continuos: true`，官网确认 `2026-09-02 14:00` | 日期理想、时间非理想，分类为 `IDEAL_DATE_OTHER_TIME`；仍接受该时段，但停止继续预约并停用申请人。 |
+| `condition_continuos: true` 且省略 `appointmentWindow` | 所有有效确认日期都理想，第一次确认后停止并停用申请人。 |
+
+继续/停止只使用官网确认页解析出的权威日期（同时要求有效时间）。如果日期或
+时间缺失、格式不合法，返回 `ACTION_REQUIRED`，不能授权继续；预选时段与官网
+确认不一致时，以官网日期为准并记录诊断。
+
+### 四级时段排序
+
+普通时段列表和 Barcelona 的 HUECO 日历都调用同一套排序：先按偏好级别，再按
+日期、时间的最早顺序；完全相同的时间保留页面原顺序。无法严格解析的日期或
+时间不会被选中。
+
+| 顺序 | `preferenceTier` | 含义 |
+|---:|---|---|
+| 1 | `IDEAL_DATE_IDEAL_TIME` | 日期在含首尾的理想窗口内，时间在偏好范围内。 |
+| 2 | `IDEAL_DATE_OTHER_TIME` | 日期在理想窗口内，时间不在偏好范围内。 |
+| 3 | `OUTSIDE_DATE_IDEAL_TIME` | 日期在窗口外，时间在偏好范围内。 |
+| 4 | `OUTSIDE_DATE_OTHER_TIME` | 日期和时间都不在偏好范围内。 |
+
+时间偏好不是硬过滤器：理想日期即使只有非理想时间也可以接受。Barcelona
+日历会先扫描窗口内所有日期，再在没有理想日期时考虑窗口外候选；验证码刷新
+后必须恢复相同的日期、时间和 HUECO。
+
 ## 最终提交
 
 最终按钮由一次性内存 dispatcher 控制，一个 attempt 只能领取一次点击资格。网页返回确认页时解析预约号；结果不明确时返回 `UNKNOWN_COMMIT_RESULT`，不能在同一个 attempt 再次点击。
 
-当前轻量版没有跨进程提交数据库。重启后依靠网页的“查询已有预约”步骤防止重复；因此不能跳过已有预约查询，也不能在无法识别的页面猜测操作。
+当前轻量版没有跨进程提交数据库。重启后依靠网页的“查询已有预约”步骤和本地
+locator 历史防止重复；因此不能跳过已有预约查询，也不能在无法识别的页面猜测
+操作。任何确认结果不明确的 attempt 都先保留 `RESULT_UNKNOWN`，完成权威查询前
+不得创建新的预约。
+
+## 多预约历史和重启顺序
+
+预约状态文件的持久化核心形状是 schema v2。兼容访问器（顶层的旧
+`appointment`、`pdf`、`discord`）只供旧调用方读取，写入磁盘时不会把它们作为
+第二份事实保存：
+
+```json
+{
+  "schemaVersion": 2,
+  "applicantId": "client-001",
+  "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "latestAttempt": {
+    "outcome": "CONFIRMED",
+    "reason": null,
+    "province": "Soria",
+    "route": "DIRECT",
+    "updatedAt": "2026-09-02T12:00:00.000Z"
+  },
+  "appointments": [
+    {
+      "confirmation": {
+        "locator": "LOC-001",
+        "date": "2026-09-02",
+        "time": "10:00",
+        "office": "OFICINA SORIA",
+        "procedure": "toma_huellas",
+        "province": "Soria",
+        "confirmedAt": "2026-09-02T12:00:00.000Z",
+        "documentNumber": "<document-number>"
+      },
+      "pdf": {
+        "status": "SAVED",
+        "evidence": {
+          "uri": "file:///C:/cita/output/pdf/LOC-001.pdf",
+          "sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "byteLength": 12345
+        },
+        "failureReason": null,
+        "updatedAt": "2026-09-02T12:01:00.000Z"
+      },
+      "discord": {
+        "status": "SENT",
+        "failureReason": null,
+        "updatedAt": "2026-09-02T12:01:00.000Z"
+      }
+    }
+  ],
+  "updatedAt": "2026-09-02T12:01:00.000Z"
+}
+```
+
+`appointments` 按确认顺序保存；`confirmation.locator` 是不可变键。不同 locator
+会追加，不会覆盖旧确认；重复同一 locator 只补齐幂等的 PDF/Discord 事实；同一
+locator 的日期、时间、办公室、手续、省份、确认时间或申请人身份发生矛盾时失败
+关闭。schema-v1 读取时无损迁移为一个历史条目，不会偷偷改写旧文件。
+
+每个历史条目都独立拥有 `confirmation`、`pdf` 和 `discord`。`pdf.status` 为
+`PENDING`、`SAVED` 或 `FAILED`；只有 `SAVED` 才有 `evidence`（`file:` URI、哈希和
+字节数），失败时必须有 `failureReason`。`discord.status` 为 `PENDING`、`SENT`
+或 `FAILED`。确认记录中的 `documentNumber` 只用于本地恢复，不能进入 Discord
+内容。
+
+每次重新启动批次时，`buildRestartSafeBatchWork()` 按以下优先级构造工作：
+
+1. 先恢复最早一个 PDF 不是 `SAVED` 的确认（包括 `PENDING` 和 `FAILED`）；PDF
+   恢复工作不受 `runtime.caseLimit` 限制。
+2. 再处理 `RESULT_UNKNOWN`，必须重新查询官网并得到明确空结果或已有预约，才能
+   清除未知状态。
+3. 若历史中任何确认日期在理想窗口内，申请人是终止状态；停用的申请人跳过，
+   仍启用的异常状态只做已有预约恢复，绝不创建新的预约。
+4. 只有仍启用、`condition_continuos: true` 且所有已确认日期都在窗口外的申请人
+   才进入新的 `CREATE_NEW`。
+5. 没有历史的启用申请人进入 `CREATE_NEW`；停用且没有待恢复事实的申请人跳过。
+
+因此，窗口外的连续确认必须先完成当前 locator 的 PDF 验证和持久化，才能开始
+下一次预约；PDF 失败时只做当前 locator 的恢复，不会打开新的 create-new。Discord
+附加失败会保留失败状态并重试，但不覆盖该 locator 或其他预约的消息/PDF。`caseLimit`
+只限制新的 `CREATE_NEW`，不能阻止安全恢复。
 
 ## PDF 和 Discord
 
@@ -190,11 +339,12 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 6. 保存到 `output/pdf`；
 7. 启用 Discord 时发送姓名、预约号和经过验证的 PDF。
 
-程序不会使用截图代替 PDF。
+程序不会使用截图代替 PDF。每个 locator 的文件名和状态都独立保存，后一份 PDF
+不会覆盖较早预约的文件。
 
 已验证 PDF 无论 Normal 还是 Debug 都保存，并且不属于诊断清理对象。Debug 总开关只统一控制 HAR、Timeline、页面截图、Console/PageError 与验证码样本。
 
-Discord 运行时只使用统一设置中的 `discordWebhook`；留空即禁用。旧 `.env` 的 `DISCORD_WEBHOOK_URL` 仅在首次创建 `settings.local.json` 时迁移一次，之后修改 `.env` 不会覆盖统一设置；旧的 `DISCORD_LIVE_WEBHOOK_URL` / `DISCORD_BOOKED_WEBHOOK_URL` 不作为回退。每个申请人固定一条消息，运行状态、发现时段和网站确认都 PATCH 原消息；PDF 生成后以 multipart PATCH 附加到同一条消息。PDF 附加任务会持久保存并在重启后重试；失败时状态卡不会误报“PDF 已附加”。
+Discord 运行时只使用统一设置中的 `discordWebhook`；留空即禁用。旧 `.env` 的 `DISCORD_WEBHOOK_URL` 仅在首次创建 `settings.local.json` 时迁移一次，之后修改 `.env` 不会覆盖统一设置；旧的 `DISCORD_LIVE_WEBHOOK_URL` / `DISCORD_BOOKED_WEBHOOK_URL` 不作为回退。每个申请人保留一张运行状态卡；每个 appointment locator 另有独立的确认/PDF 交付状态和幂等键，确认后更新该 locator 的消息，PDF 生成后以 multipart PATCH 附加到同一 locator 的消息。不同 locator 不会互相去重或替换。PDF 附加任务会持久保存并在重启后重试；失败时状态卡不会误报“PDF 已附加”。
 
 ## 取消预约
 
@@ -207,7 +357,9 @@ Discord 运行时只使用统一设置中的 `discordWebhook`；留空即禁用�
 
 取消脚本不读取数据库或历史确认记录，也不写本地取消状态。它只使用预约号、申请人资料及该申请人的第一个目标省份/手续。`enabled: false` 的申请人仍可取消。
 
-网页结果不明确时不会报告成功。正式预约不会自动取消；真实测试创建预约后，测试人员必须明确运行取消功能清理。
+网页结果不明确时不会报告成功。正式预约不会自动取消；连续预约发现窗口外
+时段时也不会取消旧预约，只会在 PDF 恢复完成后寻找下一预约。真实测试创建预约
+后，测试人员必须明确运行取消功能清理。
 
 当前取消脚本只运行一次连接，不会像批次预约那样在多条路线之间自动轮换。
 

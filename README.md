@@ -15,6 +15,9 @@ A Windows-first TypeScript and Playwright application for running Spanish finger
 - Capture and recognize CAPTCHAs with a local Python model
 - Stop at selectable checkpoints, including immediately before final submission
 - Detect existing appointments before creating another one
+- Rank slots by an applicant's ideal date window and optional daily time ranges
+- Continue an enabled applicant only after a saved non-ideal appointment
+- Preserve every appointment, PDF, and locator-scoped Discord delivery record
 - Verify and save appointment receipts as PDF
 - Send optional Discord notifications after confirmation
 - Use SMS verification for supported Barcelona workflows
@@ -79,7 +82,8 @@ Create `applicant.local.json`:
       "phone": "<phone>",
       "nationality": "China",
       "province": "Soria",
-      "procedure": "toma_huellas"
+      "procedure": "toma_huellas",
+      "condition_continuos": false
     }
   ]
 }
@@ -103,6 +107,68 @@ When `targets` is omitted, the application uses `province` and accepts any offic
 ```
 
 Targets for one applicant are attempted sequentially. An empty `offices` array or `ANY` accepts any office in the province.
+
+### Appointment preferences
+
+The optional preference fields use this exact JSON shape (the spelling
+`condition_continuos` is part of the configuration contract):
+
+```json
+{
+  "condition_continuos": true,
+  "appointmentWindow": {
+    "dateFrom": "2026-09-01",
+    "dateTo": "2026-09-07",
+    "dailyTimeRanges": [
+      { "start": "09:00", "end": "13:00" }
+    ]
+  }
+}
+```
+
+`condition_continuos` defaults to `false` when omitted. `dateFrom` and
+`dateTo` are strict, real `YYYY-MM-DD` calendar dates, and both endpoints are
+included. Each time is strict 24-hour `HH:mm`; a range may have equal start and
+end, but cannot run backwards. An omitted or empty `dailyTimeRanges` accepts
+every valid time on an ideal date. Omitting `appointmentWindow` makes every
+valid date and time ideal. Invalid preferences stop configuration loading
+before a browser or network route is opened.
+
+The normalized preference values are included in the applicant case fingerprint,
+so changing a preference starts a new logical case (adding an explicit `false`
+when the field was omitted is the same normalized default). `enabled` is
+deliberately not part of that fingerprint.
+
+Examples of the resulting continuation decision:
+
+| Configuration and authoritative confirmation | Result |
+| --- | --- |
+| `condition_continuos: false`, confirmation `2026-09-08` outside a `2026-09-01`–`2026-09-07` window | Save the confirmed appointment, set `continueAfterConfirmation: false`, and disable the applicant. |
+| `condition_continuos: true`, confirmation `2026-09-08` outside that window | Save the appointment, keep the applicant enabled, and queue another create-new attempt only after this locator's verified PDF is persisted. |
+| `condition_continuos: true`, confirmation `2026-09-02 14:00` with a `09:00`–`13:00` range | Accept it as `IDEAL_DATE_OTHER_TIME`; an ideal date stops continuation even when the time is not preferred. |
+| `condition_continuos: true` with no `appointmentWindow` | Every valid confirmation is ideal, so the applicant is disabled after the first confirmation. |
+
+The decision uses the date and time parsed from the authoritative website
+confirmation. A missing or malformed confirmation date/time requires action and
+cannot authorize continuation.
+
+### Slot ranking
+
+All slot surfaces use the same four-level ranking. The earliest date and time
+wins within a level; equal timestamps retain the source order. Invalid or
+unparseable candidates are ignored.
+
+| Priority | Tier | Meaning |
+| ---: | --- | --- |
+| 1 | `IDEAL_DATE_IDEAL_TIME` | Date is inside the inclusive window and time is inside a preferred range. |
+| 2 | `IDEAL_DATE_OTHER_TIME` | Date is inside the window, but time is outside preferred ranges. |
+| 3 | `OUTSIDE_DATE_IDEAL_TIME` | Date is outside the window, but time is preferred. |
+| 4 | `OUTSIDE_DATE_OTHER_TIME` | Date and time are both outside the preferences. |
+
+An ideal date is never rejected only because its time is outside a preferred
+range. Ordinary slot lists and Barcelona HUECO use this policy; the Barcelona
+calendar scans the configured ideal dates before considering an outside-date
+fallback, and CAPTCHA refresh restores the selected date, time, and slot.
 
 ### Network and proxies
 
@@ -174,13 +240,18 @@ For every enabled applicant, the application:
 1. Assigns a direct or proxy route.
 2. Starts a fresh context, or when persistent profiles are enabled, the serially locked profile for the verified egress IP.
 3. Checks for an existing appointment.
-4. Selects the configured province, procedure, office, and earliest matching time.
+4. Selects the configured province, procedure, office, and highest-ranked available slot using the four preference tiers above.
 5. Captures, recognizes, and fills the CAPTCHA.
 6. Verifies applicant details on the confirmation page.
 7. Submits at most once when the full-flow option is selected.
-8. Retrieves and validates the receipt PDF.
-9. Updates the applicant's single optional Discord status message and attaches the verified PDF to that same message.
-10. Atomically changes the confirmed applicant to `enabled: false`.
+8. Persists the authoritative confirmation under its immutable appointment locator and classifies whether its date is ideal.
+9. Retrieves and validates a receipt PDF for that locator before any continuous follow-up attempt.
+10. Updates the applicant status and the locator-scoped Discord delivery record, attaching that appointment's verified PDF without replacing an earlier appointment's message or file.
+11. Disables the applicant for a non-continuous or ideal-date confirmation. A continuous outside-window confirmation keeps the applicant enabled and queues another create-new attempt only after the PDF is saved.
+
+An existing appointment is classified with the same ideal-date rule: an ideal
+date is terminal, while only an outside-window appointment for an enabled
+`condition_continuos: true` applicant can permit another create-new attempt.
 
 Verified PDFs are written to:
 
@@ -188,7 +259,31 @@ Verified PDFs are written to:
 output/pdf/
 ```
 
-If PDF export or notification fails after the website confirms the appointment, the applicant remains disabled to prevent a duplicate submission. Check the website, `output/pdf`, and Discord manually before re-enabling that applicant.
+If PDF export fails after the website confirms the appointment, the confirmed
+history entry is retained and a continuous outside-window applicant is kept in
+recovery for that locator. It cannot start a new create-new attempt until its
+PDF is verified and persisted; a terminal applicant remains disabled. A Discord
+failure after the PDF is saved can retry independently and does not replace the
+appointment or block the PDF gate. Check the website, `output/pdf`, and Discord
+manually before changing an applicant's configuration.
+
+Appointments are stored as an ordered, locator-keyed history. A second locator
+appends a new entry; repeating a locator is idempotent; contradictory immutable
+facts fail closed. Earlier confirmations, PDF files, and Discord delivery state
+are never overwritten.
+
+### Restart and recovery order
+
+On restart, the application reads the local schema-v2 appointment history before
+building new work. It first recovers the earliest appointment whose PDF status is
+`PENDING` or `FAILED`, then reconciles any `RESULT_UNKNOWN` submission with the
+website. These recovery steps are not limited by `runtime.caseLimit`.
+
+After recovery, any ideal-date history is terminal. An enabled applicant enters
+`CREATE_NEW` only when `condition_continuos` is `true` and every saved confirmed
+date is outside the ideal window; a disabled applicant is skipped. A pending or
+failed PDF always blocks that new attempt, and a later ideal-date confirmation
+stops the continuous sequence.
 
 Verified PDFs are business records, not Debug artifacts: they are saved with Debug off and are not removed by diagnostic cleanup. The single Debug switch controls HAR, Timeline, screenshots, browser errors, and CAPTCHA samples together.
 
@@ -200,7 +295,10 @@ Run `npm start`, choose **Cancel appointment**, then provide:
 2. The applicant ID when more than one applicant is configured
 3. The exact confirmation phrase shown by the application
 
-Cancellation is never triggered automatically after a successful booking. The application reports success only after the website explicitly confirms the cancellation.
+Cancellation is never triggered automatically after a successful booking or
+when a continuous applicant continues looking for an ideal date. The
+application reports success only after the website explicitly confirms the
+cancellation. Continuing never cancels or overwrites an older appointment.
 
 ## Privacy and repository safety
 
@@ -264,7 +362,7 @@ npm run build:lite
 npm run package:lite
 ```
 
-`npm run test:e2e` runs against local fixtures. It does not prove that the current real website flow works. Changes to website navigation, CAPTCHA handling, final submission, cancellation, or receipt capture must also be checked against the live site and stopped before any irreversible action unless a real submission was explicitly intended.
+`npm run test:e2e` runs against local fixtures. It does not prove that the current real website flow works. Changes to website navigation, CAPTCHA handling, final submission, cancellation, or receipt capture must also be checked against the live site and stopped before any irreversible action unless a real submission was explicitly intended. A live verification for this feature must stop at a reversible checkpoint; do not create an appointment unless the user separately authorizes it.
 
 ## Lightweight Windows package
 
