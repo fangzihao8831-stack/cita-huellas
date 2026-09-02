@@ -46,4 +46,50 @@ describe("cancellation CLI runtime ownership", () => {
 
     expect(events).toEqual(["cancellation", "runtime.close"]);
   });
+
+  it("collects controlled diagnostics before closing a failed cancellation runtime", async () => {
+    const events: string[] = [];
+    const runtime = {
+      session: { page: vi.fn(async () => ({}) as never) },
+      close: vi.fn(async () => { events.push("runtime.close"); }),
+    };
+
+    await expect(runCancellationWithRuntime(
+      (async () => ({ session: runtime.session, runtime })) as never,
+      (async () => {
+        events.push("cancellation");
+        throw new Error("BUSINESS_FAILED");
+      }) as never,
+      (async () => { events.push("retain-pending"); }) as never,
+      (async (session: unknown) => {
+        expect(session).toBe(runtime.session);
+        events.push("diagnostics");
+      }) as never,
+    )).rejects.toThrow("BUSINESS_FAILED");
+
+    expect(events).toEqual(["cancellation", "diagnostics", "runtime.close"]);
+  });
+
+  it("does not replace a business failure when controlled diagnostics fail", async () => {
+    const events: string[] = [];
+    const runtime = {
+      session: { page: vi.fn(async () => ({}) as never) },
+      close: vi.fn(async () => { events.push("runtime.close"); }),
+    };
+
+    await expect(runCancellationWithRuntime(
+      (async () => ({ session: runtime.session, runtime })) as never,
+      (async () => {
+        events.push("cancellation");
+        throw new Error("BUSINESS_FAILED");
+      }) as never,
+      (async () => { events.push("retain-pending"); }) as never,
+      (async () => {
+        events.push("diagnostics");
+        throw new Error("DIAGNOSTICS_FAILED");
+      }) as never,
+    )).rejects.toThrow("BUSINESS_FAILED");
+
+    expect(events).toEqual(["cancellation", "diagnostics", "runtime.close"]);
+  });
 });

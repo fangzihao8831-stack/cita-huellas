@@ -57,6 +57,7 @@ export async function runCancellationWithRuntime<Result>(
   retainPending: (
     runtime: CancellationRuntimeHandle["runtime"],
   ) => Promise<void> = (runtime) => latestLiveBrowserRetention.adoptPending(runtime),
+  collectDiagnostics?: (session: RunBoundBrowserContext) => Promise<void>,
 ): Promise<Result> {
   let opened: CancellationRuntimeHandle | null = null;
   let result!: Result;
@@ -69,6 +70,13 @@ export async function runCancellationWithRuntime<Result>(
   }
 
   if (opened !== null) {
+    if (operationError !== undefined && collectDiagnostics !== undefined) {
+      try {
+        await collectDiagnostics(opened.session);
+      } catch {
+        // Diagnostics are best effort and must not replace the business error.
+      }
+    }
     try {
       await opened.runtime.close();
     } catch (closeError) {
@@ -145,6 +153,8 @@ async function main(): Promise<number> {
   });
   let session: RunBoundBrowserContext | null = null;
   let finalCancellationClicked = false;
+  let diagnostics: unknown;
+  const diagnosticsEnabled = process.env.CANCELLATION_DIAGNOSTICS === "1";
   let exitCode = 0;
   try {
     const settings = await loadUnifiedSettings(process.cwd());
@@ -189,6 +199,16 @@ async function main(): Promise<number> {
         const preparedProof = await cancellation.prepare(cancellationInput);
         return cancellation.confirmPrepared(cancellationInput, preparedProof);
       },
+      undefined,
+      diagnosticsEnabled
+        ? async (activeSession) => {
+            diagnostics = await safeCancellationDiagnostics(
+              activeSession,
+              bookingCase,
+              appointmentLocator,
+            );
+          }
+        : undefined,
     );
     finalCancellationClicked = confirmedProof.finalCancellationClicked;
     console.log(JSON.stringify({
@@ -198,8 +218,8 @@ async function main(): Promise<number> {
     }));
   } catch (error) {
     exitCode = 1;
-    const diagnostics = process.env.CANCELLATION_DIAGNOSTICS === "1"
-      ? await safeCancellationDiagnostics(session, bookingCase, appointmentLocator)
+    const failureDiagnostics = diagnosticsEnabled
+      ? diagnostics ?? { unavailable: true }
       : undefined;
     console.log(JSON.stringify({
       schemaVersion: 1,
@@ -209,7 +229,9 @@ async function main(): Promise<number> {
         ? error.code
         : "INTERNAL_ERROR",
       finalCancellationClicked,
-      ...(diagnostics === undefined ? {} : { diagnostics }),
+      ...(failureDiagnostics === undefined
+        ? {}
+        : { diagnostics: failureDiagnostics }),
     }));
   }
   return exitCode;

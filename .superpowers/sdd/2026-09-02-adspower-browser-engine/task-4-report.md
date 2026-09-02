@@ -54,10 +54,19 @@ npx playwright test tests/e2e/cancellation-preparer.spec.ts --reporter=line
   `DEBUG_ARTIFACT_UNAVAILABLE` record containing
   `ADSPOWER_CDP_HAR_UNAVAILABLE`; the applicant-attempt call chain invokes it
   before AdsPower startup.
+- Cancellation business failures now run a controlled, best-effort diagnostics
+  callback against the still-open AdsPower session before owner cleanup. A
+  diagnostics error is ignored so it cannot replace the original business
+  failure; runtime close and pending-retention failures still follow the
+  existing cleanup/error path.
 
 The review-focused rerun passed 163 tests across cancellation, AdsPower
 runtime, live attempts, HAR diagnostics, scouting, PDF, extraction, and run
 context suites.
+
+The final cancellation-focused rerun passed all 4 runtime-ownership tests,
+including diagnostics-before-close and diagnostics-failure preservation. The
+final TypeScript check also passed.
 
 The full Vitest run completed 975/978 tests. The three failures are pre-existing Task 1 configuration assertions outside Task 4: two still assume the old menu field sequence and one still expects the old profile limit of 25 instead of the v2 limit of 15.
 
