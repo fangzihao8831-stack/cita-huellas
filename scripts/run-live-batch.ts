@@ -10,6 +10,7 @@ import {
   type ApplicantAttemptRouting,
   type RunApplicantAttemptOptions,
 } from "../src/app/applicant-attempt.js";
+import { decideRestartAppointment } from "../src/app/continuous-appointment-policy.js";
 import { createLiveBatchReporter } from "../src/app/live-batch-reporter.js";
 import { createRunUntilBatchPolicy } from "../src/app/run-until-batch-policy.js";
 import { limitStartCases } from "../src/app/start-case-limit.js";
@@ -252,71 +253,21 @@ export async function buildRestartSafeBatchWork(
       applicant.id,
       applicantFingerprint,
     );
-    const history = appointmentStatus?.appointments ?? [];
-    if (appointmentStatus !== null && history.length > 0) {
-      // PDF recovery always runs before another CREATE_NEW attempt. Select the
-      // oldest incomplete entry so a later appointment cannot hide an earlier
-      // receipt that still needs persistence.
-      const pending = history.find(({ pdf }) => pdf.status !== "SAVED");
-      if (pending !== undefined) {
-        work.push(recoveryWork(
-          applicant,
-          applicantFingerprint,
-          appointmentStatus,
-          pending.confirmation.locator,
-          false,
-        ));
-        continue;
-      }
-
-      // A result-unknown latch still requires the authoritative lookup before
-      // any new submit, even when all previously saved appointments have PDFs.
-      if (appointmentStatus.appointmentState === "RESULT_UNKNOWN") {
-        work.push({
-          id: applicant.id,
-          applicant,
-          applicantFingerprint,
-          appointmentStatus,
-          documentNumber: applicant.documentNumber,
-          routing: { mode: "RECONCILE_UNKNOWN" },
-          confirmationPending: false,
-          targetIndex: appointmentStatus.latestAttempt.province === null
-            ? 0
-            : targetIndexForProvince(applicant, appointmentStatus.latestAttempt.province),
-        });
-        continue;
-      }
-
-      const hasIdealDate = history.some(({ confirmation }) =>
-        appointmentDateIsIdeal(confirmation.date, applicant.appointmentWindow)
-      );
-      if (applicant.enabled && applicant.condition_continuos === true && !hasIdealDate) {
-        work.push({
-          id: applicant.id,
-          applicant,
-          applicantFingerprint,
-          appointmentStatus,
-          documentNumber: applicant.documentNumber,
-          routing: { mode: "CREATE_NEW" },
-          confirmationPending: false,
-          targetIndex: 0,
-        });
-        continue;
-      }
-
-      const latest = latestAppointment(appointmentStatus);
-      if (latest === null) throw new Error("CONFIRMED_APPOINTMENT_HISTORY_MISSING");
-      if (!applicant.enabled) continue;
+    const decision = decideRestartAppointment(applicant, appointmentStatus);
+    if (decision.kind === "SKIP") continue;
+    if (decision.kind === "RECOVER_EXISTING") {
+      if (appointmentStatus === null) throw new Error("DURABLE_APPOINTMENT_NOT_FOUND");
       work.push(recoveryWork(
         applicant,
         applicantFingerprint,
         appointmentStatus,
-        latest.confirmation.locator,
-        true,
+        decision.locator,
+        decision.confirmationPending,
       ));
       continue;
     }
-    if (appointmentStatus?.appointment.state === "RESULT_UNKNOWN") {
+    if (decision.kind === "RECONCILE_UNKNOWN") {
+      if (appointmentStatus === null) throw new Error("UNKNOWN_APPOINTMENT_STATUS_MISSING");
       work.push({
         id: applicant.id,
         applicant,
@@ -325,13 +276,12 @@ export async function buildRestartSafeBatchWork(
         documentNumber: applicant.documentNumber,
         routing: { mode: "RECONCILE_UNKNOWN" },
         confirmationPending: false,
-        targetIndex: appointmentStatus.latestAttempt.province === null
+        targetIndex: decision.province === null
           ? 0
-          : targetIndexForProvince(applicant, appointmentStatus.latestAttempt.province),
+          : targetIndexForProvince(applicant, decision.province),
       });
       continue;
     }
-    if (!applicant.enabled) continue;
     work.push({
       id: applicant.id,
       applicant,
@@ -403,7 +353,11 @@ function routeAfterUnknownClear(
     appointmentDateIsIdeal(confirmation.date, applicant.applicant.appointmentWindow)
   );
   if (ideal !== undefined) return recoveredRouting(ideal.confirmation);
-  if (applicant.applicant.condition_continuos === true && status.appointments.length > 0) {
+  if (
+    applicant.applicant.enabled &&
+    applicant.applicant.condition_continuos === true &&
+    status.appointments.length > 0
+  ) {
     return { mode: "CREATE_NEW" };
   }
   const latest = latestAppointment(status);
@@ -662,6 +616,7 @@ async function runOne(
     ...(applicant.applicant.condition_continuos === undefined
       ? {}
       : { condition_continuos: applicant.applicant.condition_continuos }),
+    enabled: applicant.applicant.enabled,
     ...(applicant.applicant.appointmentWindow === undefined
       ? {}
       : { appointmentWindow: applicant.applicant.appointmentWindow }),
@@ -726,6 +681,7 @@ async function runOne(
       const classification = classifyConfirmationContinuation(
         applicant.routing.confirmation,
         {
+          enabled: applicant.applicant.enabled,
           ...(applicant.applicant.condition_continuos === undefined
             ? {}
             : { condition_continuos: applicant.applicant.condition_continuos }),
@@ -741,6 +697,15 @@ async function runOne(
     }
     if (applicant.durableConfirmation.persistenceFailed) {
       throw new FatalBatchAttemptError("CONFIRMATION_STATUS_PERSIST_FAILED");
+    }
+    if (
+      normalizedAttempt.continueAfterConfirmation === true &&
+      (!applicant.applicant.enabled || applicant.applicant.condition_continuos !== true)
+    ) {
+      normalizedAttempt = {
+        ...normalizedAttempt,
+        continueAfterConfirmation: false,
+      };
     }
     if (normalizedAttempt.continueAfterConfirmation === true) {
       const hasIdealDateInHistory = applicant.durableConfirmation.appointmentStatus?.appointments
@@ -814,6 +779,7 @@ export function createDurableConfirmationHandlers(input: {
   readonly authoritativeEmptyMayCreate?: boolean;
   /** Locator whose delivery state is being recovered, when restarting. */
   readonly locator?: string;
+  readonly enabled?: boolean;
   readonly condition_continuos?: boolean;
   readonly appointmentWindow?: AppointmentWindow;
   readonly state: DurableConfirmationRuntimeState;
@@ -902,6 +868,7 @@ export function createDurableConfirmationHandlers(input: {
     },
     onWebsiteConfirmed: async (confirmation, documentNumber) => {
       const decision = classifyConfirmationContinuation(confirmation, {
+        ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
         ...(input.condition_continuos === undefined
           ? {}
           : { condition_continuos: input.condition_continuos }),

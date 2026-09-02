@@ -15,6 +15,7 @@ import {
   integrationSettingsFromUnifiedSettings,
   type DurableConfirmationRuntimeState,
 } from "../../scripts/run-live-batch.js";
+import { classifyConfirmationContinuation } from "../../src/app/applicant-attempt.js";
 import {
   AppointmentStatusStore,
   createAppointmentStatusRecord,
@@ -186,6 +187,56 @@ describe("live batch active identity wiring", () => {
 });
 
 describe("durable confirmation handlers", () => {
+  it("does not continue a disabled continuous applicant after a non-ideal confirmation", () => {
+    const decision = classifyConfirmationContinuation(confirmation, {
+      enabled: false,
+      condition_continuos: true,
+      appointmentWindow: {
+        dateFrom: "2026-09-01",
+        dateTo: "2026-09-03",
+        dailyTimeRanges: [],
+      },
+    } as never);
+
+    expect(decision).toMatchObject({
+      continueAfterConfirmation: false,
+      authoritativePreference: { idealDate: false },
+    });
+  });
+
+  it("keeps restart planning pure for a disabled continuous applicant with saved non-ideal history", async () => {
+    const { decideRestartAppointment } = await import(
+      "../../src/app/continuous-appointment-policy.js"
+    );
+    const status = withPdfStatus(withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId: "disabled-continuous",
+        fingerprint,
+        updatedAt: "2026-08-27T12:00:00.000Z",
+      }),
+      storedConfirmation("LOC-DISABLED-CONTINUOUS", "X1111111A"),
+    ), {
+      status: "SAVED",
+      evidence: {
+        uri: "file:///C:/receipts/disabled-continuous.pdf",
+        sha256: `sha256:${"c".repeat(64)}`,
+        byteLength: 123,
+      },
+      failureReason: null,
+      updatedAt: "2026-08-27T12:05:00.000Z",
+    });
+
+    expect(decideRestartAppointment({
+      enabled: false,
+      condition_continuos: true,
+      appointmentWindow: {
+        dateFrom: "2026-09-01",
+        dateTo: "2026-09-03",
+        dailyTimeRanges: [],
+      },
+    }, status)).toEqual({ kind: "SKIP" });
+  });
+
   it.each([
     ["ordinary first confirmation", false, undefined, "2026-09-08", false],
     ["continuous outside-date confirmation", true, {

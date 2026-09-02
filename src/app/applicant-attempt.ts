@@ -34,13 +34,9 @@ import {
   PageState,
   RunOutcome,
   appointmentWindowDates,
-  appointmentDateIsIdeal,
-  appointmentPreferenceTier,
-  appointmentTimeIsIdeal,
   createBookingCase,
   recordAppointmentConfirmation,
   type AppointmentPreferenceTier,
-  type AppointmentWindow,
   type BookingCase,
 } from "../domain/index.js";
 import { resolveProcedureChoice } from "../config/procedure-options.js";
@@ -119,6 +115,17 @@ import {
   LatestLiveBrowserRetention,
   latestLiveBrowserRetention,
 } from "./live-browser-retention.js";
+import {
+  classifyConfirmationContinuation,
+  type ConfirmationContinuationDecision,
+} from "./continuous-appointment-policy.js";
+
+export {
+  classifyConfirmationContinuation,
+  type AuthoritativePreferenceClassification,
+  type ConfirmationClassification,
+  type ConfirmationContinuationDecision,
+} from "./continuous-appointment-policy.js";
 
 export interface ApplicantAttemptExecutionInput {
   readonly applicant: LocalApplicant;
@@ -190,79 +197,6 @@ export interface RunApplicantAttemptOptions {
   ) => Promise<ConfirmationContinuationDecision | void>;
   readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
   readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
-}
-
-export interface AuthoritativePreferenceClassification {
-  readonly date: string;
-  readonly time: string;
-  readonly preferenceTier: AppointmentPreferenceTier;
-  readonly idealDate: boolean;
-  readonly idealTime: boolean;
-}
-
-export interface ConfirmationContinuationDecision {
-  readonly continueAfterConfirmation: boolean;
-  readonly authoritativePreference: AuthoritativePreferenceClassification;
-  /** Flat aliases make the authoritative facts available to batch reporters. */
-  readonly authoritativePreferenceTier: AppointmentPreferenceTier;
-  readonly authoritativeIdealDate: boolean;
-  readonly authoritativeIdealTime: boolean;
-}
-
-export type ConfirmationClassification =
-  | ConfirmationContinuationDecision
-  | {
-      readonly kind: "ACTION_REQUIRED";
-      readonly reason:
-        | "CONFIRMATION_DATE_MISSING"
-        | "CONFIRMATION_DATE_INVALID"
-        | "CONFIRMATION_TIME_MISSING"
-        | "CONFIRMATION_TIME_INVALID";
-    };
-
-/** Classifies a confirmed appointment using only authoritative date/time facts. */
-export function classifyConfirmationContinuation(
-  confirmation: Pick<DurableConfirmation, "date" | "time"> | null | undefined,
-  options: {
-    readonly condition_continuos?: boolean;
-    readonly appointmentWindow?: AppointmentWindow;
-  } = {},
-): ConfirmationClassification {
-  const date = confirmation?.date;
-  if (typeof date !== "string" || date.trim() === "") {
-    return { kind: "ACTION_REQUIRED", reason: "CONFIRMATION_DATE_MISSING" };
-  }
-  const normalizedDate = date.trim();
-  if (!isStrictIsoDate(normalizedDate)) {
-    return { kind: "ACTION_REQUIRED", reason: "CONFIRMATION_DATE_INVALID" };
-  }
-  const time = confirmation?.time;
-  if (typeof time !== "string" || time.trim() === "") {
-    return { kind: "ACTION_REQUIRED", reason: "CONFIRMATION_TIME_MISSING" };
-  }
-  const normalizedTime = time.trim();
-  const preferenceTier = appointmentPreferenceTier(
-    { date: normalizedDate, time: normalizedTime },
-    options.appointmentWindow,
-  );
-  if (preferenceTier === null) {
-    return { kind: "ACTION_REQUIRED", reason: "CONFIRMATION_TIME_INVALID" };
-  }
-  const idealDate = appointmentDateIsIdeal(normalizedDate, options.appointmentWindow);
-  const idealTime = appointmentTimeIsIdeal(normalizedTime, options.appointmentWindow);
-  return {
-    continueAfterConfirmation: options.condition_continuos === true && !idealDate,
-    authoritativePreference: {
-      date: normalizedDate,
-      time: normalizedTime,
-      preferenceTier,
-      idealDate,
-      idealTime,
-    },
-    authoritativePreferenceTier: preferenceTier,
-    authoritativeIdealDate: idealDate,
-    authoritativeIdealTime: idealTime,
-  };
 }
 
 export interface PublishApplicantConfirmationInput {
@@ -604,6 +538,7 @@ async function executeLiveApplicantAttempt(
       const classification = classifyConfirmationContinuation(
         input.routing.confirmation,
         {
+          enabled: input.applicant.enabled,
           ...(input.bookingCase.condition_continuos === undefined
             ? {}
             : { condition_continuos: input.bookingCase.condition_continuos }),
@@ -1577,18 +1512,6 @@ function readConfirmationContinuationDecision(
       ? candidate.authoritativeIdealTime
       : preference.idealTime,
   };
-}
-
-function isStrictIsoDate(value: string): boolean {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (match === null) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  return parsed.getUTCFullYear() === year &&
-    parsed.getUTCMonth() === month - 1 &&
-    parsed.getUTCDate() === day;
 }
 
 function actionableErrorEvidence(evidence: ErrorEvidence): boolean {
