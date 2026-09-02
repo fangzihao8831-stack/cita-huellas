@@ -38,6 +38,7 @@ export class LatestLiveBrowserRetention {
   #workers = new Map<number, RetainedEntry>();
   #profiles = new Map<string, number>();
   #pending = new Map<RetainedLiveBrowser, PendingEntry>();
+  #ownerWorkers = new Map<RetainedLiveBrowser, number>();
   #tail: Promise<void> = Promise.resolve();
   #legacyProfileSequence = 0;
 
@@ -65,6 +66,7 @@ export class LatestLiveBrowserRetention {
     assertWorkerId(input.workerId);
     assertProfileId(input.adsPowerProfileId);
     return this.#enqueue(async () => {
+      this.#assertOwnerWorker(input.owner, input.workerId);
       const currentWorker = this.#workers.get(input.workerId);
       const otherWorker = this.#profiles.get(input.adsPowerProfileId);
       if (otherWorker !== undefined && otherWorker !== input.workerId) {
@@ -89,7 +91,12 @@ export class LatestLiveBrowserRetention {
       };
       this.#workers.set(input.workerId, entry);
       this.#profiles.set(input.adsPowerProfileId, input.workerId);
+      const pending = this.#pending.get(input.owner);
       this.#pending.delete(input.owner);
+      if (pending?.adsPowerProfileId !== undefined) {
+        this.#removeProfileIfUnused(pending.adsPowerProfileId, pending.workerId);
+      }
+      this.#ownerWorkers.set(input.owner, input.workerId);
     });
   }
 
@@ -105,6 +112,7 @@ export class LatestLiveBrowserRetention {
     assertWorkerId(input.workerId);
     if (input.adsPowerProfileId !== undefined) assertProfileId(input.adsPowerProfileId);
     return this.#enqueue(async () => {
+      this.#assertOwnerWorker(input.owner, input.workerId);
       if (input.adsPowerProfileId !== undefined) {
         const otherWorker = this.#profiles.get(input.adsPowerProfileId);
         if (otherWorker !== undefined && otherWorker !== input.workerId) {
@@ -128,6 +136,7 @@ export class LatestLiveBrowserRetention {
           : { adsPowerProfileId: input.adsPowerProfileId }),
         owner: input.owner,
       });
+      this.#ownerWorkers.set(input.owner, input.workerId);
       if (input.adsPowerProfileId !== undefined) {
         this.#profiles.set(input.adsPowerProfileId, input.workerId);
       }
@@ -194,17 +203,28 @@ export class LatestLiveBrowserRetention {
   }
 
   #removeOwner(owner: RetainedLiveBrowser): void {
-    const retained = [...this.#workers.entries()]
-      .find(([, entry]) => entry.owner === owner);
-    if (retained !== undefined) {
-      const [workerId, entry] = retained;
+    const profiles = new Set<string>();
+    for (const [workerId, entry] of this.#workers.entries()) {
+      if (entry.owner !== owner) continue;
       this.#workers.delete(workerId);
-      this.#removeProfileIfUnused(entry.adsPowerProfileId, workerId);
+      profiles.add(entry.adsPowerProfileId);
     }
-    const pending = this.#pending.get(owner);
-    this.#pending.delete(owner);
-    if (pending?.adsPowerProfileId !== undefined) {
-      this.#removeProfileIfUnused(pending.adsPowerProfileId, pending.workerId);
+    for (const [pendingOwner, entry] of this.#pending.entries()) {
+      if (pendingOwner !== owner && entry.owner !== owner) continue;
+      this.#pending.delete(pendingOwner);
+      if (entry.adsPowerProfileId !== undefined) profiles.add(entry.adsPowerProfileId);
+    }
+    this.#ownerWorkers.delete(owner);
+    for (const profileId of profiles) {
+      const workerId = this.#profiles.get(profileId);
+      if (workerId !== undefined) this.#removeProfileIfUnused(profileId, workerId);
+    }
+  }
+
+  #assertOwnerWorker(owner: RetainedLiveBrowser, workerId: number): void {
+    const otherWorker = this.#ownerWorkers.get(owner);
+    if (otherWorker !== undefined && otherWorker !== workerId) {
+      throw new Error("ADSPOWER_OWNER_RETENTION_CONFLICT");
     }
   }
 

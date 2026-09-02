@@ -119,6 +119,49 @@ describe("live browser retention", () => {
     })).rejects.toThrow("ADSPOWER_PROFILE_RETENTION_CONFLICT");
   });
 
+  it("rejects registering the same owner under another worker", async () => {
+    const retention = new LatestLiveBrowserRetention();
+    const owner = { close: vi.fn(async () => undefined) };
+    await retention.retain({ workerId: 1, adsPowerProfileId: "owner-profile-1", owner });
+
+    await expect(retention.retain({
+      workerId: 2,
+      adsPowerProfileId: "owner-profile-2",
+      owner,
+    })).rejects.toThrow("ADSPOWER_OWNER_RETENTION_CONFLICT");
+  });
+
+  it("closeAll closes an owner once and releases every residual profile mapping", async () => {
+    const retention = new LatestLiveBrowserRetention();
+    const owner = { close: vi.fn(async () => undefined) };
+    await retention.retain({ workerId: 1, adsPowerProfileId: "residual-profile-1", owner });
+    try {
+      // A legacy implementation could leave the same owner in two worker
+      // slots. Keep this setup tolerant so the assertions below prove that
+      // closeAll handles either the rejected or residual-registration path.
+      await retention.retain({
+        workerId: 2,
+        adsPowerProfileId: "residual-profile-2",
+        owner,
+      });
+    } catch {
+      // The fail-closed ownership check is the expected path.
+    }
+
+    await retention.closeAll();
+    expect(owner.close).toHaveBeenCalledOnce();
+    await expect(retention.retain({
+      workerId: 3,
+      adsPowerProfileId: "residual-profile-1",
+      owner: { close: vi.fn(async () => undefined) },
+    })).resolves.toBeUndefined();
+    await expect(retention.retain({
+      workerId: 4,
+      adsPowerProfileId: "residual-profile-2",
+      owner: { close: vi.fn(async () => undefined) },
+    })).resolves.toBeUndefined();
+  });
+
   it("updates a pending owner's reverse-index reservation when its profile becomes known", async () => {
     const retention = new LatestLiveBrowserRetention();
     const owner = { close: vi.fn(async () => undefined) };
