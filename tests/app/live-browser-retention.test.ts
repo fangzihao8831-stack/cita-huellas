@@ -119,6 +119,24 @@ describe("live browser retention", () => {
     })).rejects.toThrow("ADSPOWER_PROFILE_RETENTION_CONFLICT");
   });
 
+  it("updates a pending owner's reverse-index reservation when its profile becomes known", async () => {
+    const retention = new LatestLiveBrowserRetention();
+    const owner = { close: vi.fn(async () => undefined) };
+    await retention.adoptPending({ workerId: 1, adsPowerProfileId: "old-profile", owner });
+    await retention.adoptPending({ workerId: 1, adsPowerProfileId: "new-profile", owner });
+
+    await expect(retention.retain({
+      workerId: 2,
+      adsPowerProfileId: "old-profile",
+      owner: { close: vi.fn(async () => undefined) },
+    })).resolves.toBeUndefined();
+    await expect(retention.retain({
+      workerId: 3,
+      adsPowerProfileId: "new-profile",
+      owner: { close: vi.fn(async () => undefined) },
+    })).rejects.toThrow("ADSPOWER_PROFILE_RETENTION_CONFLICT");
+  });
+
   it("prepareWorker closes only pending cleanup owned by that worker", async () => {
     const retention = new LatestLiveBrowserRetention();
     const worker1 = { close: vi.fn(async () => undefined) };

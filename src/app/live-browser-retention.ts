@@ -111,6 +111,16 @@ export class LatestLiveBrowserRetention {
           throw new Error("ADSPOWER_PROFILE_RETENTION_CONFLICT");
         }
       }
+      const previousPending = this.#pending.get(input.owner);
+      if (previousPending !== undefined) {
+        this.#pending.delete(input.owner);
+        if (previousPending.adsPowerProfileId !== undefined) {
+          this.#removeProfileIfUnused(
+            previousPending.adsPowerProfileId,
+            previousPending.workerId,
+          );
+        }
+      }
       this.#pending.set(input.owner, {
         workerId: input.workerId,
         ...(input.adsPowerProfileId === undefined
