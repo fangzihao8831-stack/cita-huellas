@@ -148,9 +148,14 @@ Examples of the resulting continuation decision:
 | `condition_continuos: true`, confirmation `2026-09-02 14:00` with a `09:00`–`13:00` range | Accept it as `IDEAL_DATE_OTHER_TIME`; an ideal date stops continuation even when the time is not preferred. |
 | `condition_continuos: true` with no `appointmentWindow` | Every valid confirmation is ideal, so the applicant is disabled after the first confirmation. |
 
-The decision uses the date and time parsed from the authoritative website
-confirmation. A missing or malformed confirmation date/time requires action and
-cannot authorize continuation.
+For a given applicant configuration, continuation or stop is determined by the
+date parsed from the authoritative website confirmation (together with the
+applicant's `enabled` and `condition_continuos` gates). The confirmed horario is
+used for slot selection and retained as metadata only; it never changes
+continuation. A missing or malformed confirmation date fails closed with an
+action-required result. A missing or malformed horario also cannot produce a
+valid confirmation record, but it never creates a different continuation
+decision.
 
 ### Slot ranking
 

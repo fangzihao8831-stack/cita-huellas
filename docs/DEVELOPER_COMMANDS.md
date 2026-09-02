@@ -218,9 +218,12 @@ locator，不能直接开始新的 `CREATE_NEW`；Discord 失败可在 PDF 已�
 | `condition_continuos: true`，官网确认 `2026-09-02 14:00` | 日期理想、时间非理想，分类为 `IDEAL_DATE_OTHER_TIME`；仍接受该时段，但停止继续预约并停用申请人。 |
 | `condition_continuos: true` 且省略 `appointmentWindow` | 所有有效确认日期都理想，第一次确认后停止并停用申请人。 |
 
-继续/停止只使用官网确认页解析出的权威日期（同时要求有效时间）。如果日期或
-时间缺失、格式不合法，返回 `ACTION_REQUIRED`，不能授权继续；预选时段与官网
-确认不一致时，以官网日期为准并记录诊断。
+对给定申请人配置，继续/停止只取官网确认页解析出的权威预约日期（以及
+`enabled` 和 `condition_continuos` 门槛）。确认的 horario 只用于选号并作为元数据
+保存，不影响 continuation。确认日期缺失或格式畸形时必须 fail closed，返回
+`ACTION_REQUIRED`，不能授权继续；horario 仍须可解析才能生成完整确认记录，
+但它不会改变 continuation 决策。预选时段与官网确认不一致时，以官网日期为准并
+记录诊断。
 
 ### 四级时段排序
 
@@ -301,14 +304,16 @@ locator 历史防止重复；因此不能跳过已有预约查询，也不能在
 
 `appointments` 按确认顺序保存；`confirmation.locator` 是不可变键。不同 locator
 会追加，不会覆盖旧确认；重复同一 locator 只补齐幂等的 PDF/Discord 事实；同一
-locator 的日期、时间、办公室、手续、省份、确认时间或申请人身份发生矛盾时失败
+locator 的预约日期、预约时刻、办公室、手续、省份或申请人身份发生矛盾时失败
 关闭。schema-v1 读取时无损迁移为一个历史条目，不会偷偷改写旧文件。
 
 每个历史条目都独立拥有 `confirmation`、`pdf` 和 `discord`。`pdf.status` 为
 `PENDING`、`SAVED` 或 `FAILED`；只有 `SAVED` 才有 `evidence`（`file:` URI、哈希和
 字节数），失败时必须有 `failureReason`。`discord.status` 为 `PENDING`、`SENT`
-或 `FAILED`。确认记录中的 `documentNumber` 只用于本地恢复，不能进入 Discord
-内容。
+或 `FAILED`。确认记录中的 `documentNumber` 用于本地恢复；按当前状态卡和 locator
+Discord 消息的既有 payload，它也可能显示在 Discord 中。它属于敏感身份数据，
+不能提交到 Git、写入共享报告或未经脱敏的诊断；本地申请人、状态和报告文件必须
+继续保持忽略。
 
 每次重新启动批次时，`buildRestartSafeBatchWork()` 按以下优先级构造工作：
 
