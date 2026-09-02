@@ -371,6 +371,40 @@ export function withAppointmentConfirmation(
   });
 }
 
+/**
+ * Reconciles one locator with facts freshly read from the authoritative site.
+ * A stale local date/time must not win over that observation. Delivery state is
+ * reset because a changed confirmation needs a freshly verified receipt.
+ */
+export function withAuthoritativeAppointmentConfirmation(
+  record: AppointmentStatusRecord,
+  confirmation: AppointmentConfirmationInput,
+): AppointmentStatusRecord {
+  const current = validateRecord(record);
+  const validated = validateConfirmation(confirmation);
+  const existingIndex = current.appointments.findIndex(
+    ({ confirmation: item }) => item.locator === validated.locator,
+  );
+  if (existingIndex < 0) return withAppointmentConfirmation(current, validated);
+  const existing = current.appointments[existingIndex]!;
+  if (sameConfirmation(existing.confirmation, validated)) return cloneRecord(current);
+  const { appointmentState: _appointmentState, ...withoutState } = coreRecord(current);
+  const appointments = current.appointments.map((entry, index) =>
+    index === existingIndex
+      ? {
+          confirmation: validated,
+          pdf: pendingPdfStatus(validated.confirmedAt),
+          discord: pendingDiscordStatus(validated.confirmedAt),
+        }
+      : structuredClone(entry),
+  );
+  return decorateRecord({
+    ...withoutState,
+    appointments,
+    updatedAt: validated.confirmedAt,
+  });
+}
+
 export function withPdfStatus(
   record: AppointmentStatusRecord,
   pdf: PdfStatusUpdate,

@@ -51,6 +51,7 @@ import {
   withAttemptOutcome,
   withDiscordStatus,
   withPdfStatus,
+  withAuthoritativeAppointmentConfirmation,
   type AppointmentStatusRecord,
 } from "../src/booking/appointment-status-store.js";
 import {
@@ -174,6 +175,8 @@ function unifiedNetworkMode(
 export interface DurableConfirmationRuntimeState {
   appointmentStatus: AppointmentStatusRecord | null;
   persistenceFailed: boolean;
+  /** A confirmed appointment exists, but the source applicant could not be disabled. */
+  disableFailed?: boolean;
 }
 
 /**
@@ -389,7 +392,14 @@ export function routeNextAttemptFailClosed(
   state: DurableConfirmationRuntimeState,
   current: ApplicantAttemptRouting,
 ): ApplicantAttemptRouting {
-  return state.appointmentStatus?.appointment.state === "RESULT_UNKNOWN"
+  const status = state.appointmentStatus;
+  if (state.disableFailed === true || status?.latestAttempt.outcome === "APPLICANT_DISABLE_FAILED") {
+    const latest = status === null ? null : latestAppointment(status);
+    return latest === null
+      ? { mode: "RECONCILE_UNKNOWN" }
+      : recoveredRouting(latest.confirmation);
+  }
+  return status?.appointment.state === "RESULT_UNKNOWN"
     ? { mode: "RECONCILE_UNKNOWN" }
     : current;
 }
@@ -699,8 +709,18 @@ async function runOne(
           appointmentStatusStore,
         );
       }
+      const authoritativeConfirmation = attempt.authoritativeConfirmation;
+      if (authoritativeConfirmation === undefined) {
+        // A recovery result without the website's appointment facts cannot be
+        // classified or disabled safely.
+        return {
+          ...attempt,
+          outcome: "ACTION_REQUIRED",
+          haltApplicant: true,
+        };
+      }
       const classification = classifyConfirmationContinuation(
-        applicant.routing.confirmation,
+        authoritativeConfirmation,
         {
           enabled: applicant.applicant.enabled,
           ...(applicant.applicant.condition_continuos === undefined
@@ -712,9 +732,17 @@ async function runOne(
         },
       );
       if ("kind" in classification) {
-        return { outcome: "ACTION_REQUIRED" };
+        return {
+          ...attempt,
+          outcome: "ACTION_REQUIRED",
+          haltApplicant: true,
+        };
       }
-      normalizedAttempt = { ...attempt, ...classification };
+      normalizedAttempt = {
+        ...attempt,
+        authoritativeConfirmation,
+        ...classification,
+      };
     }
     if (applicant.durableConfirmation.persistenceFailed) {
       throw new FatalBatchAttemptError("CONFIRMATION_STATUS_PERSIST_FAILED");
@@ -909,29 +937,50 @@ export function createDurableConfirmationHandlers(input: {
       latestDecision = decision;
       currentLocator = confirmation.locator;
       await updateRecord((currentRecord) => {
-        const confirmed = withAppointmentConfirmation(
-          currentRecord ?? createAppointmentStatusRecord({
-            applicantId: input.applicantId,
-            fingerprint: input.applicantFingerprint,
-            updatedAt: confirmation.confirmedAt,
-          }),
-          {
-            locator: confirmation.locator,
-            date: confirmation.date,
-            time: confirmation.time,
-            office: confirmation.office,
-            procedure: confirmation.procedure,
-            province: input.province,
-            confirmedAt: confirmation.confirmedAt,
-            documentNumber,
-          },
-        );
+        const confirmationInput = {
+          locator: confirmation.locator,
+          date: confirmation.date,
+          time: confirmation.time,
+          office: confirmation.office,
+          procedure: confirmation.procedure,
+          province: input.province,
+          confirmedAt: confirmation.confirmedAt,
+          documentNumber,
+        };
+        const base = currentRecord ?? createAppointmentStatusRecord({
+          applicantId: input.applicantId,
+          fingerprint: input.applicantFingerprint,
+          updatedAt: confirmation.confirmedAt,
+        });
+        const confirmed = confirmation.source === ConfirmationSource.POST_SUBMIT_LOOKUP
+          ? withAuthoritativeAppointmentConfirmation(base, confirmationInput)
+          : withAppointmentConfirmation(base, confirmationInput);
         return confirmed.appointmentState === "RESULT_UNKNOWN"
           ? clearAppointmentState(confirmed, confirmation.confirmedAt)
           : confirmed;
       });
       if (!decision.continueAfterConfirmation) {
-        await input.disableApplicant?.();
+        try {
+          await input.disableApplicant?.();
+        } catch {
+          input.state.disableFailed = true;
+          try {
+            await updateRecord((currentRecord) => withAttemptOutcome(
+              currentRecord!,
+              {
+                outcome: "APPLICANT_DISABLE_FAILED",
+                reason: "APPLICANT_DISABLE_FAILED",
+                province: input.province,
+                route: input.route ?? null,
+                updatedAt: now(),
+              },
+            ));
+          } catch {
+            // The confirmed appointment remains in memory and the caller will
+            // still fail closed even if this second status write also fails.
+          }
+          throw new Error("APPLICANT_DISABLE_FAILED");
+        }
       }
       if (input.discord === undefined) return decision;
       try {

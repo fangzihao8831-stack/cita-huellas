@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   InMemoryFinalSubmitDispatcher,
   barcelonaContactPhoneProvider,
+  classifyConfirmationContinuation,
   decideStoredRecovery,
   decideUnknownReconciliation,
   createRunTimelineMonitor,
@@ -783,6 +784,63 @@ describe("RESULT_UNKNOWN authoritative reconciliation", () => {
 });
 
 describe("stored confirmation recovery", () => {
+  it("builds classification facts from the authoritative website date, not the stale local date", async () => {
+    const created = await runCase();
+    const bookingCase = {
+      ...created,
+      appointmentIntent: AppointmentIntent.RECOVER_EXISTING,
+      existingAppointmentLocator: "LOC-STORED",
+      acceptableDates: ["2026-09-01", "2026-09-02", "2026-09-03"],
+      appointmentWindow: {
+        dateFrom: "2026-09-01",
+        dateTo: "2026-09-03",
+        dailyTimeRanges: [],
+      },
+    };
+    const authoritative = {
+      kind: "AUTHORITATIVE" as const,
+      proof: {
+        state: PageState.RECEIPT,
+        fingerprint: "sha256:stored-date-changed",
+        checkedAt: "2026-08-27T12:10:00.000Z",
+        candidates: [{
+          locator: "LOC-STORED",
+          documentType: bookingCase.documentType,
+          documentNumber: bookingCase.documentNumber,
+          procedure: bookingCase.procedure,
+          office: "OFICINA A",
+          date: "2026-09-08",
+          time: "10:30",
+        }],
+        explicitEmpty: false,
+      },
+    } satisfies AuthoritativeBaselineOutcome;
+
+    const decision = decideStoredRecovery(bookingCase, authoritative);
+
+    expect(decision).toMatchObject({
+      kind: "RECOVER_EXISTING",
+      candidate: { date: "2026-09-08", time: "10:30" },
+      confirmation: {
+        locator: "LOC-STORED",
+        date: "2026-09-08",
+        time: "10:30",
+        confirmedAt: "2026-08-27T12:10:00.000Z",
+      },
+    });
+    if (decision.kind !== "RECOVER_EXISTING") throw new Error("expected recovery");
+    expect(classifyConfirmationContinuation(decision.confirmation, {
+      condition_continuos: true,
+      appointmentWindow: bookingCase.appointmentWindow,
+    })).toMatchObject({
+      continueAfterConfirmation: true,
+      authoritativePreference: {
+        date: "2026-09-08",
+        idealDate: false,
+      },
+    });
+  });
+
   it("recovers only the authoritative appointment matching the stored locator and booked document", async () => {
     const created = await runCase();
     const bookingCase = {
@@ -814,6 +872,15 @@ describe("stored confirmation recovery", () => {
       kind: "RECOVER_EXISTING",
       finalState: PageState.RECEIPT,
       candidate: matching,
+      confirmation: {
+        locator: "LOC-STORED",
+        procedure: "POLICIA-TOMA DE HUELLA",
+        office: "OFICINA A",
+        date: "2026-08-28",
+        time: "10:30",
+        source: "POST_SUBMIT_LOOKUP",
+        confirmedAt: "2026-08-27T12:10:00.000Z",
+      },
     });
     expect(decideStoredRecovery(bookingCase, {
       ...authoritative,

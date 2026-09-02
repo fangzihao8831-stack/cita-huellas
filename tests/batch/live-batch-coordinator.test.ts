@@ -256,10 +256,11 @@ describe("LiveBatchCoordinator", () => {
     expect(disabled.sort()).toEqual(["A", "B"]);
   });
 
-  it("disables an applicant when the website confirms an existing appointment", async () => {
+  it("disables an applicant when an existing appointment is explicitly classified as terminal", async () => {
     const routePool = pool(1, () => new Date(0));
     const runAttempt = vi.fn(async () => ({
       outcome: "EXISTING_APPOINTMENT" as const,
+      continueAfterConfirmation: false,
     }));
     const disableApplicant = vi.fn(async () => undefined);
 
@@ -282,6 +283,30 @@ describe("LiveBatchCoordinator", () => {
       state: "COOLDOWN",
       failureCount: 0,
     });
+  });
+
+  it("pauses an existing-appointment result when authoritative date facts are missing", async () => {
+    const routePool = pool(1, () => new Date(0));
+    const runAttempt = vi.fn(async () => ({
+      outcome: "EXISTING_APPOINTMENT" as const,
+    }));
+    const disableApplicant = vi.fn(async () => undefined);
+
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool,
+      runAttempt,
+      disableApplicant,
+    }).run([{ id: "A" }]);
+
+    expect(result).toMatchObject({
+      stopped: false,
+      confirmedApplicantIds: [],
+      remainingApplicantIds: ["A"],
+    });
+    expect(runAttempt).toHaveBeenCalledOnce();
+    expect(disableApplicant).not.toHaveBeenCalled();
   });
 
   it("skips the generic confirmed-disable path only for explicit continuation", async () => {
@@ -354,13 +379,12 @@ describe("LiveBatchCoordinator", () => {
     expect(result.remainingApplicantIds).toEqual(["B"]);
   });
 
-  it("retries a failed disable without rerunning the confirmed applicant or blocking others", async () => {
+  it("pauses after a failed disable without rerunning the confirmed applicant", async () => {
     const attempts: string[] = [];
     const disabled: string[] = [];
     const checkpoints: Array<{
       applicants: readonly { id: string; confirmationPending?: boolean }[];
     }> = [];
-    let firstDisable = true;
     const result = await new LiveBatchCoordinator({
       threads: 1,
       cycleDelayMs: 0,
@@ -370,8 +394,7 @@ describe("LiveBatchCoordinator", () => {
         return { outcome: "CONFIRMED" };
       },
       disableApplicant: async ({ id }) => {
-        if (id === "A" && firstDisable) {
-          firstDisable = false;
+        if (id === "A") {
           throw new Error("TEMPORARY_STATUS_WRITE_FAILURE");
         }
         disabled.push(id);
@@ -383,9 +406,9 @@ describe("LiveBatchCoordinator", () => {
     }).run([{ id: "A" }, { id: "B" }]);
 
     expect(attempts).toEqual(["A", "B"]);
-    expect(disabled).toEqual(["B", "A"]);
+    expect(disabled).toEqual(["B"]);
     expect(result.confirmedApplicantIds).toEqual(["A", "B"]);
-    expect(result.remainingApplicantIds).toEqual([]);
+    expect(result.remainingApplicantIds).toEqual(["A"]);
     expect(checkpoints.some(({ applicants }) =>
       applicants.some(({ id, confirmationPending }) =>
         id === "A" && confirmationPending === true

@@ -3,6 +3,7 @@ import type {
   LiveNetworkRouteLease,
   LiveNetworkRoutePool,
 } from "../network/index.js";
+import type { DurableConfirmation } from "../orchestration/types.js";
 
 export interface BatchApplicant {
   readonly id: string;
@@ -33,6 +34,8 @@ export type BatchAttemptOutcome =
 
 export interface BatchAttemptResult {
   readonly outcome: BatchAttemptOutcome;
+  /** Confirmation facts read back from the authoritative website. */
+  readonly authoritativeConfirmation?: DurableConfirmation;
   /** A confirmed outside-window appointment leaves this applicant enabled. */
   readonly continueAfterConfirmation?: boolean;
   /** Preference facts recomputed from the authoritative confirmation. */
@@ -367,13 +370,22 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
       }
 
       if (result.outcome === "EXISTING_APPOINTMENT") {
-        confirmed.add(state.applicant.id);
         if (result.continueAfterConfirmation === true) {
+          confirmed.add(state.applicant.id);
           state.confirmationPending = false;
           this.#scheduleNextAttempt(state, result);
           await this.#saveCheckpoint(states);
           continue;
         }
+        if (result.continueAfterConfirmation !== false) {
+          // An existing-appointment signal without authoritative date facts
+          // is not a terminal confirmation. Pause for recovery; never disable.
+          state.leased = false;
+          state.paused = true;
+          await this.#saveCheckpoint(states);
+          continue;
+        }
+        confirmed.add(state.applicant.id);
         state.confirmationPending = true;
         await this.#saveCheckpoint(states);
         await this.#completeDisable(workerId, state, states);
@@ -525,6 +537,7 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
       });
     } catch {
       state.leased = false;
+      state.paused = true;
       state.sequence = this.#sequence++;
       state.nextEligibleAt = this.#now() + this.#cycleDelayMs;
       this.#event({

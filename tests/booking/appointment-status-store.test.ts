@@ -11,6 +11,7 @@ import {
   createAppointmentStatusRecord,
   latestAppointment,
   withAppointmentConfirmation,
+  withAuthoritativeAppointmentConfirmation,
   withAppointmentResultUnknown,
   withAttemptOutcome,
   withDiscordStatus,
@@ -105,6 +106,42 @@ describe("AppointmentStatusStore", () => {
       office: "OFICINA DISTINTA",
     })).toThrow("APPOINTMENT_LOCATOR_CONFLICT");
     expect(appointmentByLocator(first, "LOC-1")!.confirmation.office).toBe("OFICINA SORIA");
+  });
+
+  it("reconciles stale local facts from the authoritative website and reopens receipt delivery", () => {
+    const first = withPdfStatus(withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId,
+        fingerprint,
+        updatedAt: "2026-08-27T10:00:00.000Z",
+      }),
+      confirmation(),
+    ), {
+      status: "SAVED",
+      evidence: {
+        uri: "file:///receipts/old.pdf",
+        sha256: `sha256:${"b".repeat(64)}`,
+        byteLength: 128,
+      },
+      failureReason: null,
+      updatedAt: "2026-08-27T10:05:00.000Z",
+    });
+
+    const reconciled = withAuthoritativeAppointmentConfirmation(first, {
+      ...confirmation(),
+      date: "2026-09-08",
+      time: "11:30",
+      confirmedAt: "2026-08-28T10:00:00.000Z",
+    });
+
+    expect(appointmentByLocator(reconciled, "LOC-1")!.confirmation).toMatchObject({
+      date: "2026-09-08",
+      time: "11:30",
+    });
+    expect(appointmentByLocator(reconciled, "LOC-1")!.pdf).toMatchObject({
+      status: "PENDING",
+      evidence: null,
+    });
   });
 
   it("retains existing history while latching a later RESULT_UNKNOWN attempt", () => {

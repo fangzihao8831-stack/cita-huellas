@@ -129,6 +129,23 @@ export function decideRestartAppointment(
     };
   }
 
+  // A confirmation was durable, but the applicant-disable side effect failed.
+  // Never let a restart interpret that state as permission for CREATE_NEW.
+  if (status?.latestAttempt.outcome === "APPLICANT_DISABLE_FAILED") {
+    const latest = latestAppointment(status);
+    if (latest !== null) {
+      return {
+        kind: "RECOVER_EXISTING",
+        locator: latest.confirmation.locator,
+        confirmationPending: false,
+      };
+    }
+    return {
+      kind: "RECONCILE_UNKNOWN",
+      province: status.latestAttempt.province,
+    };
+  }
+
   const unknown = status?.appointmentState === "RESULT_UNKNOWN" ||
     status?.appointment.state === "RESULT_UNKNOWN";
   if (unknown) {

@@ -238,6 +238,147 @@ describe("durable confirmation handlers", () => {
     }, status)).toEqual({ kind: "SKIP" });
   });
 
+  it("records a first disable failure and leaves a recovery-only restart route", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "disable-failure-recovery-"));
+    const store = new AppointmentStatusStore(directory);
+    const state = runtimeState();
+    const disableApplicant = vi.fn(async () => {
+      throw new Error("STATUS_WRITE_FAILED");
+    });
+    try {
+      const handlers = createDurableConfirmationHandlers({
+        applicantId: "applicant-disable-failure",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state,
+        statusStore: store,
+        disableApplicant,
+        clock: () => new Date("2026-08-27T12:01:00.000Z"),
+      });
+
+      await expect(handlers.onWebsiteConfirmed(confirmation, "Y1234567X"))
+        .rejects.toThrow("APPLICANT_DISABLE_FAILED");
+
+      const persisted = await store.load("applicant-disable-failure", fingerprint);
+      expect(persisted).toMatchObject({
+        latestAttempt: {
+          outcome: "APPLICANT_DISABLE_FAILED",
+          reason: "APPLICANT_DISABLE_FAILED",
+        },
+        appointment: { state: "CONFIRMED" },
+      });
+      expect(state.disableFailed).toBe(true);
+
+      const { decideRestartAppointment } = await import(
+        "../../src/app/continuous-appointment-policy.js"
+      );
+      expect(decideRestartAppointment({
+        enabled: true,
+        condition_continuos: true,
+        appointmentWindow: {
+          dateFrom: "2026-09-01",
+          dateTo: "2026-09-03",
+          dailyTimeRanges: [],
+        },
+      }, persisted)).toMatchObject({
+        kind: "RECOVER_EXISTING",
+        locator: "LOC-ROTATED",
+      });
+      expect(routeNextAttemptFailClosed(
+        { appointmentStatus: persisted, persistenceFailed: false },
+        { mode: "CREATE_NEW" },
+      )).toMatchObject({ mode: "RECOVER_EXISTING", locator: "LOC-ROTATED" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("forces recovery from the runtime disable-failure flag even when its marker write is unavailable", () => {
+    const status = withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId: "applicant-disable-failure-runtime",
+        fingerprint,
+        updatedAt: "2026-08-27T12:00:00.000Z",
+      }),
+      storedConfirmation("LOC-RUNTIME-DISABLE-FAILURE", "Y1234567X"),
+    );
+
+    expect(routeNextAttemptFailClosed(
+      {
+        appointmentStatus: status,
+        persistenceFailed: false,
+        disableFailed: true,
+      },
+      { mode: "CREATE_NEW" },
+    )).toMatchObject({
+      mode: "RECOVER_EXISTING",
+      locator: "LOC-RUNTIME-DISABLE-FAILURE",
+    });
+  });
+
+  it("classifies and persists the authoritative website date when local recovery is stale", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "authoritative-date-recovery-"));
+    const store = new AppointmentStatusStore(directory);
+    const applicantId = "applicant-stale-date";
+    const initial = withPdfStatus(withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId,
+        fingerprint,
+        updatedAt: "2026-08-27T12:00:00.000Z",
+      }),
+      storedConfirmation("LOC-STALE", "Y1234567X"),
+    ), {
+      status: "SAVED",
+      evidence: {
+        uri: "file:///C:/receipts/stale.pdf",
+        sha256: `sha256:${"a".repeat(64)}`,
+        byteLength: 123,
+      },
+      failureReason: null,
+      updatedAt: "2026-08-27T12:05:00.000Z",
+    });
+    await store.save(initial);
+    const state: DurableConfirmationRuntimeState = {
+      appointmentStatus: await store.load(applicantId, fingerprint),
+      persistenceFailed: false,
+    };
+    try {
+      const handlers = createDurableConfirmationHandlers({
+        applicantId,
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state,
+        statusStore: store,
+        condition_continuos: true,
+        appointmentWindow: {
+          dateFrom: "2026-09-01",
+          dateTo: "2026-09-03",
+          dailyTimeRanges: [],
+        },
+      });
+
+      await expect(handlers.onWebsiteConfirmed({
+        ...confirmation,
+        locator: "LOC-STALE",
+        date: "2026-09-08",
+        source: "POST_SUBMIT_LOOKUP" as never,
+      }, "Y1234567X")).resolves.toMatchObject({
+        continueAfterConfirmation: true,
+        authoritativePreference: { date: "2026-09-08", idealDate: false },
+      });
+
+      const reconciled = await store.load(applicantId, fingerprint);
+      expect(reconciled).toMatchObject({
+        appointments: [{
+          confirmation: { locator: "LOC-STALE", date: "2026-09-08" },
+          pdf: { status: "PENDING" },
+        }],
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     ["ordinary first confirmation", false, undefined, "2026-09-08", false],
     ["continuous outside-date confirmation", true, {

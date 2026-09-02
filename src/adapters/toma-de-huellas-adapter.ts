@@ -15,6 +15,7 @@ import {
 import { ReviewSummaryVerifier } from "../orchestration/review-summary-verifier.js";
 import type {
   CommitConfirmationInput,
+  DurableConfirmation,
   ReviewSummaryObservation,
 } from "../orchestration/types.js";
 import { sanitizedPageFingerprint } from "../privacy/fingerprint.js";
@@ -135,6 +136,10 @@ export interface AdapterRunResult {
   readonly transitions: number;
   readonly lastMarker: string | null;
   readonly reason?: string;
+  /** Confirmation facts read back from the authoritative website. */
+  readonly authoritativeConfirmation?: DurableConfirmation;
+  /** Stop this applicant when a durable safety action failed. */
+  readonly haltApplicant?: boolean;
   readonly shadowBanEvidence?: {
     readonly operationCode: string;
     readonly occurredAt: string;

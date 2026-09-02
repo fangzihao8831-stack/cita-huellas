@@ -730,10 +730,13 @@ export class LiveAppointmentNavigator {
   /**
    * Queries the appointment status from the OPTIONS page already reached by
    * this run. CREATE_NEW is reset back to the public entry after a verified
-   * empty result so the adapter never continues from the lookup surface.
+   * empty result so the adapter never continues from the lookup surface. A
+   * caller recovering an existing-appointment notice may disable that reset
+   * to keep the authoritative receipt page available for post-processing.
    */
   public async queryAuthoritativeFromOptions(
     input: BoundNavigationInput,
+    options: { readonly resetCreateNew?: boolean } = {},
   ): Promise<AuthoritativeBaselineOutcome> {
     this.#assertBinding(input);
     const page = await input.session.page();
@@ -747,6 +750,7 @@ export class LiveAppointmentNavigator {
       input.session,
       input.bookingCase,
       budget,
+      options.resetCreateNew ?? true,
     );
   }
 
@@ -755,9 +759,10 @@ export class LiveAppointmentNavigator {
     session: RunBoundBrowserContext,
     bookingCase: BookingCase,
     budget: NavigationBudget,
+    resetCreateNew = true,
   ): Promise<AuthoritativeBaselineOutcome> {
     const proof = await this.#queryExisting(page, budget);
-    if (bookingCase.appointmentIntent !== AppointmentIntent.CREATE_NEW) {
+    if (bookingCase.appointmentIntent !== AppointmentIntent.CREATE_NEW || !resetCreateNew) {
       return { kind: "AUTHORITATIVE", proof };
     }
     try {

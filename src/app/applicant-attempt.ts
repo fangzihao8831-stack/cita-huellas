@@ -436,13 +436,22 @@ async function executeLiveApplicantAttempt(
   let smsSession: BarcelonaSmsSession | null = null;
   let retainBrowserForManualIntervention = false;
   let confirmationDecision: ConfirmationContinuationDecision | undefined;
+  let confirmationFailureReason: string | undefined;
   const onWebsiteConfirmed = input.onWebsiteConfirmed === undefined
     ? undefined
     : async (
         confirmation: DurableConfirmation,
         documentNumber: string,
       ): Promise<ConfirmationContinuationDecision | void> => {
-        const decision = await input.onWebsiteConfirmed!(confirmation, documentNumber);
+        let decision: ConfirmationContinuationDecision | void;
+        try {
+          decision = await input.onWebsiteConfirmed!(confirmation, documentNumber);
+        } catch (error) {
+          confirmationFailureReason = error instanceof Error
+            ? error.message
+            : "CONFIRMATION_STATUS_PERSIST_FAILED";
+          throw error;
+        }
         const classified = readConfirmationContinuationDecision(decision);
         if (classified !== null) {
           confirmationDecision = classified;
@@ -546,8 +555,9 @@ async function executeLiveApplicantAttempt(
           decision.reason,
         ));
       }
+      const confirmation = decision.confirmation;
       const classification = classifyConfirmationContinuation(
-        input.routing.confirmation,
+        confirmation,
         {
           enabled: input.applicant.enabled,
           ...(input.bookingCase.condition_continuos === undefined
@@ -565,21 +575,38 @@ async function executeLiveApplicantAttempt(
           classification.reason,
         ));
       }
-      await publishApplicantConfirmationBestEffort({
-        applicant: input.applicant,
-        bookingCase: input.bookingCase,
-        runId: input.runId,
-        session: boundSession,
-        confirmation: input.routing.confirmation,
-        receipt: navigator,
-        exporter: new VerifiedPdfExporter(resolve(input.workspaceRoot, "output", "pdf")),
-      }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished);
+      const confirmationPersisted = await persistConfirmationBeforePostProcessing({
+        confirmation,
+        documentNumber: decision.candidate.documentNumber,
+        ...(onWebsiteConfirmed === undefined ? {} : { onWebsiteConfirmed }),
+        ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
+        postProcess: () => publishApplicantConfirmationBestEffort({
+          applicant: input.applicant,
+          bookingCase: input.bookingCase,
+          runId: input.runId,
+          session: boundSession,
+          confirmation,
+          receipt: navigator,
+          exporter: new VerifiedPdfExporter(resolve(input.workspaceRoot, "output", "pdf")),
+        }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished),
+      });
+      if (!confirmationPersisted) {
+        const disableFailed = confirmationFailureReason === "APPLICANT_DISABLE_FAILED";
+        return await recordTimelineResult(pageChangeObserver, result(
+          RunOutcome.ACTION_REQUIRED,
+          decision.finalState,
+          disableFailed ? "APPLICANT_DISABLE_FAILED" : "CONFIRMATION_STATUS_PERSIST_FAILED",
+          undefined,
+          disableFailed,
+        ));
+      }
       return await recordTimelineResult(pageChangeObserver, {
         outcome: RunOutcome.CONFIRMED,
         finalState: decision.finalState,
         transitions: 0,
         lastMarker: "stored-confirmation-recovered",
         reason: "STORED_CONFIRMATION_RECOVERED",
+        authoritativeConfirmation: confirmation,
         ...classification,
       });
     }
@@ -735,6 +762,92 @@ async function executeLiveApplicantAttempt(
       maxNoProgress: 3,
     });
     if (adapterResult.outcome !== RunOutcome.CONFIRMED) {
+      if (
+        input.bookingCase.appointmentIntent === AppointmentIntent.CREATE_NEW &&
+        adapterResult.reason === "EXISTING_APPOINTMENT_DETECTED"
+      ) {
+        let authoritative: AuthoritativeBaselineOutcome;
+        try {
+          authoritative = await navigator.queryAuthoritativeFromOptions({
+            session: boundSession,
+            bookingCase: input.bookingCase,
+            runId: input.runId,
+          }, { resetCreateNew: false });
+        } catch {
+          return await recordTimelineResult(pageChangeObserver, result(
+            RunOutcome.ACTION_REQUIRED,
+            PageState.UNKNOWN_PAGE,
+            "AUTHORITATIVE_EXISTING_APPOINTMENT_UNRESOLVED",
+            undefined,
+            true,
+          ));
+        }
+        const decision = decideUnknownReconciliation(input.bookingCase, authoritative);
+        if (decision.kind !== "RECOVER_EXISTING") {
+          return await recordTimelineResult(pageChangeObserver, result(
+            RunOutcome.ACTION_REQUIRED,
+            decision.kind === "ACTION_REQUIRED" ? PageState.UNKNOWN_PAGE : PageState.PROVINCE,
+            decision.kind === "ACTION_REQUIRED"
+              ? decision.reason
+              : "AUTHORITATIVE_EXISTING_APPOINTMENT_UNRESOLVED",
+            undefined,
+            true,
+          ));
+        }
+        const confirmation = decision.confirmation;
+        const classification = classifyConfirmationContinuation(
+          confirmation,
+          {
+            enabled: input.applicant.enabled,
+            ...(input.bookingCase.condition_continuos === undefined
+              ? {}
+              : { condition_continuos: input.bookingCase.condition_continuos }),
+            ...(input.bookingCase.appointmentWindow === undefined
+              ? {}
+              : { appointmentWindow: input.bookingCase.appointmentWindow }),
+          },
+        );
+        if ("kind" in classification) {
+          return await recordTimelineResult(pageChangeObserver, result(
+            RunOutcome.ACTION_REQUIRED,
+            decision.finalState,
+            classification.reason,
+            undefined,
+            true,
+          ));
+        }
+        const confirmationPersisted = await persistConfirmationBeforePostProcessing({
+          confirmation,
+          documentNumber: decision.candidate.documentNumber,
+          ...(onWebsiteConfirmed === undefined ? {} : { onWebsiteConfirmed }),
+          ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
+          postProcess: () => publishApplicantConfirmationBestEffort({
+            applicant: input.applicant,
+            bookingCase: input.bookingCase,
+            runId: input.runId,
+            session: boundSession,
+            confirmation,
+            receipt: navigator,
+            exporter: new VerifiedPdfExporter(resolve(input.workspaceRoot, "output", "pdf")),
+          }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished),
+        });
+        if (!confirmationPersisted) {
+          const disableFailed = confirmationFailureReason === "APPLICANT_DISABLE_FAILED";
+          return await recordTimelineResult(pageChangeObserver, result(
+            RunOutcome.ACTION_REQUIRED,
+            decision.finalState,
+            disableFailed ? "APPLICANT_DISABLE_FAILED" : "CONFIRMATION_STATUS_PERSIST_FAILED",
+            undefined,
+            disableFailed,
+          ));
+        }
+        return await recordTimelineResult(pageChangeObserver, {
+          ...adapterResult,
+          finalState: decision.finalState,
+          authoritativeConfirmation: confirmation,
+          ...classification,
+        });
+      }
       retainBrowserForManualIntervention =
         shouldRetainBrowserForManualIntervention(adapterResult);
       return await recordTimelineResult(pageChangeObserver, adapterResult);
@@ -844,9 +957,27 @@ export type StoredRecoveryDecision =
   | {
       readonly kind: "RECOVER_EXISTING";
       readonly candidate: AppointmentCandidate;
+      readonly confirmation: DurableConfirmation;
       readonly finalState: PageState.CONFIRMED | PageState.RECEIPT;
     }
   | { readonly kind: "ACTION_REQUIRED"; readonly reason: string };
+
+/** Converts an authoritative appointment row into the only confirmation facts
+ * allowed to drive recovery classification and receipt publication. */
+export function authoritativeConfirmationFromCandidate(
+  candidate: AppointmentCandidate,
+  confirmedAt: string,
+): DurableConfirmation {
+  return {
+    locator: candidate.locator,
+    procedure: candidate.procedure,
+    office: candidate.office,
+    date: candidate.date,
+    time: candidate.time,
+    source: ConfirmationSource.POST_SUBMIT_LOOKUP,
+    confirmedAt,
+  };
+}
 
 export function decideStoredRecovery(
   bookingCase: BookingCase,
@@ -877,6 +1008,10 @@ export function decideStoredRecovery(
   return {
     kind: "RECOVER_EXISTING",
     candidate: decision.candidate,
+    confirmation: authoritativeConfirmationFromCandidate(
+      decision.candidate,
+      outcome.proof.checkedAt,
+    ),
     finalState: outcome.proof.state,
   };
 }
@@ -915,15 +1050,7 @@ export function decideUnknownReconciliation(
     kind: "RECOVER_EXISTING",
     candidate: structuredClone(candidate),
     finalState: proof.state,
-    confirmation: {
-      locator: candidate.locator,
-      procedure: candidate.procedure,
-      office: candidate.office,
-      date: candidate.date,
-      time: candidate.time,
-      source: ConfirmationSource.POST_SUBMIT_LOOKUP,
-      confirmedAt: proof.checkedAt,
-    },
+    confirmation: authoritativeConfirmationFromCandidate(candidate, proof.checkedAt),
   };
 }
 
@@ -1399,6 +1526,7 @@ function result(
   finalState: PageState,
   reason: string,
   shadowBanEvidence?: AdapterRunResult["shadowBanEvidence"],
+  haltApplicant = false,
 ): AdapterRunResult {
   return {
     outcome,
@@ -1407,6 +1535,7 @@ function result(
     lastMarker: null,
     reason,
     ...(shadowBanEvidence === undefined ? {} : { shadowBanEvidence }),
+    ...(haltApplicant ? { haltApplicant: true } : {}),
   };
 }
 
@@ -1481,12 +1610,19 @@ function batchResult(value: AdapterRunResult): BatchAttemptResult {
     }
   };
   const mapped = map();
+  const safety = value.haltApplicant === true ? { haltApplicant: true } : {};
   if (mapped.outcome !== "CONFIRMED" && mapped.outcome !== "EXISTING_APPOINTMENT") {
-    return mapped;
+    return { ...mapped, ...safety };
   }
   const confirmationDecision = readConfirmationContinuationDecision(value);
-  if (confirmationDecision === null) return mapped;
-  return { ...mapped, ...confirmationDecision };
+  return {
+    ...mapped,
+    ...safety,
+    ...(value.authoritativeConfirmation === undefined
+      ? {}
+      : { authoritativeConfirmation: value.authoritativeConfirmation }),
+    ...(confirmationDecision === null ? {} : confirmationDecision),
+  };
 }
 
 function readConfirmationContinuationDecision(
