@@ -136,9 +136,16 @@ async function compileRuntime() {
 async function copyRuntimeAssets() {
   const runtimeScripts = join(runtimeRoot, "scripts");
   const runtimeModel = join(runtimeRoot, "tools", "captcha-model");
+  const runtimeFixtures = join(
+    runtimeRoot,
+    "tests",
+    "fixtures",
+    "verification",
+  );
   const releaseScripts = join(releaseDirectory, "scripts");
   await mkdir(runtimeScripts, { recursive: true });
   await mkdir(runtimeModel, { recursive: true });
+  await mkdir(runtimeFixtures, { recursive: true });
   await mkdir(releaseScripts, { recursive: true });
   await copyFile(
     resolve(workspace, "scripts", "setup-captcha-runtime.mjs"),
@@ -160,6 +167,11 @@ async function copyRuntimeAssets() {
   await copyFile(
     join(modelRoot, "README.md"),
     join(runtimeModel, "README.md"),
+  );
+  await cp(
+    resolve(workspace, "tests", "fixtures", "verification"),
+    runtimeFixtures,
+    { recursive: true },
   );
 
   for (const name of [

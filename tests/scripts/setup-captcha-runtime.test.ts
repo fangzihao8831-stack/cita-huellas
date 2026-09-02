@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -37,6 +37,17 @@ describe("setupCaptchaRuntime", () => {
     const result = await setupCaptchaRuntime({ root, platform: "win32", run });
 
     expect(result).toEqual({ status: "ready", rebuilt: false });
+    expect(run).not.toHaveBeenCalledWith("py", expect.anything(), expect.anything());
+  });
+
+  it("uses the dist resource layout when the setup script runs from a lite release", async () => {
+    const root = fixtureRepository(true, "dist");
+    const run = healthyRunner(root);
+
+    await expect(setupCaptchaRuntime({ root, platform: "win32", run }))
+      .resolves.toEqual({ status: "ready", rebuilt: false });
+
+    expect(existsSync(join(root, "tools"))).toBe(false);
     expect(run).not.toHaveBeenCalledWith("py", expect.anything(), expect.anything());
   });
 
@@ -121,9 +132,10 @@ describe("setupCaptchaRuntime", () => {
   });
 });
 
-function fixtureRepository(withVenv: boolean): string {
+function fixtureRepository(withVenv: boolean, layout = ""): string {
   const root = mkdtempSync(join(tmpdir(), "captcha-setup-test-"));
   roots.push(root);
+  const assetRoot = layout === "" ? root : join(root, layout);
   for (const relative of [
     "tools/captcha-model/model/common.onnx",
     "tools/captcha-model/model/charset-beta.json",
@@ -133,12 +145,12 @@ function fixtureRepository(withVenv: boolean): string {
     "tests/fixtures/verification/manifest.json",
     "scripts/recognize-verification.py",
   ]) {
-    const target = join(root, relative);
+    const target = join(assetRoot, relative);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, readFileSync(join(repositoryRoot, relative)));
   }
   if (withVenv) {
-    const python = join(root, "tools/captcha-model/.venv/Scripts/python.exe");
+    const python = join(assetRoot, "tools/captcha-model/.venv/Scripts/python.exe");
     mkdirSync(dirname(python), { recursive: true });
     writeFileSync(python, "healthy-runtime");
   }
@@ -168,7 +180,10 @@ function healthyRunner(
       if ((isNew && options.failNewRuntime) || (isOld && options.failFixtureForOldRuntime)) {
         return { status: 2, stdout: "", stderr: "model failed" };
       }
-      const manifest = JSON.parse(readFileSync(join(root, "tests/fixtures/verification/manifest.json"), "utf8"));
+      const fixtureRoot = existsSync(join(root, "tests/fixtures/verification"))
+        ? join(root, "tests/fixtures/verification")
+        : join(root, "dist/tests/fixtures/verification");
+      const manifest = JSON.parse(readFileSync(join(fixtureRoot, "manifest.json"), "utf8"));
       return ok(JSON.stringify(manifest.samples[0].expected));
     }
     return ok();

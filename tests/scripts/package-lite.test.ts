@@ -79,3 +79,55 @@ test("lite packaging does not install, copy, or promise a local browser", async 
   expect(packageScript).toContain("chrome-headless-shell");
   expect(packageScript).toContain("cwd: outputRoot");
 });
+
+test.runIf(process.platform === "win32")(
+  "the generated lite release runs CAPTCHA setup and its ZIP has no browser artifact",
+  async () => {
+    const outputRoot = join(repositoryRoot, "output");
+    const releaseDirectory = join(outputRoot, "cita-huellas-assistant-lite");
+    const packageScript = join(repositoryRoot, "scripts", "package-lite.mjs");
+
+    await execFileAsync(process.execPath, [packageScript], {
+      cwd: repositoryRoot,
+      env: {
+        ...process.env,
+        PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1",
+        PYTHONUTF8: "1",
+      },
+      maxBuffer: 16 * 1024 * 1024,
+    });
+
+    const setup = await execFileAsync(
+      process.execPath,
+      ["scripts/setup-captcha-runtime.mjs"],
+      {
+        cwd: releaseDirectory,
+        env: {
+          ...process.env,
+          PYTHONDONTWRITEBYTECODE: "1",
+          PYTHONUTF8: "1",
+        },
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    expect(`${setup.stdout}\n${setup.stderr}`).toContain(
+      "验证码运行环境已就绪",
+    );
+
+    const archive = await execFileAsync(
+      "tar.exe",
+      ["-tf", "cita-huellas-assistant-lite.zip"],
+      { cwd: outputRoot, maxBuffer: 16 * 1024 * 1024 },
+    );
+    expect(archive.stdout).toContain(
+      "cita-huellas-assistant-lite/dist/tools/captcha-model/requirements.txt",
+    );
+    expect(archive.stdout).toContain(
+      "cita-huellas-assistant-lite/dist/tests/fixtures/verification/manifest.json",
+    );
+    expect(archive.stdout).not.toMatch(
+      /(?:^|\/)(?:\.local-browsers|ms-playwright|chromium-[^/]+|chrome-headless-shell-[^/]+|chrome-(?:win|linux|mac)[^/]*)\//i,
+    );
+  },
+  120_000,
+);

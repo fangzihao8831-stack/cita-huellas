@@ -82,3 +82,53 @@ the unpacked tree and ZIP listing contain no forbidden browser artifact.
   only root scripts changed.
 - Existing mixed files from the concurrent runtime/integration work were not
   staged or overwritten.
+
+## Review fix — packaged CAPTCHA runtime layout
+
+The first review found that the generated package put the model under
+`dist/tools/captcha-model`, while the copied setup script looked only under
+the release root. The release also had no root `tests/` tree for the health
+sample. That was reproduced with the real package command:
+
+```text
+npm test -- tests/scripts/package-lite.test.ts
+RED: the release CAPTCHA command failed with
+requirements.txt not found under <release>/tools/captcha-model.
+```
+
+The setup script now resolves either the source layout or the compiled lite
+layout. The packager copies the two small verification fixtures into
+`dist/tests/fixtures/verification`, next to the compiled recognizer and model.
+The package-level test builds a real lite release, runs its real
+`scripts/setup-captcha-runtime.mjs`, and scans the final ZIP. The test-level
+red/green result is:
+
+```text
+npm test -- tests/scripts/setup-captcha-runtime.test.ts
+RED: the new dist-layout test failed before the resolver was implemented.
+GREEN: 7 passed.
+
+npm test -- tests/scripts/package-lite.test.ts
+GREEN: 5 passed; the real release CAPTCHA setup and ZIP scan passed.
+```
+
+Fresh real-release verification after `npm run package:lite`:
+
+```text
+cd output/cita-huellas-assistant-lite
+npm.cmd run captcha:setup --silent
+[captcha:setup] 验证码运行环境已就绪，无需重复安装。
+```
+
+The final release had no root `tools/` or `tests/` tree, had the model and
+fixture under `dist/`, retained `node_modules/playwright/package.json`, and
+contained zero forbidden browser paths in both the unpacked tree and the ZIP
+(2198 archive entries scanned).
+
+Final regression checks:
+
+```text
+npm run package:lite       # passed; 1934 files, 102.388 MiB ZIP
+npm run typecheck          # passed
+npm test                   # 88 files, 1011 tests passed
+```

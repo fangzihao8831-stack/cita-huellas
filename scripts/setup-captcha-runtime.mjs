@@ -20,16 +20,41 @@ const PACKAGE_QUERY = [
 
 export async function setupCaptchaRuntime(options = {}) {
   const root = resolve(options.root ?? dirname(dirname(fileURLToPath(import.meta.url))));
-  const modelDir = join(root, "tools", "captcha-model");
+  const layout = resolveCaptchaLayout(root);
   const rootKey = createHash("sha256").update(root.toLowerCase()).digest("hex").slice(0, 16);
   const lockFile = options.lockFile ?? join(tmpdir(), `cita-huellas-captcha-${rootKey}.lock.json`);
   const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   acquireSetupLock(lockFile, lockToken, options.isProcessAlive ?? isProcessAlive);
   try {
-    return await setupCaptchaRuntimeLocked({ ...options, root, modelDir });
+    return await setupCaptchaRuntimeLocked({ ...options, root, ...layout });
   } finally {
     releaseSetupLock(lockFile, lockToken);
   }
+}
+
+function resolveCaptchaLayout(root) {
+  const candidates = [
+    {
+      modelDir: join(root, "tools", "captcha-model"),
+      fixtureDir: join(root, "tests", "fixtures", "verification"),
+      recognizerFile: join(root, "scripts", "recognize-verification.py"),
+    },
+    {
+      modelDir: join(root, "dist", "tools", "captcha-model"),
+      fixtureDir: join(root, "dist", "tests", "fixtures", "verification"),
+      recognizerFile: join(root, "dist", "scripts", "recognize-verification.py"),
+    },
+  ];
+  const layout = candidates.find((candidate) =>
+    existsSync(join(candidate.modelDir, "requirements.txt")) &&
+    existsSync(join(candidate.modelDir, "model", "manifest.json")) &&
+    existsSync(join(candidate.fixtureDir, "manifest.json")) &&
+    existsSync(candidate.recognizerFile)
+  );
+  if (!layout) {
+    throw new Error("验证码运行环境资源不完整，请确认模型、标注样本和识别脚本已安装。");
+  }
+  return layout;
 }
 
 function acquireSetupLock(lockFile, token, checkProcess) {
@@ -79,12 +104,21 @@ function isProcessAlive(pid) {
 async function setupCaptchaRuntimeLocked(options) {
   const root = options.root;
   const modelDir = options.modelDir;
+  const fixtureDir = options.fixtureDir;
+  const recognizerFile = options.recognizerFile;
   const platform = options.platform ?? process.platform;
   const run = options.run ?? runCommand;
   const rename = options.rename ?? renameSync;
   const finalVenv = join(modelDir, ".venv");
 
-  if (await runtimeIsHealthy({ root, modelDir, venv: finalVenv, run })) {
+  if (await runtimeIsHealthy({
+    root,
+    modelDir,
+    fixtureDir,
+    recognizerFile,
+    venv: finalVenv,
+    run,
+  })) {
     console.log("[captcha:setup] 验证码运行环境已就绪，无需重复安装。");
     return { status: "ready", rebuilt: false };
   }
@@ -117,7 +151,14 @@ async function setupCaptchaRuntimeLocked(options) {
       ),
       "安装验证码依赖失败",
     );
-    if (!(await runtimeIsHealthy({ root, modelDir, venv: temporaryVenv, run }))) {
+    if (!(await runtimeIsHealthy({
+      root,
+      modelDir,
+      fixtureDir,
+      recognizerFile,
+      venv: temporaryVenv,
+      run,
+    }))) {
       throw new Error("新建的验证码运行环境未通过模型和样本验证");
     }
 
@@ -157,7 +198,14 @@ async function setupCaptchaRuntimeLocked(options) {
   }
 }
 
-async function runtimeIsHealthy({ root, modelDir, venv, run }) {
+async function runtimeIsHealthy({
+  root,
+  modelDir,
+  fixtureDir,
+  recognizerFile,
+  venv,
+  run,
+}) {
   const python = pythonPath(venv);
   if (!existsSync(python)) return false;
   try {
@@ -172,12 +220,12 @@ async function runtimeIsHealthy({ root, modelDir, venv, run }) {
     if (Object.entries(requirements).some(([name, expected]) => installed[name] !== expected)) return false;
 
     verifyModelArtifacts(modelDir);
-    const sampleManifest = JSON.parse(readFileSync(join(root, "tests", "fixtures", "verification", "manifest.json"), "utf8"));
+    const sampleManifest = JSON.parse(readFileSync(join(fixtureDir, "manifest.json"), "utf8"));
     const sample = sampleManifest.samples?.[0];
-    if (!sample || sha256(join(root, "tests", "fixtures", "verification", sample.file)) !== sample.sha256) return false;
+    if (!sample || sha256(join(fixtureDir, sample.file)) !== sample.sha256) return false;
     const recognition = await run(
       python,
-      ["-I", "-B", join(root, "scripts", "recognize-verification.py")],
+      ["-I", "-B", recognizerFile],
       {
         cwd: modelDir,
         env: {
@@ -186,7 +234,7 @@ async function runtimeIsHealthy({ root, modelDir, venv, run }) {
           PYTHONDONTWRITEBYTECODE: "1",
           PYTHONNOUSERSITE: "1",
         },
-        input: readFileSync(join(root, "tests", "fixtures", "verification", sample.file)),
+        input: readFileSync(join(fixtureDir, sample.file)),
       },
     );
     return recognition.status === 0 && deepEqualJson(recognition.stdout, sample.expected);
