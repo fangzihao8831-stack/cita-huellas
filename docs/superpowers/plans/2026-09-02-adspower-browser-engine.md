@@ -157,26 +157,33 @@
 - Test: `tests/applicant-attempt.test.ts`
 - Test: `tests/app/live-batch-reporter.test.ts`
 - Test: `tests/batch/live-batch-coordinator.test.ts`
+- Test: `tests/scripts/run-live-batch.test.ts`
 
 **Interfaces:**
-- Produces profile-keyed retained runtimes so one worker cannot close another worker's manual window.
+- Produces worker-keyed retained runtimes with an AdsPower-profile reverse index so one worker cannot close another worker's manual window and one profile cannot belong to two workers.
 - Preserves existing `PROFILE_IN_USE` route behavior and worker start spacing.
+- Converts fatal AdsPower capacity exhaustion into one batch-level abort, waits for every worker's `finally`, then closes all retained runtimes without replacing the original fatal reason if cleanup also fails.
 
 - [ ] Write failing 1/2/3-worker tests for distinct profile ownership, serialized allocation, staggered concurrent start, retained-window isolation, and safe global shutdown.
 - [ ] Verify the retention and AdsPower integration tests fail against the current singleton/local-browser behavior.
 - [ ] Implement the minimum integration changes without altering appointment outcomes or scheduling decisions.
 - [ ] Update profile reporting to distinguish the logical exit-IP identity from AdsPower profile ID.
+- [ ] Make per-worker replacement close only that worker's previous window; make global fatal cleanup all-settled and idempotent so one close failure cannot skip the others.
 - [ ] Run focused tests, typecheck, and commit Task 5 files.
 
 ### Task 6: Remove local Chromium packaging and complete automated verification
 
 **Files:**
 - Modify: `package.json`
+- Modify: `package-lock.json`
 - Modify: `scripts/package-lite.mjs`
 - Modify: `playwright.config.ts` only if required to keep browser binaries test-only
+- Modify: `src/config/unified-settings-definitions.ts` (remove the stale HAR promise)
 - Modify: `README.md`
 - Modify: `docs/DEVELOPER_COMMANDS.md`
+- Rewrite: `docs/playwright-browser-profiles-research.md`
 - Modify or delete obsolete local-browser tests and exports only where superseded
+- Test: `tests/scripts/package-lite.test.ts`
 - Test: entire test suite
 
 **Interfaces:**
@@ -185,8 +192,11 @@
 
 - [ ] Write/adjust behavior tests that prove production commands have no local browser-install or local-launch requirement.
 - [ ] Remove `browser:install`, local Chromium documentation, dead exports, and dead dependencies without touching appointment logic.
+- [ ] Keep local Chromium only as an explicitly installed test fixture; do not install or bundle it through production `postinstall` or the lite package.
+- [ ] Remove `network.example.json` from lite-package resources, remove stale HAR promises, and document that `protectedIds` is maintained directly in `settings.local.json`.
 - [ ] Run `npm run typecheck`, `npm test`, `npm run build`, and the offline end-to-end suite; fix only regressions caused by this plan.
 - [ ] Search production code for `userDataDir`, `launchPersistentContext`, local Chromium launch calls, and obsolete profile settings; production live paths must have none.
+- [ ] Scan the packaged artifact and reject `.local-browsers`, `ms-playwright`, Chromium, and Chrome headless-shell binaries while retaining the Playwright CDP client.
 - [ ] Commit Task 6 files.
 
 ### Task 7: Real AdsPower and Asturias acceptance
