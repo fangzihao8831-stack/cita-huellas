@@ -18,10 +18,14 @@ class FakeTransport implements DiscordStatusTransport {
   readonly posted: Array<{ url: string; payload: Record<string, unknown> }> = [];
   nextId = 1;
   edit404 = false;
+  editAppointment404 = false;
   blockEdits = false;
   failPosts = false;
   failPdfEdits = false;
+  pdfEdit404 = false;
+  pdfEditGate?: Promise<void>;
   postAttempts = 0;
+  readonly pdfEditAttempts: string[] = [];
   readonly pdfEdits: Array<{ id: string; fileName: string; payload: Record<string, unknown> }> = [];
 
   async createJson(url: string, payload: Record<string, unknown>) {
@@ -30,6 +34,12 @@ class FakeTransport implements DiscordStatusTransport {
   }
   async editJson(_url: string, id: string, payload: Record<string, unknown>) {
     if (this.blockEdits) await new Promise<void>(() => undefined);
+    if (this.editAppointment404 && JSON.stringify(payload).includes("预约 LOC-IDEMP")) {
+      this.editAppointment404 = false;
+      const error = new Error("DISCORD_WEBHOOK_HTTP_ERROR") as Error & { status: number };
+      error.status = 404;
+      throw error;
+    }
     if (this.edit404) {
       this.edit404 = false;
       const error = new Error("DISCORD_WEBHOOK_HTTP_ERROR") as Error & { status: number };
@@ -44,6 +54,18 @@ class FakeTransport implements DiscordStatusTransport {
     this.posted.push({ url, payload });
   }
   async editPdf(_url: string, id: string, payload: Record<string, unknown>, attachment: { fileName: string }) {
+    this.pdfEditAttempts.push(id);
+    const gate = this.pdfEditGate;
+    if (gate !== undefined) {
+      delete this.pdfEditGate;
+      await gate;
+    }
+    if (this.pdfEdit404) {
+      this.pdfEdit404 = false;
+      const error = new Error("DISCORD_WEBHOOK_HTTP_ERROR") as Error & { status: number };
+      error.status = 404;
+      throw error;
+    }
     if (this.failPdfEdits) throw new Error("offline");
     this.pdfEdits.push({ id, fileName: attachment.fileName, payload });
   }
@@ -545,6 +567,96 @@ describe("DiscordRemoteStatus", () => {
       pdfAttached: true,
       pdfEvidence: expect.objectContaining({ fileName: "second.pdf" }),
     });
+  });
+
+  it("stores special locator keys as own appointment entries without mutating prototypes", async () => {
+    const { service, directory } = await fixture();
+    const prototype = Object.prototype as Record<string, unknown>;
+    try {
+      await service.markConfirmed("a1", "__proto__", "网站已确认 __proto__");
+      await service.markConfirmed("a1", "constructor", "网站已确认 constructor");
+      await service.heartbeat();
+
+      const state = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+      const appointments = state.applicants.a1.appointments;
+      expect(Object.keys(appointments).sort()).toEqual(["__proto__", "constructor"]);
+      expect(Object.prototype.hasOwnProperty.call(appointments, "__proto__")).toBe(true);
+      expect(appointments["__proto__"]).toMatchObject({ locator: "__proto__" });
+      expect(appointments.constructor).toMatchObject({ locator: "constructor" });
+      expect(prototype.confirmationMessage).toBeUndefined();
+    } finally {
+      delete prototype.confirmationMessage;
+      delete prototype.confirmationStatus;
+      delete prototype.confirmationFailureReason;
+    }
+  });
+
+  it("keeps a sent locator confirmation idempotent when marked confirmed again", async () => {
+    const { service, transport, directory } = await fixture();
+    await service.markConfirmed("a1", "LOC-IDEMP", "网站已确认 LOC-IDEMP");
+    await service.heartbeat();
+    const first = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    const firstAppointment = first.applicants.a1.appointments["LOC-IDEMP"];
+    expect(firstAppointment.confirmationStatus).toBe("SENT");
+
+    transport.editAppointment404 = true;
+    await service.markConfirmed("a1", "LOC-IDEMP", "网站已确认 LOC-IDEMP");
+    await service.heartbeat();
+
+    const repeated = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(repeated.applicants.a1.appointments["LOC-IDEMP"]).toMatchObject({
+      confirmationStatus: "SENT",
+      messageId: firstAppointment.messageId,
+    });
+    expect(transport.created).toHaveLength(3);
+  });
+
+  it("rebuilds a locator confirmation before retrying its PDF after a 404", async () => {
+    const { service, transport, directory } = await fixture();
+    const pdfPath = join(directory, "404.pdf");
+    const bytes = Buffer.from("%PDF-404\n%%EOF", "ascii");
+    await writeFile(pdfPath, bytes);
+    const { createHash } = await import("node:crypto");
+    await service.markConfirmed("a1", "LOC-PDF-404", "网站已确认 LOC-PDF-404");
+    await service.heartbeat();
+    const initial = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    const oldMessageId = initial.applicants.a1.appointments["LOC-PDF-404"].messageId;
+
+    let releasePdfEdit!: () => void;
+    transport.pdfEditGate = new Promise<void>((resolve) => { releasePdfEdit = resolve; });
+    transport.pdfEdit404 = true;
+    await service.attachApplicantPdf("a1", "LOC-PDF-404", {
+      filePath: pdfPath,
+      fileName: "404.pdf",
+      sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+      byteLength: bytes.length,
+    });
+    await expect.poll(() => transport.pdfEditAttempts.length).toBe(1);
+    releasePdfEdit();
+    await expect.poll(async () => {
+      const state = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+      return state.applicants.a1.appointments["LOC-PDF-404"].pdfStatus;
+    }).toBe("FAILED");
+
+    const failed = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(failed.applicants.a1.appointments["LOC-PDF-404"]).toMatchObject({
+      confirmationStatus: "PENDING",
+      pdfStatus: "FAILED",
+      pdfAttached: false,
+      pendingPdf: expect.objectContaining({ fileName: "404.pdf" }),
+    });
+    expect(failed.applicants.a1.appointments["LOC-PDF-404"].messageId).toBeUndefined();
+
+    await service.heartbeat();
+    const recovered = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(recovered.applicants.a1.appointments["LOC-PDF-404"]).toMatchObject({
+      confirmationStatus: "SENT",
+      pdfStatus: "SAVED",
+      pdfAttached: true,
+    });
+    expect(recovered.applicants.a1.appointments["LOC-PDF-404"].messageId).not.toBe(oldMessageId);
+    expect(transport.pdfEditAttempts).toEqual([oldMessageId, recovered.applicants.a1.appointments["LOC-PDF-404"].messageId]);
+    expect(transport.pdfEdits.at(-1)?.id).toBe(recovered.applicants.a1.appointments["LOC-PDF-404"].messageId);
   });
 
   it("rejects PDF paths outside the trusted root and symlinks that escape it", async () => {
