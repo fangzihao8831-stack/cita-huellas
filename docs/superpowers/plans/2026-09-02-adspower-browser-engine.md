@@ -66,11 +66,13 @@
 - Produces strict methods to list/create/update/start/status/stop/delete profiles.
 - Produces the Playwright CDP URL from a successful start response.
 - Reads and validates the installed AdsPower `local_api` file without a hard-coded port.
+- Serializes calls with production-safe spacing; profile list calls are spaced by at least one second.
 
-- [ ] Write failing tests for endpoint discovery, bounded HTTP calls, complete V2 response validation, malformed responses, nonzero AdsPower codes, and proxy payload generation.
+- [ ] Write failing tests for endpoint discovery, bounded HTTP calls, complete V2 response validation, malformed responses, nonzero AdsPower codes including HTTP-200 rate limits, and proxy payload generation.
 - [ ] Verify the tests fail because the API boundary does not exist.
 - [ ] Implement the client with dependency-injected fetch, explicit timeouts, bounded response bodies, and sanitized errors.
-- [ ] Test original HTTP/SOCKS5 credentials, `no_proxy`, create, start flags, active status, stop, delete, and paginated list behavior.
+- [ ] Test original HTTP/SOCKS5 credentials, `no_proxy`, create with a unique non-secret marker, proxy-only update without fabricated fingerprint settings, `last_opened_tabs: "0"`, active status, stop, delete, and paginated list behavior.
+- [ ] Test `page_size`, missing pagination totals, 1–100 list limits, string-valued ports/flags, inactive responses without CDP fields, and the rule that existence comes from list rather than status.
 - [ ] Run focused tests, typecheck, and commit only Task 2 files.
 
 ### Task 3: Remote AdsPower profile lifecycle and registry
@@ -91,7 +93,7 @@
 - [ ] Write failing lifecycle tests for reuse, exclusive leases, create below capacity, protection, active-profile exclusion, LRU across all remote profiles, no-candidate fatal capacity, and missing remote mappings.
 - [ ] Verify each new behavior fails against the filesystem registry.
 - [ ] Implement a small remote registry with no slot/userDataDir concepts and serialized catalog mutation.
-- [ ] Add failing recovery tests for ambiguous create/start/stop/delete results and interrupted local state transitions, then implement reconciliation.
+- [ ] Add failing recovery tests for ambiguous create/update/start/stop/delete results and interrupted local state transitions, then implement reconciliation. Timed-out creates must be adopted by their unique marker, and unknown active or mutation state must retain ownership.
 - [ ] Run focused tests, typecheck, and commit only Task 3 files.
 
 ### Task 4: AdsPower CDP browser runtime

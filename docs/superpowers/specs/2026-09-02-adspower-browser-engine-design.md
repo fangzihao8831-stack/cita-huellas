@@ -51,7 +51,7 @@ The AdsPower API address is read from `%APPDATA%/adspower_global/cwd_global/sour
 3. The existing prepared route checks the real exit IP. The profile manager serializes allocation for that exit-IP hash.
 4. If a mapped remote profile exists and is available, lease it. Otherwise, create one; if capacity is full, evict the eligible LRU profile first.
 5. For a proxy route, ensure the selected AdsPower profile contains the original proxy URL's protocol, host, port, username, and password. For a direct route, configure `no_proxy`.
-6. Start the profile with last-opened tabs and AdsPower's proxy-detection page disabled, attach Playwright with `connectOverCDP`, normalize the default context to one blank page, and bind it to the existing `caseId` and `runId`.
+6. Start the profile with `last_opened_tabs: "0"` and AdsPower's proxy-detection page disabled, attach Playwright with `connectOverCDP`, normalize the default context to one blank page, and bind it to the existing `caseId` and `runId`.
 7. Run the unchanged appointment automation.
 8. On normal completion, stop the AdsPower profile, confirm it is inactive, and release the profile, prepared route, and route lease. A retained manual window keeps its profile lease until it is explicitly closed.
 
@@ -63,7 +63,9 @@ The local registry stores only logical ownership and recovery metadata. It does 
 
 Each managed mapping records the logical profile ID/exit-IP hash, AdsPower profile ID, created and last-used metadata, monotonic access order, current lifecycle state, and enough proxy fingerprint information to detect a stale configuration without storing proxy credentials.
 
-Remote mutations are serialized. A create/start/stop/delete timeout is treated as ambiguous; the manager queries AdsPower before deciding whether to retry or compensate. Startup reconciliation removes mappings whose remote profile no longer exists and recovers incomplete local lifecycle states without deleting protected profiles.
+All AdsPower API calls use a shared rate-limited queue; profile listing is spaced at least one second apart in production. List parsing accepts `page_size` and missing pagination totals while requesting only limits from 1 through 100. Existence is proven from the complete profile list, never from the active-status endpoint alone.
+
+Remote mutations are serialized. A create/update/start/stop/delete timeout is treated as ambiguous; the manager queries AdsPower before deciding whether to retry or compensate. Created profiles carry a unique non-secret ownership marker so a timed-out create can be found and adopted instead of duplicated. A proxy-only update sends `profile_id` and `user_proxy_config` without fabricating fingerprint settings, then verifies the resulting non-secret proxy fingerprint from the profile catalog. Startup reconciliation removes mappings whose remote profile no longer exists and recovers incomplete local lifecycle states without deleting protected profiles. Unknown active or mutation state retains ownership and is never returned to the worker pool.
 
 ## Concurrency and retention
 
