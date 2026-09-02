@@ -91,6 +91,7 @@ describe("AdsPower Local API V2 client", () => {
       page: 1,
       limit: 100,
     });
+    expect(fake.requests[0]!.init?.method).toBe("POST");
     expect(fake.requests[0]!.input.toString())
       .toBe("http://ads-power.test:61234/api/v2/browser-profile/list");
   });
@@ -205,6 +206,9 @@ describe("AdsPower Local API V2 client", () => {
     });
 
     expect(result).toEqual({ profileId: "new-profile", profileNo: "16" });
+    expect(fake.requests[0]!.init?.method).toBe("POST");
+    expect(fake.requests[0]!.input.toString())
+      .toBe("http://ads-power.test:61234/api/v2/browser-profile/create");
     expect(requestBody(fake.requests[0]!)).toEqual({
       group_id: "0",
       remark: "cita-huellas-test-marker",
@@ -217,6 +221,44 @@ describe("AdsPower Local API V2 client", () => {
         proxy_password: "p@ss",
       },
       fingerprint_config: { automatic_timezone: "1" },
+    });
+  });
+
+  it("generates a different non-secret marker for each default create", async () => {
+    const fake = fakeFetch([
+      jsonResponse({ code: 0, data: { profile_id: "new-1", profile_no: "1" } }),
+      jsonResponse({ code: 0, data: { profile_id: "new-2", profile_no: "2" } }),
+    ]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+    const proxy = "http://http-user:http%40password@proxy.example:8080";
+
+    await client.createProfile({ proxy });
+    await client.createProfile({ proxy });
+
+    const first = String(requestBody(fake.requests[0]!).remark);
+    const second = String(requestBody(fake.requests[1]!).remark);
+    expect(first).not.toBe(second);
+    expect(first).not.toContain("http-user");
+    expect(first).not.toContain("http@password");
+    expect(second).not.toContain("http-user");
+    expect(second).not.toContain("http@password");
+  });
+
+  it("preserves authenticated HTTP proxy fields for AdsPower", () => {
+    expect(toAdsPowerUserProxyConfig(
+      "http://http-user:http%40password@proxy.example:8080",
+    )).toEqual({
+      proxy_soft: "other",
+      proxy_type: "http",
+      proxy_host: "proxy.example",
+      proxy_port: "8080",
+      proxy_user: "http-user",
+      proxy_password: "http@password",
     });
   });
 
@@ -237,6 +279,9 @@ describe("AdsPower Local API V2 client", () => {
       password: null,
     });
 
+    expect(fake.requests[0]!.init?.method).toBe("POST");
+    expect(fake.requests[0]!.input.toString())
+      .toBe("http://ads-power.test:61234/api/v2/browser-profile/update");
     expect(requestBody(fake.requests[0]!)).toEqual({
       profile_id: "profile-1",
       user_proxy_config: {
@@ -275,6 +320,9 @@ describe("AdsPower Local API V2 client", () => {
       cdpUrl: "ws://127.0.0.1:1234/devtools/browser/test",
       debugPort: "1234",
     });
+    expect(fake.requests[0]!.init?.method).toBe("POST");
+    expect(fake.requests[0]!.input.toString())
+      .toBe("http://ads-power.test:61234/api/v2/browser-profile/start");
     expect(requestBody(fake.requests[0]!)).toEqual({
       profile_id: "profile-1",
       last_opened_tabs: "0",
@@ -298,6 +346,31 @@ describe("AdsPower Local API V2 client", () => {
       profileId: "missing-or-inactive",
       status: "INACTIVE",
     });
+    expect(fake.requests[0]!.init?.method).toBe("GET");
+    expect(fake.requests[0]!.init?.body).toBeUndefined();
+    expect(fake.requests[0]!.input.toString())
+      .toBe("http://ads-power.test:61234/api/v2/browser-profile/active?profile_id=missing-or-inactive");
+  });
+
+  it("rejects an active status that has no valid ws.puppeteer endpoint", async () => {
+    const fake = fakeFetch([
+      jsonResponse({ code: 0, data: { status: "Active" } }),
+      jsonResponse({ code: 0, data: {
+        status: "Active",
+        ws: { puppeteer: "http://127.0.0.1:1234/devtools/browser/invalid" },
+      } }),
+    ]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    await expect(client.getProfileStatus("active-no-cdp"))
+      .rejects.toThrow("CDP_URL_INVALID");
+    await expect(client.getProfileStatus("active-invalid-cdp"))
+      .rejects.toThrow("CDP_URL_INVALID");
   });
 
   it("stops and deletes with the V2 payload shapes", async () => {
@@ -315,7 +388,13 @@ describe("AdsPower Local API V2 client", () => {
     await client.stopProfile("profile-1");
     await client.deleteProfiles(["profile-1", "profile-2"]);
 
+    expect(fake.requests[0]!.init?.method).toBe("POST");
+    expect(fake.requests[0]!.input.toString())
+      .toBe("http://ads-power.test:61234/api/v2/browser-profile/stop");
     expect(requestBody(fake.requests[0]!)).toEqual({ profile_id: "profile-1" });
+    expect(fake.requests[1]!.init?.method).toBe("POST");
+    expect(fake.requests[1]!.input.toString())
+      .toBe("http://ads-power.test:61234/api/v2/browser-profile/delete");
     expect(requestBody(fake.requests[1]!)).toEqual({
       profile_id: ["profile-1", "profile-2"],
     });
@@ -508,6 +587,49 @@ describe("AdsPower Local API V2 client", () => {
     await client.listProfiles();
 
     expect(delays).toEqual([1000]);
+  });
+
+  it("spaces mixed AdsPower operations by 500ms and adjacent lists by 1000ms", async () => {
+    let now = 0;
+    const delays: number[] = [];
+    const cdpUrl = "ws://127.0.0.1:1234/devtools/browser/test";
+    const fake = fakeFetch((request) => {
+      const pathname = new URL(String(request.input)).pathname;
+      switch (pathname) {
+        case "/api/v2/browser-profile/list":
+          return jsonResponse({ code: 0, data: { list: [], page: 1, limit: 100 } });
+        case "/api/v2/browser-profile/update":
+        case "/api/v2/browser-profile/stop":
+        case "/api/v2/browser-profile/delete":
+          return jsonResponse({ code: 0, data: {} });
+        case "/api/v2/browser-profile/start":
+          return jsonResponse({ code: 0, data: { ws: { puppeteer: cdpUrl } } });
+        case "/api/v2/browser-profile/active":
+          return jsonResponse({ code: 0, data: { status: "Active", ws: { puppeteer: cdpUrl } } });
+        default:
+          throw new Error(`UNEXPECTED_PATH:${pathname}`);
+      }
+    });
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      delay: async (milliseconds) => {
+        delays.push(milliseconds);
+        now += milliseconds;
+      },
+      now: () => now,
+    });
+
+    await client.listProfiles();
+    await client.updateProfile("profile-1");
+    await client.startProfile("profile-1");
+    await client.getProfileStatus("profile-1");
+    await client.stopProfile("profile-1");
+    await client.deleteProfiles(["profile-1"]);
+    await client.listProfiles();
+    await client.listProfiles();
+
+    expect(delays).toEqual([500, 500, 500, 500, 500, 500, 1000]);
   });
 
   it("serializes a list and mutation submitted at the same time", async () => {
