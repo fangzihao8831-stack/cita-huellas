@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { chromium, type Browser, type BrowserContext } from "playwright";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   VerifiedPdfExporter,
@@ -14,22 +15,68 @@ import {
 } from "../../src/receipt/verified-pdf-exporter.js";
 
 async function realPdf(text: string): Promise<Buffer> {
+  if (pdfContext === undefined) throw new Error("test PDF context is missing");
   return renderHtmlReceiptToPdf(Buffer.from(
     `<!doctype html><html><body><h1>Justificante de cita</h1><p>${text}</p></body></html>`,
-  ));
+  ), pdfContext);
 }
+
+let pdfBrowser: Browser;
+let pdfContext: BrowserContext;
+
+beforeAll(async () => {
+  // Test-only renderer fixture; production receives the worker's AdsPower
+  // default context and never launches a local browser.
+  pdfBrowser = await chromium.launch({ headless: true });
+  pdfContext = await pdfBrowser.newContext();
+});
+
+afterAll(async () => {
+  await pdfBrowser?.close();
+});
 
 function sha256(bytes: Buffer): string {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
 describe("VerifiedPdfExporter", { timeout: 15_000 }, () => {
+  it("renders through the supplied context and aborts every external request", async () => {
+    const events: string[] = [];
+    const pdf = Buffer.from("%PDF-test\n%%EOF", "ascii");
+    const page = {
+      route: vi.fn(async (_pattern: string, handler: (route: { abort(): void }) => void) => {
+        handler({ abort: () => { events.push("abort"); } });
+      }),
+      setContent: vi.fn(async () => { events.push("content"); }),
+      pdf: vi.fn(async () => pdf),
+      close: vi.fn(async () => { events.push("close"); }),
+    };
+    const context = { newPage: vi.fn(async () => page) };
+
+    await expect(renderHtmlReceiptToPdf(
+      Buffer.from("<html><body>receipt</body></html>"),
+      context as never,
+    )).resolves.toEqual(pdf);
+    expect(context.newPage).toHaveBeenCalledOnce();
+    expect(page.route).toHaveBeenCalledWith("**/*", expect.any(Function));
+    expect(events).toEqual(["abort", "content", "close"]);
+  });
+
+  it("requires the active AdsPower context for HTML receipts", async () => {
+    await expect(renderHtmlReceiptToPdf(
+      Buffer.from("<html><body>receipt</body></html>"),
+    )).rejects.toThrow("ADSPOWER_CONTEXT_REQUIRED");
+  });
+
   it("writes a parsed PDF named with applicant and appointment locator", async () => {
     const directory = await mkdtemp(join(tmpdir(), "cita-pdf-export-"));
     const bytes = await realPdf(
       "TEST PERSON TEST-LOCATOR-123 01/08/2026 09:00 OVIEDO POLICIA TOMA DE HUELLAS",
     );
-    const exporter = new VerifiedPdfExporter(directory);
+    const exporter = new VerifiedPdfExporter(
+      directory,
+      (html) => renderHtmlReceiptToPdf(html, pdfContext),
+    );
     const uri = await exporter.publish({
       caseId: "case-1",
       locator: "TEST-LOCATOR-123",
@@ -68,7 +115,10 @@ describe("VerifiedPdfExporter", { timeout: 15_000 }, () => {
     const bytes = Buffer.from(
       "<html><body>Justificante Appointment PERSON LOC-12345</body></html>",
     );
-    const exporter = new VerifiedPdfExporter(directory);
+    const exporter = new VerifiedPdfExporter(
+      directory,
+      (html) => renderHtmlReceiptToPdf(html, pdfContext),
+    );
     const evidence = await exporter.publishWithEvidence({
       caseId: "case-1",
       locator: "LOC-12345",

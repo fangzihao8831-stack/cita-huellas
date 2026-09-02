@@ -1,10 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import {
-  DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
-  launchHeadedChromium,
+  openLiveBrowserRuntime,
 } from "../src/app/live-browser.js";
+import {
+  createLiveNetworkRoutes,
+  liveNetworkModeIncludesDirect,
+  liveNetworkModeUsesProxy,
+  parseLiveNetworkMode,
+  type LiveNetworkMode,
+  type LiveNetworkRoute,
+} from "../src/network/live-network-route.js";
+import { loadUnifiedSettings } from "../src/config/unified-settings.js";
 import { resolveProcedureChoice } from "../src/config/procedure-options.js";
 import {
   CancellationPreparationError,
@@ -29,10 +38,11 @@ import {
   LIVE_BROWSER_INITIAL_DWELL_MS,
   LIVE_BROWSER_TARGET_SETTLE_JITTER_MS,
   LIVE_BROWSER_TARGET_SETTLE_MS,
-  createIsolatedLiveRunContext,
-  waitBeforeLiveBrowserClose,
 } from "../src/runtime/index.js";
+import type { RunBoundBrowserContext } from "../src/runtime/run-browser-context.js";
 import { applicantTargets, readLocalApplicants } from "../src/security/local-applicant-source.js";
+
+loadWorkspaceEnvironment(resolve(process.cwd(), ".env"));
 
 const appointmentLocator = requiredAppointmentLocator(
   process.env.CITA_CANCELLATION_LOCATOR,
@@ -76,21 +86,30 @@ const bookingCase: BookingCase = createBookingCase({
   nextRunAt: null,
   now: new Date().toISOString(),
 });
-let browser: Awaited<ReturnType<typeof launchHeadedChromium>> | null = null;
-let session: Awaited<ReturnType<typeof createIsolatedLiveRunContext>> | null = null;
+let runtime: Awaited<ReturnType<typeof openLiveBrowserRuntime>>["runtime"] | null = null;
+let session: RunBoundBrowserContext | null = null;
 let finalCancellationClicked = false;
 let exitCode = 0;
 try {
-  browser = await launchHeadedChromium();
-  session = await createIsolatedLiveRunContext(
-    browser,
-    { caseId: bookingCase.caseId, runId },
-    DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
-    {
-      closeDelayMs: LIVE_BROWSER_CLOSE_DELAY_MS,
-      identityKey: applicantIdentityKey,
-    },
+  const settings = await loadUnifiedSettings(process.cwd());
+  const route = await resolveCancellationRoute(
+    parseLiveNetworkMode(settings.network.mode),
   );
+  const opened = await openLiveBrowserRuntime({
+    route,
+    environment: process.env,
+    profileSettings: {
+      maxProfiles: settings.profiles.maxProfiles,
+      protectedIds: settings.profiles.protectedIds,
+      onExitIpChange: "switch-profile",
+    },
+    binding: { caseId: bookingCase.caseId, runId },
+    identityKey: applicantIdentityKey,
+    contextOptions: {},
+    closeOptions: { closeDelayMs: LIVE_BROWSER_CLOSE_DELAY_MS },
+  });
+  session = opened.session;
+  runtime = opened.runtime;
   const actions = new BrowserActionSequence({ delayMs: LIVE_BROWSER_ACTION_DELAY_MS, jitterMs: LIVE_BROWSER_ACTION_JITTER_MS, initialDwellMs: LIVE_BROWSER_INITIAL_DWELL_MS, targetSettleMs: LIVE_BROWSER_TARGET_SETTLE_MS, targetSettleJitterMs: LIVE_BROWSER_TARGET_SETTLE_JITTER_MS });
   const navigator = new LiveAppointmentNavigator({ publicEntryUrl: PUBLIC_ENTRY_URL, procedureEntryUrl: ICPPLUS_ENTRY_URL, actionSequence: actions, deadlineMs: 90_000, transitionDwellMs: 15_000, maxTransitions: 12 });
   const cancellation = new CancellationPreparer({
@@ -133,11 +152,7 @@ try {
     ...(diagnostics === undefined ? {} : { diagnostics }),
   }));
 } finally {
-  await session?.close().catch(() => undefined);
-  if (browser !== null) {
-    await waitBeforeLiveBrowserClose();
-    await browser.close().catch(() => undefined);
-  }
+  await runtime?.close().catch(() => undefined);
 }
 process.exitCode = exitCode;
 
@@ -150,7 +165,7 @@ function requiredAppointmentLocator(value: string | undefined): string {
 }
 
 async function safeCancellationDiagnostics(
-  activeSession: Awaited<ReturnType<typeof createIsolatedLiveRunContext>> | null,
+  activeSession: RunBoundBrowserContext | null,
 ): Promise<unknown> {
   try {
     if (activeSession === null) return { unavailable: true };
@@ -190,6 +205,39 @@ async function safeCancellationDiagnostics(
     };
   } catch {
     return { unavailable: true };
+  }
+}
+
+async function resolveCancellationRoute(
+  networkMode: LiveNetworkMode,
+): Promise<LiveNetworkRoute> {
+  const proxyFile = resolve(process.cwd(), "proxies.local.txt");
+  const proxyContents = liveNetworkModeUsesProxy(networkMode)
+    ? await readFile(proxyFile, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      })
+    : "";
+  const proxies = proxyContents.split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"));
+  const routes = createLiveNetworkRoutes(proxies, {
+    includeDirect: liveNetworkModeIncludesDirect(networkMode),
+  });
+  const requestedId = process.env.CITA_CANCELLATION_ROUTE_ID?.trim();
+  if (requestedId !== undefined && requestedId !== "") {
+    const requested = routes.find(({ id }) => id === requestedId);
+    if (requested === undefined) throw new Error("CANCELLATION_ROUTE_NOT_FOUND");
+    return requested;
+  }
+  return routes[0]!;
+}
+
+function loadWorkspaceEnvironment(path: string): void {
+  try {
+    process.loadEnvFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
 

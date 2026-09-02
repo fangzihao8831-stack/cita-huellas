@@ -1,9 +1,8 @@
 import { readFile } from "node:fs/promises";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { Browser, Page } from "playwright";
+import { chromium, type Browser, type Page } from "playwright";
 
-import { launchScoutChromium } from "../../src/browser/public-entry.js";
 import { appointmentApplicantHash } from "../../src/booking/index.js";
 import {
   AppointmentIntent,
@@ -22,7 +21,8 @@ import { ReviewSummaryVerifier } from "../../src/orchestration/review-summary-ve
 let browser: Browser;
 
 beforeAll(async () => {
-  browser = await launchScoutChromium({ headless: true });
+  // Test-only DOM fixture; production browsers attach to AdsPower over CDP.
+  browser = await chromium.launch({ headless: true });
 });
 
 afterAll(async () => {

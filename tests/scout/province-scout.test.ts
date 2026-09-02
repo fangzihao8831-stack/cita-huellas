@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Browser, Page } from "playwright";
+import { chromium, type Browser, type Page } from "playwright";
 import { afterAll, beforeAll, test, vi } from "vitest";
 
 import {
   PUBLIC_ENTRY_URL,
   ensureReadOnlyNetworkGuard,
-  launchScoutChromium,
   openPublicEntry,
   parseRetryAfter,
 } from "../../src/browser/public-entry.js";
@@ -22,7 +21,8 @@ import { MAX_TIMER_DELAY_MS } from "../../src/scout/source-policy.js";
 let browser: Browser;
 
 beforeAll(async () => {
-  browser = await launchScoutChromium({ headless: true });
+  // Test-only DOM fixture; production scouts reuse the AdsPower page.
+  browser = await chromium.launch({ headless: true });
 });
 
 afterAll(async () => {
@@ -740,7 +740,7 @@ test("rejects an unsafe programmatic source before any browser contact or report
   }
 });
 
-test("uses a fresh browser context for every province", async () => {
+test("reuses the same AdsPower page for every province", async () => {
   const page = await fixturePage(entryHtml);
   const contextIds = new Set<object>();
   const inspected: string[] = [];
@@ -770,12 +770,12 @@ test("uses a fresh browser context for every province", async () => {
   });
 
   assert.deepEqual(inspected, ["Asturias", "Barcelona"]);
-  assert.equal(contextIds.size, 2);
+  assert.equal(contextIds.size, 1);
   assert.equal(matrix.results.length, 2);
   await page.close();
 });
 
-test("can bound a diagnostic run to one fresh province context", async () => {
+test("can bound a diagnostic run to one province on the shared page", async () => {
   const page = await fixturePage(entryHtml);
   const attempted: string[] = [];
   const matrix = await runProvinceScout(page, {
@@ -804,29 +804,6 @@ test("can bound a diagnostic run to one fresh province context", async () => {
   assert.deepEqual(matrix.resumeCursor?.completedProvinceCodes, []);
   assert.deepEqual(matrix.resumeCursor?.remainingProvinceCodes, ["33", "08"]);
   await page.close();
-});
-
-test("reports a fresh-context setup failure instead of reusing state", async () => {
-  const page = await fixturePage(entryHtml);
-  const spy = vi.spyOn(browser, "newContext").mockRejectedValueOnce(
-    new Error("context setup failed"),
-  );
-  try {
-    const matrix = await runProvinceScout(page, {
-      sourceUrl: "https://fixture.invalid/icpplus/index.html",
-      timeoutMs: 1_000,
-      openEntry: async (targetPage) => {
-        await targetPage.setContent(entryHtml);
-        return { httpStatus: 200 };
-      },
-    });
-    assert.equal(matrix.stoppedEarly, true);
-    assert.equal(matrix.stopReason, "PAGE_CHANGED");
-    assert.equal(matrix.results[0]?.reasonCode, "FRESH_CONTEXT_SETUP_FAILED");
-  } finally {
-    spy.mockRestore();
-    await page.close();
-  }
 });
 
 test("reports rate limiting and origin failures distinctly", async () => {

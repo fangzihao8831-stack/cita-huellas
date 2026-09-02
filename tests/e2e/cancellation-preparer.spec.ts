@@ -11,13 +11,23 @@ import {
 } from "../../src/domain/index.js";
 import {
   BrowserActionSequence,
-  createFreshRunContext,
 } from "../../src/runtime/index.js";
+import { bindFreshRunContext } from "../../src/runtime/index.js";
 
 interface CancellationFixture {
   readonly origin: string;
   readonly server: Server;
   readonly counts: { lookup: number; finalCancellation: number };
+}
+
+async function createFreshTestRunContext(
+  browser: import("playwright").Browser,
+  binding: { caseId: string; runId: string },
+) {
+  // The production runtime only adopts AdsPower's CDP context. This fixture
+  // creates an isolated Playwright context locally for pure cancellation
+  // workflow coverage; it is never used by production code.
+  return bindFreshRunContext(await browser.newContext(), binding);
 }
 
 test("从入口到取消表单，填写预约号和 NIE，但不执行最终取消", async ({
@@ -26,7 +36,7 @@ test("从入口到取消表单，填写预约号和 NIE，但不执行最终取�
   const fixture = await cancellationFixture();
   const bookingCase = testBookingCase();
   const runId = "cancel-prepare-success";
-  const session = await createFreshRunContext(browser, {
+  const session = await createFreshTestRunContext(browser, {
     caseId: bookingCase.caseId,
     runId,
   });
@@ -63,7 +73,7 @@ test("网页在填写后清空预约号时明确失败，且不执行最终取�
   const fixture = await cancellationFixture({ clearLocatorAfterFill: true });
   const bookingCase = testBookingCase();
   const runId = "cancel-prepare-cleared";
-  const session = await createFreshRunContext(browser, {
+  const session = await createFreshTestRunContext(browser, {
     caseId: bookingCase.caseId,
     runId,
   });
@@ -91,7 +101,7 @@ test("取消表单缺少预约号输入框时停止，不执行最终取消", as
   const fixture = await cancellationFixture({ missingAppointmentField: true });
   const bookingCase = testBookingCase();
   const runId = "cancel-prepare-missing-document";
-  const session = await createFreshRunContext(browser, {
+  const session = await createFreshTestRunContext(browser, {
     caseId: bookingCase.caseId,
     runId,
   });
@@ -115,7 +125,7 @@ test("点击最终取消后，网页显示预约已取消", async ({ browser }) 
   const fixture = await cancellationFixture();
   const bookingCase = testBookingCase();
   const runId = "cancel-confirm-success";
-  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  const session = await createFreshTestRunContext(browser, { caseId: bookingCase.caseId, runId });
   try {
     const cancellation = preparer(fixture.origin);
     const input = {
@@ -144,7 +154,7 @@ test("accepts a native cancellation confirmation before verifying cancellation",
   const fixture = await cancellationFixture({ nativeFinalConfirmation: true });
   const bookingCase = testBookingCase();
   const runId = "cancel-confirm-native";
-  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  const session = await createFreshTestRunContext(browser, { caseId: bookingCase.caseId, runId });
   try {
     const result = await preparer(fixture.origin).confirm({
       session,
@@ -167,7 +177,7 @@ test("checks the real cancellation checkbox and accepts the HTML confirmation", 
   const fixture = await cancellationFixture({ checkboxAndHtmlConfirmation: true });
   const bookingCase = testBookingCase();
   const runId = "cancel-confirm-real-page";
-  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  const session = await createFreshTestRunContext(browser, { caseId: bookingCase.caseId, runId });
   try {
     const result = await preparer(fixture.origin).confirm({
       session,
@@ -191,7 +201,7 @@ test("does not mistake an unrelated Aceptar button for the cancellation button",
   const fixture = await cancellationFixture({ distractingAcceptButton: true });
   const bookingCase = testBookingCase();
   const runId = "cancel-ignore-unrelated-accept";
-  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  const session = await createFreshTestRunContext(browser, { caseId: bookingCase.caseId, runId });
   try {
     const result = await preparer(fixture.origin).confirm({
       session,
@@ -212,7 +222,7 @@ test("requires chkTotal before clicking the real cancellation button", async ({ 
   const fixture = await cancellationFixture({ missingCancellationCheckbox: true });
   const bookingCase = testBookingCase();
   const runId = "cancel-requires-checkbox";
-  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  const session = await createFreshTestRunContext(browser, { caseId: bookingCase.caseId, runId });
   try {
     const cancellation = preparer(fixture.origin);
     const input = { session, bookingCase, runId, appointmentLocator: "FIX-LOC-1" };
@@ -235,7 +245,7 @@ test("native confirmation does not click an HTML Aceptar afterward", async ({ br
   });
   const bookingCase = testBookingCase();
   const runId = "cancel-native-is-exclusive";
-  const session = await createFreshRunContext(browser, { caseId: bookingCase.caseId, runId });
+  const session = await createFreshTestRunContext(browser, { caseId: bookingCase.caseId, runId });
   try {
     const result = await preparer(fixture.origin).confirm({
       session,

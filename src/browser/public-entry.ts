@@ -1,16 +1,12 @@
 import { createHash } from "node:crypto";
 
 import type {
-  Browser,
   BrowserContext,
   CDPSession,
-  LaunchOptions,
   Page,
   Response,
   WebSocketRoute,
 } from "playwright";
-
-import { launchStealthChromium } from "./profile/stealth-chromium.js";
 
 import type {
   OpenEntryResult,
@@ -638,12 +634,6 @@ export async function ensureReadOnlyNetworkGuard(
     void candidate.close().catch(() => undefined);
   });
   return api;
-}
-
-export async function launchScoutChromium(
-  options: Omit<LaunchOptions, "channel">,
-): Promise<Browser> {
-  return launchStealthChromium(options);
 }
 
 class PublicEntryNavigationError extends Error {

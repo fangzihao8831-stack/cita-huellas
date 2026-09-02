@@ -1,15 +1,9 @@
 import type {
-  Browser,
   BrowserContext,
-  BrowserContextOptions,
   Page,
 } from "playwright";
 
 import { createMaximizedPage } from "../browser/profile/maximized-page.js";
-import {
-  createNativeLiveBrowserContext,
-  stableNativeContextPreferences,
-} from "../browser/profile/native-live-context.js";
 import type { AppointmentPreferenceTier } from "../domain/index.js";
 
 export interface RunContextBinding {
@@ -38,10 +32,6 @@ export interface AppointmentSelectionMetadata {
  */
 export interface RunContextCloseOptions {
   readonly closeDelayMs?: number;
-}
-
-export interface LiveRunContextOptions extends RunContextCloseOptions {
-  readonly identityKey?: string;
 }
 
 /**
@@ -425,49 +415,6 @@ export function bindPreloadedRunContext(
     binding,
     page,
     expectedEntryUrl,
-    closeOptions,
-  );
-}
-
-/**
- * The only live entrypoint for a new run context. It preserves the real
- * browser and host identity while isolating the case/run session state.
- */
-export async function createIsolatedLiveRunContext(
-  browser: Browser,
-  binding: RunContextBinding,
-  options: BrowserContextOptions = {},
-  runOptions: LiveRunContextOptions = {},
-): Promise<RunBoundBrowserContext> {
-  if (options.storageState !== undefined) {
-    throw new BrowserContextBindingError(
-      "storageState import is forbidden for isolated booking runs",
-    );
-  }
-  const { identityKey = binding.caseId, ...closeOptions } = runOptions;
-  const context = await createNativeLiveBrowserContext(browser, {
-    ...options,
-    ...stableNativeContextPreferences(identityKey),
-  });
-  try {
-    return await bindFreshRunContext(context, binding, closeOptions);
-  } catch (error) {
-    await context.close();
-    throw error;
-  }
-}
-
-/** @deprecated Live callers must use createIsolatedLiveRunContext explicitly. */
-export function createFreshRunContext(
-  browser: Browser,
-  binding: RunContextBinding,
-  options: BrowserContextOptions = {},
-  closeOptions: RunContextCloseOptions = {},
-): Promise<RunBoundBrowserContext> {
-  return createIsolatedLiveRunContext(
-    browser,
-    binding,
-    options,
     closeOptions,
   );
 }

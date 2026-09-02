@@ -9,9 +9,6 @@ import {
   type BlockedNavigationDiagnostic,
   type ReadOnlyNetworkGuard,
 } from "../browser/public-entry.js";
-import { createMaximizedPage } from "../browser/profile/maximized-page.js";
-import { createNativeLiveBrowserContext } from "../browser/profile/native-live-context.js";
-import { createStableLiveBrowserContextOptions } from "../browser/profile/stable-live-profile.js";
 import {
   BrowserActionSequence,
   LIVE_BROWSER_ACTION_DELAY_MS,
@@ -1036,10 +1033,6 @@ export async function runProvinceScout(
     const code = canonicalPublicProvince(province.name).code;
     return code === undefined || !completedCodeSet.has(code);
   }).slice(0, options.maxProvinces ?? discovery.provinces.length);
-  const browser = page.context().browser();
-  if (browser === null) {
-    return emptyMatrix(options, generatedAt, "FRESH_CONTEXT_UNAVAILABLE", "PAGE_CHANGED");
-  }
   for (let index = 0; index < provincesToInspect.length; index += 1) {
     if (index > 0) {
       const waitMs = interProvinceDelay(delayMs, jitterMs, random);
@@ -1048,31 +1041,13 @@ export async function runProvinceScout(
 
     const province = provincesToInspect[index]!;
     let inspected: ProvinceScoutResult;
-    let freshContext: Awaited<ReturnType<typeof browser.newContext>>;
     try {
-      freshContext = await createNativeLiveBrowserContext(
-        browser,
-        createStableLiveBrowserContextOptions({
-          serviceWorkers: "block",
-          acceptDownloads: false,
-        }),
-      );
-    } catch {
-      inspected = result(
-        page,
-        province,
-        "PAGE_CHANGED",
-        "FRESH_CONTEXT_SETUP_FAILED",
-        null,
-      );
-      results.push(inspected);
-      stopReason = inspected.status;
-      break;
-    }
-      const freshPage = await createMaximizedPage(freshContext);
-    try {
-      const provinceEntry = await openEntry(freshPage, options.sourceUrl, timeoutMs);
-      inspected = await inspect(freshPage, province, {
+      // The AdsPower runtime supplies one guarded, exclusively leased page.
+      // Reopening the public entry resets the read-only guard between
+      // provinces without creating another context or browser.
+      guard.resetToEntry();
+      const provinceEntry = await openEntry(page, options.sourceUrl, timeoutMs);
+      inspected = await inspect(page, province, {
         timeoutMs,
         settleMs,
         actionSequence: actions,
@@ -1084,9 +1059,7 @@ export async function runProvinceScout(
       });
     } catch (error) {
       const failure = transportFailure(error);
-      inspected = result(freshPage, province, failure.status, failure.reasonCode, null);
-    } finally {
-      await freshContext.close();
+      inspected = result(page, province, failure.status, failure.reasonCode, null);
     }
     results.push(inspected);
     const provinceCode = canonicalPublicProvince(province.name).code;

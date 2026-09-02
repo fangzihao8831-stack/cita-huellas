@@ -4,8 +4,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
-
-import { launchStealthChromium } from "../browser/profile/stealth-chromium.js";
+import type { BrowserContext } from "playwright";
 
 export interface VerifiedPdfPublishInput {
   readonly caseId: string;
@@ -47,7 +46,10 @@ export interface PublishedPdfEvidence {
   readonly sha256: string;
 }
 
-export type HtmlReceiptPdfRenderer = (html: Buffer) => Promise<Buffer>;
+export type HtmlReceiptPdfRenderer = (
+  html: Buffer,
+  context?: BrowserContext,
+) => Promise<Buffer>;
 
 export interface PdfContentInspection {
   readonly pageCount: number;
@@ -342,28 +344,26 @@ function hasHtmlStructure(bytes: Buffer): boolean {
     text.endsWith("</html>");
 }
 
-export async function renderHtmlReceiptToPdf(html: Buffer): Promise<Buffer> {
+export async function renderHtmlReceiptToPdf(
+  html: Buffer,
+  context?: BrowserContext,
+): Promise<Buffer> {
   if (!hasHtmlStructure(html)) throw new Error("VERIFIED_HTML_REQUIRED");
-  const browser = await launchStealthChromium({ headless: true });
+  if (context === undefined) throw new Error("ADSPOWER_CONTEXT_REQUIRED");
+  const page = await context.newPage();
   try {
-    const context = await browser.newContext({ javaScriptEnabled: false });
-    try {
-      const page = await context.newPage();
-      await page.route("**/*", (route) => route.abort());
-      await page.setContent(html.toString("utf8"), {
-        waitUntil: "load",
-        timeout: 30_000,
-      });
-      return await page.pdf({
-        format: "A4",
-        printBackground: true,
-        preferCSSPageSize: true,
-      });
-    } finally {
-      await context.close();
-    }
+    await page.route("**/*", (route) => route.abort());
+    await page.setContent(html.toString("utf8"), {
+      waitUntil: "load",
+      timeout: 30_000,
+    });
+    return await page.pdf({
+      format: "A4",
+      printBackground: true,
+      preferCSSPageSize: true,
+    });
   } finally {
-    await browser.close();
+    await page.close();
   }
 }
 
