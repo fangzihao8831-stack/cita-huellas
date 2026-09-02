@@ -139,6 +139,7 @@ export function liveNetworkSettingsFromUnifiedSettings(
     threads: settings.runtime.concurrentBrowsers,
     routeCooldownSeconds: settings.network.routeCooldownSeconds,
     cycleDelaySeconds: settings.runtime.attemptIntervalSeconds,
+    protectedIds: Object.freeze([...settings.profiles.protectedIds]),
     // AdsPower owns persistent profiles for every live attempt. Keep these
     // transitional fields until the runtime API consumes the v2 profile
     // contract directly.
