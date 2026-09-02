@@ -103,3 +103,7 @@ Fix round 1 implementation, tests, and wiring: `ae53045`.
   automated tests use deterministic Playwright fixtures.
 - Outside-window continuation/history decisions remain owned by the lifecycle
   task.
+- A fresh full `npm test` rerun after the fix completed 960/963 tests; three
+  unrelated persistent-Chromium cleanup cases failed with Windows `EBUSY`/`EPERM`
+  profile-lock errors. The focused Task 3 suite and 48 verification e2e tests
+  remained green.
