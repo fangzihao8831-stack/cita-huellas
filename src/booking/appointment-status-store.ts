@@ -45,18 +45,47 @@ export interface DiscordDeliveryState {
   readonly updatedAt: string;
 }
 
-export interface AppointmentStatusRecord {
-  readonly schemaVersion: 1;
+/**
+ * All post-confirmation state belongs to the appointment that produced it.
+ * The locator in `confirmation` is the immutable history key.
+ */
+export interface AppointmentHistoryEntry {
+  readonly confirmation: ConfirmedAppointment;
+  readonly pdf: PdfDeliveryState;
+  readonly discord: DiscordDeliveryState;
+}
+
+/** Backwards-compatible name for consumers that call an entry an appointment. */
+export type AppointmentRecord = AppointmentHistoryEntry;
+
+interface AppointmentStatusRecordCore {
+  readonly schemaVersion: 2;
   readonly applicantId: string;
   readonly fingerprint: string;
   readonly latestAttempt: AppointmentAttempt;
-  readonly appointment: {
-    readonly state: AppointmentState;
-    readonly confirmation: ConfirmedAppointment | null;
-  };
-  readonly pdf: PdfDeliveryState;
-  readonly discord: DiscordDeliveryState;
+  readonly appointments: readonly AppointmentHistoryEntry[];
+  /** Present only while a result is awaiting authoritative reconciliation. */
+  readonly appointmentState?: AppointmentState;
   readonly updatedAt: string;
+}
+
+interface LegacyAppointmentView {
+  readonly state: AppointmentState;
+  readonly confirmation: ConfirmedAppointment | null;
+}
+
+/**
+ * Schema-v2 records expose the ordered history. The non-enumerable legacy
+ * views keep the first recovery implementation source-compatible while the
+ * on-disk JSON contains only the v2 shape.
+ */
+export interface AppointmentStatusRecord extends AppointmentStatusRecordCore {
+  /** @deprecated Use `appointments` and `latestAppointment`. */
+  readonly appointment: LegacyAppointmentView;
+  /** @deprecated Use `appointmentByLocator(record, locator)?.pdf`. */
+  readonly pdf: PdfDeliveryState;
+  /** @deprecated Use `appointmentByLocator(record, locator)?.discord`. */
+  readonly discord: DiscordDeliveryState;
 }
 
 export interface AppointmentStatusIdentity {
@@ -66,8 +95,16 @@ export interface AppointmentStatusIdentity {
 }
 
 export interface AppointmentConfirmationInput extends ConfirmedAppointment {}
-export interface PdfStatusUpdate extends PdfDeliveryState {}
-export interface DiscordStatusUpdate extends DiscordDeliveryState {}
+
+/** A PDF update may carry its locator inline for explicit scoping. */
+export interface PdfStatusUpdate extends PdfDeliveryState {
+  readonly locator?: string;
+}
+
+/** A Discord update may carry its locator inline for explicit scoping. */
+export interface DiscordStatusUpdate extends DiscordDeliveryState {
+  readonly locator?: string;
+}
 
 export interface AppointmentStatusStoreFileSystem {
   readonly mkdir?: typeof mkdir;
@@ -109,10 +146,14 @@ export class AppointmentStatusStore {
     if (record.applicantId !== applicantId || record.fingerprint !== fingerprint) {
       throw new Error("APPOINTMENT_STATUS_IDENTITY_MISMATCH");
     }
-    return structuredClone(record);
+    return cloneRecord(record);
   }
 
-  public async save(record: AppointmentStatusRecord): Promise<void> {
+  /**
+   * Validation accepts unknown input deliberately: persisted data is an
+   * untrusted boundary and malformed records must fail closed at runtime.
+   */
+  public async save(record: unknown): Promise<void> {
     const validated = validateRecord(record);
     const file = appointmentStatusFile(
       this.directory,
@@ -169,8 +210,8 @@ export function createAppointmentStatusRecord(
   const applicantId = requireApplicantId(identity.applicantId);
   const fingerprint = requireFingerprint(identity.fingerprint);
   const updatedAt = requireTimestamp(identity.updatedAt, "updatedAt");
-  return {
-    schemaVersion: 1,
+  return decorateRecord({
+    schemaVersion: 2,
     applicantId,
     fingerprint,
     latestAttempt: {
@@ -180,11 +221,34 @@ export function createAppointmentStatusRecord(
       route: null,
       updatedAt,
     },
-    appointment: { state: "NONE", confirmation: null },
-    pdf: { status: "PENDING", evidence: null, failureReason: null, updatedAt },
-    discord: { status: "PENDING", failureReason: null, updatedAt },
+    appointments: [],
     updatedAt,
-  };
+  });
+}
+
+/** Returns a defensive copy of the newest appointment history entry. */
+export function latestAppointment(
+  record: AppointmentStatusRecord,
+): AppointmentHistoryEntry | null {
+  const current = validateRecord(record);
+  const latest = current.appointments.at(-1);
+  return latest === undefined ? null : structuredClone(latest);
+}
+
+/** Returns a defensive copy of the appointment identified by its locator. */
+export function appointmentByLocator(
+  record: AppointmentStatusRecord,
+  locator: string,
+): AppointmentHistoryEntry | null {
+  const current = validateRecord(record);
+  const key = requireNonEmptyString(locator, "locator");
+  const found = current.appointments.find(({ confirmation }) => confirmation.locator === key);
+  return found === undefined ? null : structuredClone(found);
+}
+
+/** A public read-time normalizer for callers that receive raw status JSON. */
+export function normalizeAppointmentStatusRecord(value: unknown): AppointmentStatusRecord {
+  return validateRecord(value);
 }
 
 /** Returns a new record with the latest website-attempt outcome. */
@@ -194,11 +258,11 @@ export function withAttemptOutcome(
 ): AppointmentStatusRecord {
   const current = validateRecord(record);
   const latestAttempt = validateAttempt(attempt);
-  return {
-    ...current,
+  return decorateRecord({
+    ...coreRecord(current),
     latestAttempt,
     updatedAt: latestAttempt.updatedAt,
-  };
+  });
 }
 
 /** Marks a submission result as unknown until authoritative reconciliation. */
@@ -207,19 +271,19 @@ export function withAppointmentResultUnknown(
   updatedAt: string,
 ): AppointmentStatusRecord {
   const current = validateRecord(record);
-  if (current.appointment.state === "CONFIRMED") {
+  if (current.appointments.length > 0 || current.appointmentState === "CONFIRMED") {
     throw new Error("CONFIRMED_APPOINTMENT_CANNOT_BECOME_UNKNOWN");
   }
-  return {
-    ...current,
-    appointment: { state: "RESULT_UNKNOWN", confirmation: null },
+  return decorateRecord({
+    ...coreRecord(current),
+    appointmentState: "RESULT_UNKNOWN",
     updatedAt: requireTimestamp(updatedAt, "updatedAt"),
-  };
+  });
 }
 
 /**
- * Confirmation is locator-idempotent. A repeat observation of the same
- * appointment cannot reset already-persisted PDF or Discord delivery state.
+ * Appends a confirmation by locator, or returns an unchanged clone when the
+ * exact locator and immutable facts have already been observed.
  */
 export function withAppointmentConfirmation(
   record: AppointmentStatusRecord,
@@ -227,52 +291,232 @@ export function withAppointmentConfirmation(
 ): AppointmentStatusRecord {
   const current = validateRecord(record);
   const validated = validateConfirmation(confirmation);
-  if (current.appointment.state === "CONFIRMED") {
-    if (current.appointment.confirmation!.locator !== validated.locator) {
+  const existing = current.appointments.find(
+    ({ confirmation: item }) => item.locator === validated.locator,
+  );
+  if (existing !== undefined) {
+    if (!sameConfirmation(existing.confirmation, validated)) {
       throw new Error("APPOINTMENT_LOCATOR_CONFLICT");
     }
-    return structuredClone(current);
+    return cloneRecord(current);
   }
-  return {
-    ...current,
-    appointment: { state: "CONFIRMED", confirmation: validated },
-    updatedAt: validated.confirmedAt,
+
+  const { appointmentState: _appointmentState, ...withoutState } = coreRecord(current);
+  const entry: AppointmentHistoryEntry = {
+    confirmation: validated,
+    pdf: pendingPdfStatus(validated.confirmedAt),
+    discord: pendingDiscordStatus(validated.confirmedAt),
   };
+  return decorateRecord({
+    ...withoutState,
+    appointments: [...current.appointments.map((item) => structuredClone(item)), entry],
+    updatedAt: validated.confirmedAt,
+  });
 }
 
 export function withPdfStatus(
   record: AppointmentStatusRecord,
   pdf: PdfStatusUpdate,
+): AppointmentStatusRecord;
+export function withPdfStatus(
+  record: AppointmentStatusRecord,
+  locator: string,
+  pdf: PdfDeliveryState,
+): AppointmentStatusRecord;
+export function withPdfStatus(
+  record: AppointmentStatusRecord,
+  pdf: PdfDeliveryState,
+  locator: string,
+): AppointmentStatusRecord;
+export function withPdfStatus(
+  record: AppointmentStatusRecord,
+  locatorOrPdf: string | PdfStatusUpdate,
+  pdfOrLocator?: PdfDeliveryState | string,
 ): AppointmentStatusRecord {
   const current = validateRecord(record);
-  if (current.appointment.state !== "CONFIRMED") {
+  if (current.appointments.length === 0) {
     throw new Error("PDF_STATUS_REQUIRES_CONFIRMED_APPOINTMENT");
   }
-  const validated = validatePdfStatus(pdf);
-  return { ...current, pdf: validated, updatedAt: validated.updatedAt };
+  const { locator, update } = scopedUpdate(locatorOrPdf, pdfOrLocator, "pdf");
+  const validated = validatePdfStatus(stripScopeLocator(update));
+  return updateAppointmentEntry(current, locator, {
+    pdf: validated,
+    updatedAt: validated.updatedAt,
+  });
 }
 
 export function withDiscordStatus(
   record: AppointmentStatusRecord,
   discord: DiscordStatusUpdate,
+): AppointmentStatusRecord;
+export function withDiscordStatus(
+  record: AppointmentStatusRecord,
+  locator: string,
+  discord: DiscordDeliveryState,
+): AppointmentStatusRecord;
+export function withDiscordStatus(
+  record: AppointmentStatusRecord,
+  discord: DiscordDeliveryState,
+  locator: string,
+): AppointmentStatusRecord;
+export function withDiscordStatus(
+  record: AppointmentStatusRecord,
+  locatorOrDiscord: string | DiscordStatusUpdate,
+  discordOrLocator?: DiscordDeliveryState | string,
 ): AppointmentStatusRecord {
   const current = validateRecord(record);
-  if (current.appointment.state !== "CONFIRMED") {
+  if (current.appointments.length === 0) {
     throw new Error("DISCORD_STATUS_REQUIRES_CONFIRMED_APPOINTMENT");
   }
-  const validated = validateDiscordStatus(discord);
-  return { ...current, discord: validated, updatedAt: validated.updatedAt };
+  const { locator, update } = scopedUpdate(locatorOrDiscord, discordOrLocator, "discord");
+  const validated = validateDiscordStatus(stripScopeLocator(update));
+  return updateAppointmentEntry(current, locator, {
+    discord: validated,
+    updatedAt: validated.updatedAt,
+  });
+}
+
+function scopedUpdate(
+  locatorOrUpdate: string | PdfStatusUpdate | DiscordStatusUpdate,
+  updateOrLocator: PdfDeliveryState | DiscordDeliveryState | string | undefined,
+  kind: "pdf" | "discord",
+): { readonly locator: string; readonly update: PdfDeliveryState | DiscordDeliveryState } {
+  let locator: string | undefined;
+  let update: PdfDeliveryState | DiscordDeliveryState;
+  if (typeof locatorOrUpdate === "string") {
+    locator = requireNonEmptyString(locatorOrUpdate, "locator");
+    if (typeof updateOrLocator === "string" || updateOrLocator === undefined) {
+      throw new Error(`${kind.toUpperCase()}_STATUS_UPDATE_REQUIRED`);
+    }
+    update = updateOrLocator;
+    if (isObject(update) && "locator" in update && update.locator !== undefined) {
+      const normalizedInline = requireNonEmptyString(update.locator, "locator");
+      if (locator !== normalizedInline) {
+        throw new Error("APPOINTMENT_LOCATOR_CONFLICT");
+      }
+    }
+  } else {
+    update = locatorOrUpdate;
+    if (typeof updateOrLocator === "string") {
+      locator = requireNonEmptyString(updateOrLocator, "locator");
+    }
+    const inlineLocator = isObject(locatorOrUpdate) && "locator" in locatorOrUpdate
+      ? locatorOrUpdate.locator
+      : undefined;
+    if (inlineLocator !== undefined) {
+      const normalizedInline = requireNonEmptyString(inlineLocator, "locator");
+      if (locator !== undefined && locator !== normalizedInline) {
+        throw new Error("APPOINTMENT_LOCATOR_CONFLICT");
+      }
+      locator = normalizedInline;
+    }
+  }
+  return {
+    locator: locator ?? "",
+    update,
+  };
+}
+
+function stripScopeLocator(
+  update: PdfDeliveryState | DiscordDeliveryState,
+): PdfDeliveryState | DiscordDeliveryState {
+  if (!isObject(update)) invalidRecord();
+  if (!("locator" in update)) return update as PdfDeliveryState | DiscordDeliveryState;
+  const { locator: _locator, ...status } = update;
+  return status;
+}
+
+function updateAppointmentEntry(
+  current: AppointmentStatusRecord,
+  locator: string,
+  update: {
+    readonly pdf?: PdfDeliveryState;
+    readonly discord?: DiscordDeliveryState;
+    readonly updatedAt: string;
+  },
+): AppointmentStatusRecord {
+  if (locator === "") {
+    const latest = current.appointments.at(-1);
+    if (latest === undefined) {
+      throw new Error("PDF_STATUS_REQUIRES_CONFIRMED_APPOINTMENT");
+    }
+    locator = latest.confirmation.locator;
+  }
+  let found = false;
+  const appointments = current.appointments.map((entry) => {
+    if (entry.confirmation.locator !== locator) return structuredClone(entry);
+    found = true;
+    return {
+      confirmation: structuredClone(entry.confirmation),
+      pdf: update.pdf === undefined ? structuredClone(entry.pdf) : update.pdf,
+      discord: update.discord === undefined ? structuredClone(entry.discord) : update.discord,
+    };
+  });
+  if (!found) throw new Error("APPOINTMENT_LOCATOR_NOT_FOUND");
+  return decorateRecord({
+    ...coreRecord(current),
+    appointments,
+    updatedAt: requireTimestamp(update.updatedAt, "updatedAt"),
+  });
 }
 
 function parseRecord(raw: string): AppointmentStatusRecord {
+  let value: unknown;
   try {
-    return validateRecord(JSON.parse(raw) as unknown);
+    value = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error("INVALID_APPOINTMENT_STATUS_RECORD");
+  }
+  try {
+    return normalizeAppointmentStatusRecord(value);
   } catch {
     throw new Error("INVALID_APPOINTMENT_STATUS_RECORD");
   }
 }
 
 function validateRecord(value: unknown): AppointmentStatusRecord {
+  if (!isObject(value)) invalidRecord();
+  const schemaVersion = (value as Record<string, unknown>).schemaVersion;
+  if (schemaVersion === 1) return migrateLegacyRecord(value);
+  if (schemaVersion === 2) return validateV2Record(value);
+  invalidRecord();
+}
+
+function migrateLegacyRecord(value: unknown): AppointmentStatusRecord {
+  const legacy = validateLegacyRecord(value);
+  const core = {
+    schemaVersion: 2 as const,
+    applicantId: legacy.applicantId,
+    fingerprint: legacy.fingerprint,
+    latestAttempt: legacy.latestAttempt,
+    appointments: legacy.appointment.state === "CONFIRMED"
+      ? [{
+          confirmation: legacy.appointment.confirmation!,
+          pdf: legacy.pdf,
+          discord: legacy.discord,
+        }]
+      : [],
+    updatedAt: legacy.updatedAt,
+  };
+  if (legacy.appointment.state === "RESULT_UNKNOWN") {
+    return decorateRecord({ ...core, appointmentState: "RESULT_UNKNOWN" });
+  }
+  return decorateRecord(core);
+}
+
+function validateLegacyRecord(value: unknown): {
+  readonly schemaVersion: 1;
+  readonly applicantId: string;
+  readonly fingerprint: string;
+  readonly latestAttempt: AppointmentAttempt;
+  readonly appointment: {
+    readonly state: AppointmentState;
+    readonly confirmation: ConfirmedAppointment | null;
+  };
+  readonly pdf: PdfDeliveryState;
+  readonly discord: DiscordDeliveryState;
+  readonly updatedAt: string;
+} {
   const record = objectWithKeys(value, [
     "schemaVersion", "applicantId", "fingerprint", "latestAttempt", "appointment",
     "pdf", "discord", "updatedAt",
@@ -299,6 +543,51 @@ function validateRecord(value: unknown): AppointmentStatusRecord {
   };
 }
 
+function validateV2Record(value: unknown): AppointmentStatusRecord {
+  const record = objectWithKeys(value, [
+    "schemaVersion", "applicantId", "fingerprint", "latestAttempt", "appointments", "updatedAt",
+  ], ["appointmentState"]);
+  if (record.schemaVersion !== 2 || !Array.isArray(record.appointments)) invalidRecord();
+  const appointments = record.appointments.map(validateAppointmentHistoryEntry);
+  const locators = new Set<string>();
+  for (const entry of appointments) {
+    if (locators.has(entry.confirmation.locator)) invalidRecord();
+    locators.add(entry.confirmation.locator);
+  }
+  const appointmentState = record.appointmentState;
+  if (
+    appointmentState !== undefined &&
+    appointmentState !== "NONE" &&
+    appointmentState !== "RESULT_UNKNOWN" &&
+    appointmentState !== "CONFIRMED"
+  ) {
+    invalidRecord();
+  }
+  if (appointmentState === "RESULT_UNKNOWN" && appointments.length > 0) invalidRecord();
+  if (appointmentState === "NONE" && appointments.length > 0) invalidRecord();
+  if (appointmentState === "CONFIRMED" && appointments.length === 0) invalidRecord();
+  const core: AppointmentStatusRecordCore = {
+    schemaVersion: 2,
+    applicantId: requireApplicantId(record.applicantId),
+    fingerprint: requireFingerprint(record.fingerprint),
+    latestAttempt: validateAttempt(record.latestAttempt),
+    appointments,
+    updatedAt: requireTimestamp(record.updatedAt, "updatedAt"),
+  };
+  return appointmentState === undefined
+    ? decorateRecord(core)
+    : decorateRecord({ ...core, appointmentState });
+}
+
+function validateAppointmentHistoryEntry(value: unknown): AppointmentHistoryEntry {
+  const entry = objectWithKeys(value, ["confirmation", "pdf", "discord"]);
+  return {
+    confirmation: validateConfirmation(entry.confirmation),
+    pdf: validatePdfStatus(entry.pdf),
+    discord: validateDiscordStatus(entry.discord),
+  };
+}
+
 function validateAttempt(value: unknown): AppointmentAttempt {
   const attempt = objectWithKeys(value, [
     "outcome", "reason", "province", "route", "updatedAt",
@@ -312,7 +601,10 @@ function validateAttempt(value: unknown): AppointmentAttempt {
   };
 }
 
-function validateAppointment(value: unknown): AppointmentStatusRecord["appointment"] {
+function validateAppointment(value: unknown): {
+  readonly state: AppointmentState;
+  readonly confirmation: ConfirmedAppointment | null;
+} {
   const appointment = objectWithKeys(value, ["state", "confirmation"]);
   if (appointment.state === "NONE" || appointment.state === "RESULT_UNKNOWN") {
     if (appointment.confirmation !== null) invalidRecord();
@@ -386,13 +678,94 @@ function validateDiscordStatus(value: unknown): DiscordDeliveryState {
   };
 }
 
-function objectWithKeys(value: unknown, keys: readonly string[]): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) invalidRecord();
+function objectWithKeys(
+  value: unknown,
+  keys: readonly string[],
+  optionalKeys: readonly string[] = [],
+): Record<string, unknown> {
+  if (!isObject(value)) invalidRecord();
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).length !== keys.length || !keys.every((key) => key in record)) {
+  const allowed = new Set([...keys, ...optionalKeys]);
+  if (
+    Object.keys(record).some((key) => !allowed.has(key)) ||
+    !keys.every((key) => key in record)
+  ) {
     invalidRecord();
   }
   return record;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function coreRecord(record: AppointmentStatusRecord): AppointmentStatusRecordCore {
+  const { appointment: _appointment, pdf: _pdf, discord: _discord, ...core } = record;
+  return core;
+}
+
+function cloneRecord(record: AppointmentStatusRecord): AppointmentStatusRecord {
+  return decorateRecord(structuredClone(coreRecord(record)));
+}
+
+function decorateRecord(core: AppointmentStatusRecordCore): AppointmentStatusRecord {
+  const record = core as AppointmentStatusRecord;
+  Object.defineProperties(record, {
+    appointment: {
+      configurable: false,
+      enumerable: false,
+      get: () => legacyAppointmentView(record),
+    },
+    pdf: {
+      configurable: false,
+      enumerable: false,
+      get: () => latestAppointmentView(record)?.pdf ?? pendingPdfStatus(record.updatedAt),
+    },
+    discord: {
+      configurable: false,
+      enumerable: false,
+      get: () => latestAppointmentView(record)?.discord ?? pendingDiscordStatus(record.updatedAt),
+    },
+  });
+  return record;
+}
+
+function legacyAppointmentView(record: AppointmentStatusRecord): LegacyAppointmentView {
+  const latest = latestAppointmentView(record);
+  return {
+    state: record.appointmentState ?? (
+      latest === null
+        ? (isUnknownAttempt(record.latestAttempt) ? "RESULT_UNKNOWN" : "NONE")
+        : "CONFIRMED"
+    ),
+    confirmation: latest === null ? null : latest.confirmation,
+  };
+}
+
+function latestAppointmentView(record: AppointmentStatusRecord): AppointmentHistoryEntry | null {
+  return record.appointments.at(-1) ?? null;
+}
+
+function isUnknownAttempt(attempt: AppointmentAttempt): boolean {
+  return attempt.outcome === "SUBMIT_RESULT_UNKNOWN" || attempt.outcome === "RESULT_UNKNOWN";
+}
+
+function pendingPdfStatus(updatedAt: string): PdfDeliveryState {
+  return { status: "PENDING", evidence: null, failureReason: null, updatedAt };
+}
+
+function pendingDiscordStatus(updatedAt: string): DiscordDeliveryState {
+  return { status: "PENDING", failureReason: null, updatedAt };
+}
+
+function sameConfirmation(left: ConfirmedAppointment, right: ConfirmedAppointment): boolean {
+  return left.locator === right.locator &&
+    left.date === right.date &&
+    left.time === right.time &&
+    left.office === right.office &&
+    left.procedure === right.procedure &&
+    left.province === right.province &&
+    left.documentNumber === right.documentNumber;
 }
 
 function requireApplicantId(value: unknown): string {

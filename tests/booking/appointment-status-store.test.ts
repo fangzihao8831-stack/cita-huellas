@@ -6,8 +6,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   AppointmentStatusStore,
+  appointmentByLocator,
   appointmentStatusFile,
   createAppointmentStatusRecord,
+  latestAppointment,
   withAppointmentConfirmation,
   withAttemptOutcome,
   withDiscordStatus,
@@ -23,6 +25,85 @@ describe("AppointmentStatusStore", () => {
     const store = new AppointmentStatusStore(await fixtureDirectory());
 
     await expect(store.load(applicantId, fingerprint)).resolves.toBeNull();
+  });
+
+  it("migrates a schema-v1 confirmation and delivery state without rewriting the source file", async () => {
+    const directory = await fixtureDirectory();
+    const file = appointmentStatusFile(directory, applicantId, fingerprint);
+    const legacy = legacyConfirmedRecord();
+    const raw = JSON.stringify(legacy);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, raw, "utf8");
+
+    const loaded = await new AppointmentStatusStore(directory).load(applicantId, fingerprint);
+
+    expect(loaded).not.toBeNull();
+    expect(loaded!.schemaVersion).toBe(2);
+    expect(loaded!.appointments).toEqual([{
+      confirmation: legacy.appointment.confirmation,
+      pdf: legacy.pdf,
+      discord: legacy.discord,
+    }]);
+    expect(latestAppointment(loaded!)).toEqual(loaded!.appointments[0]);
+    expect(appointmentByLocator(loaded!, "LOC-1")).toEqual(loaded!.appointments[0]);
+    await expect(readFile(file, "utf8")).resolves.toBe(raw);
+  });
+
+  it("appends a second locator while preserving the first history entry", () => {
+    const first = withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId,
+        fingerprint,
+        updatedAt: "2026-08-27T10:00:00.000Z",
+      }),
+      confirmation(),
+    );
+    const secondConfirmation = {
+      ...confirmation(),
+      locator: "LOC-2",
+      date: "2026-09-02",
+      confirmedAt: "2026-08-28T10:02:00.000Z",
+    };
+
+    const second = withAppointmentConfirmation(first, secondConfirmation);
+
+    expect(second.appointments).toHaveLength(2);
+    expect(appointmentByLocator(second, "LOC-1")!.confirmation).toEqual(confirmation());
+    expect(appointmentByLocator(second, "LOC-2")!.confirmation).toEqual(secondConfirmation);
+    expect(latestAppointment(second)!.confirmation).toEqual(secondConfirmation);
+  });
+
+  it("treats an exact repeated locator observation as idempotent", () => {
+    const first = withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId,
+        fingerprint,
+        updatedAt: "2026-08-27T10:00:00.000Z",
+      }),
+      confirmation(),
+    );
+
+    const repeated = withAppointmentConfirmation(first, confirmation());
+
+    expect(repeated).toEqual(first);
+    expect(repeated).not.toBe(first);
+  });
+
+  it("fails closed when a repeated locator has contradictory immutable facts", () => {
+    const first = withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId,
+        fingerprint,
+        updatedAt: "2026-08-27T10:00:00.000Z",
+      }),
+      confirmation(),
+    );
+
+    expect(() => withAppointmentConfirmation(first, {
+      ...confirmation(),
+      office: "OFICINA DISTINTA",
+    })).toThrow("APPOINTMENT_LOCATOR_CONFLICT");
+    expect(appointmentByLocator(first, "LOC-1")!.confirmation.office).toBe("OFICINA SORIA");
   });
 
   it("atomically round-trips a valid record without exposing mutable state", async () => {
@@ -299,8 +380,6 @@ describe("AppointmentStatusStore", () => {
 
     const repeated = withAppointmentConfirmation(progressed, {
       ...confirmation(),
-      office: "A later lookup must not reset PDF or Discord state",
-      confirmedAt: "2026-08-27T10:05:00.000Z",
     });
 
     expect(repeated).toEqual(progressed);
@@ -342,6 +421,38 @@ function confirmation() {
     province: "SORIA",
     confirmedAt: "2026-08-27T10:02:00.000Z",
     documentNumber: "X1234567A",
+  };
+}
+
+function legacyConfirmedRecord() {
+  return {
+    schemaVersion: 1,
+    applicantId,
+    fingerprint,
+    latestAttempt: {
+      outcome: "CONFIRMED",
+      reason: null,
+      province: "SORIA",
+      route: "DIRECT",
+      updatedAt: "2026-08-27T10:01:00.000Z",
+    },
+    appointment: { state: "CONFIRMED", confirmation: confirmation() },
+    pdf: {
+      status: "SAVED" as const,
+      evidence: {
+        uri: "file:///receipts/LOC-1.pdf",
+        sha256: `sha256:${"b".repeat(64)}`,
+        byteLength: 128,
+      },
+      failureReason: null,
+      updatedAt: "2026-08-27T10:03:00.000Z",
+    },
+    discord: {
+      status: "SENT" as const,
+      failureReason: null,
+      updatedAt: "2026-08-27T10:04:00.000Z",
+    },
+    updatedAt: "2026-08-27T10:04:00.000Z",
   };
 }
 
