@@ -8,6 +8,7 @@ import {
   fillVerificationAnswer,
   reloadVerificationChallenge,
   verification,
+  type VerificationAppointmentSelection,
 } from "../../src/interaction/verification.js";
 import {
   CapabilityExtractor,
@@ -770,6 +771,14 @@ test("ranks Barcelona HUECO slots by the shared preference tier", async ({
     </script>
   `);
 
+  let selectedMetadata: {
+    readonly date: string;
+    readonly time: string;
+    readonly preferenceTier: string;
+    readonly idealDate: boolean;
+    readonly idealTime: boolean;
+    readonly slotId?: string;
+  } | undefined;
   await advanceAfterVerification(page, {
     timeoutMs: 2_000,
     appointmentWindow: {
@@ -777,11 +786,52 @@ test("ranks Barcelona HUECO slots by the shared preference tier", async ({
       dateTo: "2026-10-06",
       dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
     },
+    onSlotSelected: (selection: VerificationAppointmentSelection) => {
+      selectedMetadata = selection;
+    },
   } as never);
 
   expect(await page.evaluate(
     () => (window as unknown as { selectedSlot: string | null }).selectedSlot,
   )).toBe("HUECO4");
+  expect(selectedMetadata).toEqual({
+    date: "2026-10-06",
+    time: "10:00",
+    preferenceTier: "IDEAL_DATE_IDEAL_TIME",
+    idealDate: true,
+    idealTime: true,
+    slotId: "HUECO4",
+  });
+});
+
+test("does not swallow required HUECO selection persistence failures", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <table id="VistaMapa_Datatable">
+      <thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead>
+      <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+    </table>
+    <section id="review" hidden>Revisión de la cita</section>
+    <script>
+      document.querySelector("#HUECO1").addEventListener("click", (event) => {
+        event.preventDefault();
+        document.querySelector("#review").hidden = false;
+      });
+    </script>
+  `);
+
+  await expect(advanceAfterVerification(page, {
+    timeoutMs: 2_000,
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-06",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+    onSlotSelected: () => {
+      throw new Error("selection persistence failed");
+    },
+  } as never)).rejects.toMatchObject({ code: "VERIFICATION_ADVANCE_FAILED" });
 });
 
 test("selects a Barcelona HUECO anchor even when it has no explicit ARIA role", async ({
@@ -1012,6 +1062,53 @@ test("keeps scanning ideal Barcelona dates when the current ideal slot has anoth
   discardVerification(captured);
 });
 
+test("globally ranks every scanned Barcelona date and leaves the winning date displayed", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <table class="ui-datepicker-calendar"><tbody><tr>
+        <td data-handler="selectDay" data-month="9" data-year="2026"><a href="#">6</a></td>
+        <td data-handler="selectDay" data-month="9" data-year="2026"><a href="#">8</a></td>
+      </tr></tbody></table>
+      <p>Introduzca el código de verificación</p>
+      <img alt="captcha" width="220" height="80" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <input id="captcha" name="txtCaptcha">
+      <table id="VistaMapa_Datatable">
+        <thead><tr><th></th><th class="colFecha0">05/10/2026</th></tr></thead>
+        <tbody><tr><th id="time">10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+    </main>
+    <script>
+      window.selectedDays = [];
+      for (const day of document.querySelectorAll('[data-handler="selectDay"] a')) {
+        day.addEventListener("click", (event) => {
+          event.preventDefault();
+          window.selectedDays.push(day.textContent);
+          document.querySelector("th.colFecha0").textContent =
+            day.textContent + "/10/2026";
+          document.querySelector("#time").textContent = "14:00";
+        });
+      }
+    </script>
+  `);
+
+  const captured = await verification(page, {
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-08",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { selectedDays: string[] }).selectedDays,
+  )).toEqual(["6", "8", "6"]);
+  await expect(page.locator("th.colFecha0")).toHaveText("6/10/2026");
+  expect(captured).not.toBeNull();
+  discardVerification(captured);
+});
+
 test("navigates Barcelona calendar months while scanning the ideal date window", async ({
   page,
 }) => {
@@ -1088,7 +1185,7 @@ test("restores the selected Barcelona HUECO after a CAPTCHA refresh", async ({
         event.preventDefault();
         document.querySelector("#txtIdCita").value = "";
         document.querySelector("#VistaMapa_Datatable").innerHTML =
-          '<tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>';
+          '<thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead><tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>';
         document.querySelector('img[alt="captcha"]').src = ${JSON.stringify(reloadedCaptcha)};
         document.querySelector("#HUECO1").addEventListener("click", (slotEvent) => {
           slotEvent.preventDefault();
@@ -1105,6 +1202,93 @@ test("restores the selected Barcelona HUECO after a CAPTCHA refresh", async ({
     () => (window as unknown as { huecoClicks: number }).huecoClicks,
   )).toBe(1);
   await expect(page.locator("#txtIdCita")).toHaveValue("HUECO1");
+});
+
+test("fails closed when the selected Barcelona HUECO is missing after a CAPTCHA refresh", async ({
+  page,
+}) => {
+  const reloadedCaptcha = "data:image/svg+xml," + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text y="30">NEW12</text></svg>',
+  );
+  await page.setContent(`
+    <form>
+      <input id="txtIdCita" type="hidden" value="HUECO1">
+      <table id="VistaMapa_Datatable"><thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead>
+        <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+      <img alt="captcha" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <a href="#" title="Recargar Captcha">Recargar Captcha</a>
+    </form>
+    <script>
+      document.querySelector('a[title="Recargar Captcha"]').addEventListener("click", (event) => {
+        event.preventDefault();
+        document.querySelector("#VistaMapa_Datatable").innerHTML =
+          '<tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO2" role="button" href="#">LIBRE</a></td></tr></tbody>';
+        document.querySelector('img[alt="captcha"]').src = ${JSON.stringify(reloadedCaptcha)};
+      });
+    </script>
+  `);
+
+  await expect(reloadVerificationChallenge(page, { timeoutMs: 250 }))
+    .rejects.toMatchObject({ code: "VERIFICATION_RELOAD_FAILED" });
+});
+
+test("fails closed when the selected Barcelona HUECO changes date after a CAPTCHA refresh", async ({
+  page,
+}) => {
+  const reloadedCaptcha = "data:image/svg+xml," + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text y="30">NEW13</text></svg>',
+  );
+  await page.setContent(`
+    <form>
+      <input id="txtIdCita" type="hidden" value="HUECO1">
+      <table id="VistaMapa_Datatable"><thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead>
+        <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+      <img alt="captcha" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <a href="#" title="Recargar Captcha">Recargar Captcha</a>
+    </form>
+    <script>
+      document.querySelector('a[title="Recargar Captcha"]').addEventListener("click", (event) => {
+        event.preventDefault();
+        document.querySelector("#VistaMapa_Datatable").innerHTML =
+          '<thead><tr><th></th><th class="colFecha0">07/10/2026</th></tr></thead><tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>';
+        document.querySelector('img[alt="captcha"]').src = ${JSON.stringify(reloadedCaptcha)};
+      });
+    </script>
+  `);
+
+  await expect(reloadVerificationChallenge(page, { timeoutMs: 250 }))
+    .rejects.toMatchObject({ code: "VERIFICATION_RELOAD_FAILED" });
+});
+
+test("fails closed when the selected Barcelona HUECO is hidden after a CAPTCHA refresh", async ({
+  page,
+}) => {
+  const reloadedCaptcha = "data:image/svg+xml," + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text y="30">NEW14</text></svg>',
+  );
+  await page.setContent(`
+    <form>
+      <input id="txtIdCita" type="hidden" value="HUECO1">
+      <table id="VistaMapa_Datatable"><thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead>
+        <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+      <img alt="captcha" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <a href="#" title="Recargar Captcha">Recargar Captcha</a>
+    </form>
+    <script>
+      document.querySelector('a[title="Recargar Captcha"]').addEventListener("click", (event) => {
+        event.preventDefault();
+        document.querySelector("#VistaMapa_Datatable").innerHTML =
+          '<thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead><tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" style="display:none" href="#">LIBRE</a></td></tr></tbody>';
+        document.querySelector('img[alt="captcha"]').src = ${JSON.stringify(reloadedCaptcha)};
+      });
+    </script>
+  `);
+
+  await expect(reloadVerificationChallenge(page, { timeoutMs: 250 }))
+    .rejects.toMatchObject({ code: "VERIFICATION_RELOAD_FAILED" });
 });
 
 test("tries the next acceptable Barcelona day when the first has no matching time", async ({

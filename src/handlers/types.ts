@@ -13,10 +13,14 @@ import type {
 } from "../runtime/browser-action-sequence.js";
 import type { FinalSubmitDispatcher } from "../runtime/single-submit-dispatcher.js";
 import type { ActionScreenshotLabel } from "../observability/page-change-monitor.js";
+import type { AppointmentSelectionMetadata } from "../runtime/run-browser-context.js";
 import type { RandomIndex } from "./semantic-locator.js";
 
 interface SelectedSlotSink {
   remember(marker: string): void;
+  rememberSelection?: (
+    selection: AppointmentSelectionMetadata,
+  ) => Promise<void> | void;
 }
 
 export interface TomaDeHuellasHandlerDependencies {

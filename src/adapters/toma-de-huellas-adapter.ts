@@ -8,7 +8,7 @@ import {
   HandlerConditionError,
   createTomaDeHuellasHandlers,
   controlsUnresolvedReason,
-  findEarliestSlot,
+  inspectEarliestSlot,
   type RandomIndex,
   type VerifiedPageHandler,
 } from "../handlers/index.js";
@@ -33,7 +33,10 @@ import {
   type BrowserActionSleep,
 } from "../runtime/browser-action-sequence.js";
 import type { FinalSubmitDispatcher } from "../runtime/single-submit-dispatcher.js";
-import type { RunBoundBrowserContext } from "../runtime/run-browser-context.js";
+import type {
+  AppointmentSelectionMetadata,
+  RunBoundBrowserContext,
+} from "../runtime/run-browser-context.js";
 import type {
   ActionScreenshotLabel,
   PageChangeObserver,
@@ -429,6 +432,10 @@ export class TomaDeHuellasAdapter {
       runId: binding.runId,
       selectedSlot: {
         remember: (marker) => this.#session.rememberSelectedSlot(marker),
+        rememberSelection: async (selection) => {
+          this.#session.rememberSelectedAppointment(selection);
+          await this.#pageChangeObserver?.recordAppointmentSelection?.(selection);
+        },
       },
       finalSubmitDispatcher: this.#dispatcher,
       controlReadinessTimeoutMs: Math.min(
@@ -739,11 +746,34 @@ export class TomaDeHuellasAdapter {
             this.#bookingCase,
             observedReview,
           );
+          const appointmentSelection = verifiedReview.preferenceTier === undefined
+            ? undefined
+            : {
+                date: verifiedReview.summary.date,
+                time: verifiedReview.summary.time,
+                preferenceTier: verifiedReview.preferenceTier,
+                idealDate: verifiedReview.idealDate === true,
+                idealTime: verifiedReview.idealTime === true,
+              } satisfies AppointmentSelectionMetadata;
+          if (appointmentSelection !== undefined) {
+            await this.#bounded(
+              async () => {
+                this.#session.rememberSelectedAppointment(appointmentSelection);
+                await this.#pageChangeObserver?.recordAppointmentSelection?.(
+                  appointmentSelection,
+                );
+              },
+              wallDeadlineAt,
+            );
+          }
           await this.#bounded(
             () => this.#dispatcher.prepareReview!({
               checkpoint,
               reviewSummaryHash: verifiedReview.hash,
               reviewSummary: verifiedReview.summary,
+              ...(appointmentSelection === undefined
+                ? {}
+                : { appointmentSelection }),
             }),
             wallDeadlineAt,
           );
@@ -1299,11 +1329,25 @@ export class TomaDeHuellasAdapter {
     }
     if (!hasSelectableRadio) return;
     const slot = await this.#bounded(
-      () => findEarliestSlot(radios, this.#bookingCase),
+      () => inspectEarliestSlot(radios, this.#bookingCase),
       wallDeadlineAt,
     );
     await this.#bounded(
-      () => this.#actionSequence.check(page, slot),
+      () => this.#actionSequence.check(page, slot.locator),
+      wallDeadlineAt,
+    );
+    await this.#bounded(
+      async () => {
+        const selection: AppointmentSelectionMetadata = {
+          date: slot.date,
+          time: slot.time,
+          preferenceTier: slot.preferenceTier,
+          idealDate: slot.idealDate,
+          idealTime: slot.idealTime,
+        };
+        this.#session.rememberSelectedAppointment(selection);
+        await this.#pageChangeObserver?.recordAppointmentSelection?.(selection);
+      },
       wallDeadlineAt,
     );
     this.#session.rememberSelectedSlot("selected-in-this-run");

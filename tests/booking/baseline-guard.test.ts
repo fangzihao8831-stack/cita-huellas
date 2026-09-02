@@ -88,6 +88,17 @@ describe("BaselineGuard", () => {
     )).toMatchObject({ kind: "RECOVER", finalSubmitCount: 0 });
   });
 
+  it("keeps legacy acceptable time ranges end-exclusive", () => {
+    expect(new BaselineGuard().evaluate(
+      bookingCase(AppointmentIntent.RECOVER_EXISTING, "TEST-LOCATOR"),
+      [candidate({ time: "12:00" })],
+    )).toEqual({
+      kind: "ACTION_REQUIRED",
+      reason: "PREFERENCES_MISMATCH",
+      finalSubmitCount: 0,
+    });
+  });
+
   it.each([
     [[], "LOCATOR_NOT_FOUND"],
     [[candidate(), candidate()], "LOCATOR_NOT_UNIQUE"],

@@ -10,10 +10,25 @@ import {
   createNativeLiveBrowserContext,
   stableNativeContextPreferences,
 } from "../browser/profile/native-live-context.js";
+import type { AppointmentPreferenceTier } from "../domain/index.js";
 
 export interface RunContextBinding {
   readonly caseId: string;
   readonly runId: string;
+}
+
+/**
+ * Run-local facts for the appointment selected on the live page. The
+ * optional slot id is used only for same-page recovery; it is never used as a
+ * replayable locator or credential.
+ */
+export interface AppointmentSelectionMetadata {
+  readonly date: string;
+  readonly time: string;
+  readonly preferenceTier: AppointmentPreferenceTier;
+  readonly idealDate: boolean;
+  readonly idealTime: boolean;
+  readonly slotId?: string;
 }
 
 /**
@@ -91,6 +106,7 @@ export class RunBoundBrowserContext {
   readonly #clearCookiesOnClose: boolean;
   #pagePromise: Promise<Page> | null = null;
   #selectedSlot: string | null = null;
+  #selectedAppointment: AppointmentSelectionMetadata | null = null;
   #closed = false;
   #closePromise: Promise<void> | null = null;
 
@@ -251,6 +267,12 @@ export class RunBoundBrowserContext {
     return this.#selectedSlot;
   }
 
+  public get selectedAppointment(): AppointmentSelectionMetadata | null {
+    return this.#selectedAppointment === null
+      ? null
+      : structuredClone(this.#selectedAppointment);
+  }
+
   public get browserContext(): BrowserContext {
     return this.#context;
   }
@@ -284,10 +306,56 @@ export class RunBoundBrowserContext {
     this.#selectedSlot = requireIdentity(slot, "slot");
   }
 
+  public rememberSelectedAppointment(
+    selection: AppointmentSelectionMetadata,
+  ): void {
+    if (this.#closed) {
+      throw new BrowserContextBindingError("BrowserContext is already closed");
+    }
+    if (selection === null || typeof selection !== "object") {
+      throw new BrowserContextBindingError(
+        "selected appointment metadata must be an object",
+      );
+    }
+    const date = requireIdentity(selection.date, "appointment date");
+    const time = requireIdentity(selection.time, "appointment time");
+    if (
+      typeof selection.idealDate !== "boolean" ||
+      typeof selection.idealTime !== "boolean"
+    ) {
+      throw new BrowserContextBindingError(
+        "selected appointment preference flags must be boolean",
+      );
+    }
+    const preferenceTier = selection.preferenceTier;
+    if (
+      preferenceTier !== "IDEAL_DATE_IDEAL_TIME" &&
+      preferenceTier !== "IDEAL_DATE_OTHER_TIME" &&
+      preferenceTier !== "OUTSIDE_DATE_IDEAL_TIME" &&
+      preferenceTier !== "OUTSIDE_DATE_OTHER_TIME"
+    ) {
+      throw new BrowserContextBindingError(
+        "selected appointment preference tier is invalid",
+      );
+    }
+    const slotId = selection.slotId === undefined
+      ? undefined
+      : requireIdentity(selection.slotId, "appointment slotId");
+    this.#selectedAppointment = {
+      date,
+      time,
+      preferenceTier,
+      idealDate: selection.idealDate,
+      idealTime: selection.idealTime,
+      ...(slotId === undefined ? {} : { slotId }),
+    };
+  }
+
   public async close(): Promise<void> {
     if (this.#closePromise !== null) return this.#closePromise;
     this.#closed = true;
     this.#selectedSlot = null;
+    this.#selectedAppointment = null;
     this.#closePromise = (async () => {
       if (this.#closeDelayMs > 0) {
         await waitBeforeLiveBrowserClose(this.#closeDelayMs);

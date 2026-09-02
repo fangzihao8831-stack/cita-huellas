@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { describe, expect, test } from "vitest";
 
+import { AppointmentPreferenceTier } from "../../src/domain/index.js";
 import { JsonlPageChangeMonitor } from "../../src/observability/page-change-monitor.js";
 import { emptyCapabilities } from "../../src/recognition/capabilities.js";
 
@@ -58,6 +59,38 @@ async function readTimeline(directory: string): Promise<Record<string, unknown>[
 }
 
 describe("JsonlPageChangeMonitor diagnostics", () => {
+  test("records selected appointment preference metadata in the run timeline", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-selection-metadata",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "DIRECT" });
+
+    await monitor.recordAppointmentSelection({
+      date: "2026-10-06",
+      time: "14:00",
+      preferenceTier: AppointmentPreferenceTier.IDEAL_DATE_OTHER_TIME,
+      idealDate: true,
+      idealTime: false,
+      slotId: "HUECO1",
+    });
+    await monitor.close();
+
+    expect((await readTimeline(outputDirectory)).find(
+      (entry) => entry.event === "APPOINTMENT_SELECTION",
+    )).toMatchObject({
+      date: "2026-10-06",
+      time: "14:00",
+      preferenceTier: AppointmentPreferenceTier.IDEAL_DATE_OTHER_TIME,
+      idealDate: true,
+      idealTime: false,
+      slotId: "HUECO1",
+    });
+  });
+
   test("keeps both screenshots when a later workflow stage reuses a transition", async () => {
     const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
     const page = new FakePage();

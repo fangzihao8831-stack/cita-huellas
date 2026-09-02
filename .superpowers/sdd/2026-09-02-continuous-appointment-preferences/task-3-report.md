@@ -42,3 +42,64 @@ Recorded after the final self-review and verification.
 - `runVerification()` in `src/app/applicant-attempt.ts` still passes only legacy date/time arrays; the lifecycle integration must pass `appointmentWindow` and consume selection metadata in the follow-up task.
 - The adapter's run-local selected-slot sink currently stores only its constant marker, so the optional metadata callbacks added here are not yet persisted into timeline/recovery state.
 - Outside-window duplicate/continuation decisions remain owned by the lifecycle task.
+
+## Fix round 1 — review findings
+
+### RED
+
+The review regression tests were written before the fixes and failed as
+expected:
+
+```text
+npm test -- tests/handlers/toma-de-huellas-handlers.test.ts tests/adapters/run-browser-context.test.ts
+# 2 failed, 26 passed (legacy range endpoint; missing metadata persistence API)
+
+npm run test:e2e -- tests/e2e/verification.spec.ts -g "globally ranks every scanned|does not swallow required|selected Barcelona HUECO is (missing|changes date|hidden)"
+# 4 failed (calendar winner was left on the last date; callback/recovery failures were swallowed)
+
+npm test -- tests/observability/page-change-monitor.test.ts -t "records selected appointment"
+# 1 failed (timeline metadata API was missing)
+```
+
+### GREEN
+
+```text
+npm test -- tests/applicant-attempt.test.ts tests/booking/baseline-guard.test.ts tests/orchestration/review-summary-verifier.test.ts tests/handlers/toma-de-huellas-handlers.test.ts tests/adapters/run-browser-context.test.ts tests/observability/page-change-monitor.test.ts
+# 6 files, 110 tests passed
+
+npm run test:e2e -- tests/e2e/verification.spec.ts
+# 48 passed
+
+npm test
+# 85 files, 963 tests passed
+
+npm run typecheck
+# completed without diagnostics
+```
+
+### Fixes
+
+- Threaded `appointmentWindow` through the production verification and
+  Barcelona HUECO advance path, including selected-slot metadata callbacks.
+- Collected candidates while scanning every exposed ideal date, ranked the
+  collected candidates globally, and reopened the winning date before CAPTCHA
+  capture/advance.
+- CAPTCHA recovery now stores HUECO date, time, and slot identity; missing,
+  changed, hidden, failed, or unconfirmed restores fail with
+  `VERIFICATION_RELOAD_FAILED` instead of silently falling back.
+- Added the typed `AppointmentSelectionMetadata` contract to the run-bound
+  session, handler sink, review-submit context, and JSONL timeline. Required
+  metadata persistence callbacks are awaited and their failures propagate.
+- Restored the legacy `acceptableTimeRanges` end-exclusive boundary while
+  leaving normalized `appointmentWindow` ranges closed/inclusive.
+
+### Commit
+
+Fix round 1 commit is recorded below after the final self-review.
+
+### Concerns
+
+- The real-site flow still requires the separately mandated formal browser run;
+  automated tests use deterministic Playwright fixtures.
+- Outside-window continuation/history decisions remain owned by the lifecycle
+  task.

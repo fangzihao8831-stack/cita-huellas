@@ -85,6 +85,22 @@ describe("Toma de Huellas handler matching", () => {
     expect(selected.idealTime).toBe(true);
   });
 
+  it("keeps legacy acceptable time ranges end-exclusive", async () => {
+    const radio = {
+      isEnabled: async () => true,
+      evaluate: async () => "06/10/2026 10:00",
+    };
+    const locator = {
+      count: async () => 1,
+      nth: () => radio,
+    };
+
+    await expect(inspectEarliestSlot(locator as never, {
+      acceptableDates: ["2026-10-06"],
+      acceptableTimeRanges: [{ start: "09:00", end: "10:00" }],
+    })).rejects.toThrow("no slot satisfies");
+  });
+
   it.each(cases)(
     "matches exactly one handler for %s using state + capabilities + procedure",
     (state, capability) => {

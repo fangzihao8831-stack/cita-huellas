@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { AppointmentPreferenceTier } from "../../src/domain/index.js";
 import {
   BrowserContextBindingError,
   bindPreloadedRunContext,
@@ -48,6 +49,28 @@ describe("run-bound BrowserContext", () => {
     expect(session.selectedSlot).toBeNull();
     expect(context.clearCookies).toHaveBeenCalledTimes(1);
     expect(context.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists sanitized selected appointment metadata for recovery and timeline consumers", async () => {
+    const context = fakeContext();
+    const session = await bindFreshRunContext(context as never, {
+      caseId: "case-metadata",
+      runId: "run-metadata",
+    });
+    const selection = {
+      date: "2026-10-06",
+      time: "10:00",
+      preferenceTier: AppointmentPreferenceTier.IDEAL_DATE_IDEAL_TIME,
+      idealDate: true,
+      idealTime: true,
+      slotId: "HUECO1",
+    } as const;
+
+    session.rememberSelectedAppointment(selection);
+
+    expect(session.selectedAppointment).toEqual(selection);
+    await session.close();
+    expect(session.selectedAppointment).toBeNull();
   });
 
   it("rejects a context that already contains pages because it may carry run state", async () => {

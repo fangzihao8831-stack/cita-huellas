@@ -11,6 +11,7 @@ import type {
 } from "playwright";
 
 import type { PageState } from "../domain/index.js";
+import type { AppointmentSelectionMetadata } from "../runtime/run-browser-context.js";
 import {
   hasCapability,
   templatePagePath,
@@ -53,6 +54,9 @@ export type ActionScreenshotLabel =
 export interface PageChangeObserver {
   observe(input: PageChangeObservation): Promise<void>;
   captureFilled?(page: Page, label: ActionScreenshotLabel): Promise<void>;
+  recordAppointmentSelection?(
+    selection: AppointmentSelectionMetadata,
+  ): Promise<void> | void;
 }
 
 export interface RunTimelineRoute {
@@ -506,6 +510,21 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       jsErrorCount: this.#lastDiagnostics?.jsErrorCount ?? 0,
       rejectionPage: this.#lastDiagnostics?.rejectionPage ?? false,
       classification: this.#lastDiagnostics?.classification ?? input.state,
+    });
+    await this.#write;
+  }
+
+  public async recordAppointmentSelection(
+    selection: AppointmentSelectionMetadata,
+  ): Promise<void> {
+    this.#enqueue({
+      event: "APPOINTMENT_SELECTION",
+      date: selection.date,
+      time: selection.time,
+      preferenceTier: selection.preferenceTier,
+      idealDate: selection.idealDate,
+      idealTime: selection.idealTime,
+      ...(selection.slotId === undefined ? {} : { slotId: safeToken(selection.slotId) }),
     });
     await this.#write;
   }

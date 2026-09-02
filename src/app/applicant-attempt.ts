@@ -88,7 +88,10 @@ import {
   type ReviewSubmitContext,
 } from "../runtime/single-submit-dispatcher.js";
 import type { ApplicantTarget, LocalApplicant } from "../security/local-applicant-source.js";
-import type { RunBoundBrowserContext } from "../runtime/run-browser-context.js";
+import type {
+  AppointmentSelectionMetadata,
+  RunBoundBrowserContext,
+} from "../runtime/run-browser-context.js";
 import {
   AutoFicationsClient,
   BarcelonaSmsSession,
@@ -641,6 +644,10 @@ async function executeLiveApplicantAttempt(
         actions,
         slotPreferences: input.bookingCase,
         recovery,
+        onSlotSelected: async (selection) => {
+          boundSession.rememberSelectedAppointment(selection);
+          await pageChangeObserver?.recordAppointmentSelection?.(selection);
+        },
         storage: verificationStorage,
         stopAfterFill: input.runUntil === "VERIFICATION_FILLED",
         ...(pageChangeObserver?.captureFilled === undefined
@@ -1081,9 +1088,12 @@ async function runVerification(input: {
   readonly actions: BrowserActionSequence;
   readonly slotPreferences: Pick<
     BookingCase,
-    "acceptableDates" | "acceptableTimeRanges"
+    "acceptableDates" | "acceptableTimeRanges" | "appointmentWindow"
   >;
   readonly recovery: VerificationReloadRecovery;
+  readonly onSlotSelected?: (
+    selection: AppointmentSelectionMetadata,
+  ) => Promise<void> | void;
   readonly storage: VerificationStorage;
   readonly stopAfterFill: boolean;
   readonly captureFilled?: () => Promise<void> | void;
@@ -1099,6 +1109,9 @@ async function runVerification(input: {
         actionSequence: input.actions,
         acceptableDates: input.slotPreferences.acceptableDates,
         acceptableTimeRanges: input.slotPreferences.acceptableTimeRanges,
+        ...(input.slotPreferences.appointmentWindow === undefined
+          ? {}
+          : { appointmentWindow: input.slotPreferences.appointmentWindow }),
       });
       if (captured === null) {
         throw new VerificationWorkflowError("VERIFICATION_IMAGE_NOT_FOUND");
@@ -1149,6 +1162,12 @@ async function runVerification(input: {
         actionSequence: input.actions,
         acceptableDates: input.slotPreferences.acceptableDates,
         acceptableTimeRanges: input.slotPreferences.acceptableTimeRanges,
+        ...(input.slotPreferences.appointmentWindow === undefined
+          ? {}
+          : { appointmentWindow: input.slotPreferences.appointmentWindow }),
+        ...(input.onSlotSelected === undefined
+          ? {}
+          : { onSlotSelected: input.onSlotSelected }),
       });
       if (input.smsSession !== undefined) {
         if (await isBarcelonaSmsCodeRequired(input.page)) {

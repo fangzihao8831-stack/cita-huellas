@@ -68,7 +68,7 @@ export function candidateMatchesPreferences(
   const legacyTimeMatches = bookingCase.appointmentWindow !== undefined ||
     bookingCase.acceptableTimeRanges.length === 0 ||
     bookingCase.acceptableTimeRanges.some(
-      ({ start, end }) => candidate.time >= start && candidate.time <= end,
+      ({ start, end }) => candidate.time >= start && candidate.time < end,
     );
   return (
     normalizeText(bookingCase.procedure) === normalizeText(candidate.procedure) &&

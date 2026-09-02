@@ -3,6 +3,7 @@ import type {
   CommitConfirmationInput,
   ReviewSummaryObservation,
 } from "../orchestration/types.js";
+import type { AppointmentSelectionMetadata } from "./run-browser-context.js";
 
 export type FinalSubmitDispatchErrorCode =
   | "BINDING_MISMATCH"
@@ -39,6 +40,7 @@ export interface ReviewSubmitContext {
   };
   readonly reviewSummaryHash: string;
   readonly reviewSummary: ReviewSummaryObservation;
+  readonly appointmentSelection?: AppointmentSelectionMetadata;
 }
 
 export interface FinalSubmitDispatcher {

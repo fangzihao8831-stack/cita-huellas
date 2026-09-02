@@ -7,7 +7,6 @@ import {
   appointmentPreferenceTier,
   appointmentTimeIsIdeal,
   rankAppointmentCandidates,
-  type AppointmentPreferenceTier,
   type BookingCase,
 } from "../domain/index.js";
 import {
@@ -42,6 +41,7 @@ import type {
   TomaDeHuellasHandlerDependencies,
   VerifiedPageHandler,
 } from "./types.js";
+import type { AppointmentSelectionMetadata } from "../runtime/run-browser-context.js";
 import type { ActionScreenshotLabel } from "../observability/page-change-monitor.js";
 import {
   BrowserActionSequence,
@@ -695,10 +695,7 @@ export function createTomaDeHuellasHandlers(
           bookingCase,
         );
         await actions.check(page, selected.locator);
-        const selectionAwareSink = dependencies.selectedSlot as {
-          readonly rememberSelection?: (selection: AppointmentSlotSelection) => void;
-        };
-        selectionAwareSink.rememberSelection?.({
+        await dependencies.selectedSlot.rememberSelection?.({
           date: selected.date,
           time: selected.time,
           preferenceTier: selected.preferenceTier,
@@ -898,13 +895,7 @@ export async function findEarliestSlot(
 }
 
 /** The preference facts attached to the run-local selected slot. */
-export interface AppointmentSlotSelection {
-  readonly date: string;
-  readonly time: string;
-  readonly preferenceTier: AppointmentPreferenceTier;
-  readonly idealDate: boolean;
-  readonly idealTime: boolean;
-}
+export type AppointmentSlotSelection = AppointmentSelectionMetadata;
 
 export interface InspectedAppointmentSlot extends AppointmentSlotSelection {
   readonly locator: Locator;
@@ -1023,7 +1014,7 @@ function legacySlotMatches(
     bookingCase.acceptableDates.includes(date);
   const timeMatches = bookingCase.acceptableTimeRanges.length === 0 ||
     bookingCase.acceptableTimeRanges.some(
-      ({ start, end }) => time >= start && time <= end,
+      ({ start, end }) => time >= start && time < end,
     );
   return dateMatches && timeMatches;
 }
