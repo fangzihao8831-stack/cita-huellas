@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -173,6 +174,26 @@ function unifiedNetworkMode(
 export interface DurableConfirmationRuntimeState {
   appointmentStatus: AppointmentStatusRecord | null;
   persistenceFailed: boolean;
+}
+
+/**
+ * A continuous applicant may start another CREATE_NEW attempt only after the
+ * exact appointment being continued has a saved, verified PDF. A missing or
+ * malformed locator is deliberately treated as not ready.
+ */
+export function canContinueAfterConfirmedPdf(
+  state: DurableConfirmationRuntimeState,
+  locator: string,
+): boolean {
+  if (typeof locator !== "string" || locator.trim() === "") return false;
+  try {
+    const appointment = state.appointmentStatus === null
+      ? null
+      : appointmentByLocator(state.appointmentStatus, locator);
+    return appointment?.pdf.status === "SAVED";
+  } catch {
+    return false;
+  }
 }
 
 export interface DurableConfirmationHandlers {
@@ -728,7 +749,13 @@ async function runOne(
               applicant.routing.locator,
             )
           : latestAppointment(applicant.durableConfirmation.appointmentStatus);
-      if (currentAppointment === null || currentAppointment.pdf.status !== "SAVED") {
+      if (
+        currentAppointment === null ||
+        !canContinueAfterConfirmedPdf(
+          applicant.durableConfirmation,
+          currentAppointment.confirmation.locator,
+        )
+      ) {
         if (currentAppointment === null) return { outcome: "ACTION_REQUIRED" };
         const recovery = currentAppointment;
         const stored = recovery.confirmation;
@@ -910,6 +937,7 @@ export function createDurableConfirmationHandlers(input: {
       try {
         await input.discord.markConfirmed(
           input.applicantId,
+          confirmation.locator,
           decision.continueAfterConfirmation
             ? `网站已明确确认预约（${confirmation.date} ${confirmation.time}）。PDF 回执正在处理，保存完成后将继续寻找理想日期。`
             : `网站已明确确认预约（${confirmation.date} ${confirmation.time}）。请勿重新预约；PDF 回执正在处理。`,
@@ -937,12 +965,24 @@ export function createDurableConfirmationHandlers(input: {
       return decision;
     },
     onPdfPublished: async (published) => {
+      const publishedLocator = published.locator;
+      const locator = publishedLocator ?? currentLocator ?? (
+        input.state.appointmentStatus === null
+          ? undefined
+          : latestAppointment(input.state.appointmentStatus)?.confirmation.locator
+      );
+      if (locator === undefined) throw new Error("APPOINTMENT_LOCATOR_REQUIRED");
+      if (publishedLocator === undefined) currentLocator = locator;
       await updateRecord((currentRecord) => withPdfStatus(
         currentRecord!,
-        currentLocator ?? latestAppointment(currentRecord!)?.confirmation.locator ?? "",
+        locator,
         {
           status: "SAVED",
-          evidence: published,
+          evidence: {
+            uri: published.uri,
+            sha256: published.sha256,
+            byteLength: published.byteLength,
+          },
           failureReason: null,
           updatedAt: now(),
         },
@@ -950,18 +990,25 @@ export function createDurableConfirmationHandlers(input: {
       if (input.discord === undefined) return;
       if (!published.uri.startsWith("file:")) throw new Error("DISCORD_PDF_URI_INVALID");
       const filePath = fileURLToPath(published.uri);
-      await input.discord.attachApplicantPdf(input.applicantId, {
+      await input.discord.attachApplicantPdf(input.applicantId, locator, {
         filePath,
         fileName: basename(filePath),
         sha256: published.sha256,
         byteLength: published.byteLength,
       });
     },
-    onPostConfirmationFailure: async (failure) => {
+    onPostConfirmationFailure: async (failure, failureLocator) => {
+      const locator = failureLocator ?? currentLocator ?? (
+        input.state.appointmentStatus === null
+          ? undefined
+          : latestAppointment(input.state.appointmentStatus)?.confirmation.locator
+      );
+      if (locator === undefined) throw new Error("APPOINTMENT_LOCATOR_REQUIRED");
+      if (failureLocator === undefined) currentLocator = locator;
       if (failure === "PDF_EXPORT_FAILED") {
         await updateRecord((currentRecord) => withPdfStatus(
           currentRecord!,
-          currentLocator ?? latestAppointment(currentRecord!)?.confirmation.locator ?? "",
+          locator,
           {
             status: "FAILED",
             evidence: null,
@@ -972,7 +1019,7 @@ export function createDurableConfirmationHandlers(input: {
       } else {
         await updateRecord((currentRecord) => withDiscordStatus(
           currentRecord!,
-          currentLocator ?? latestAppointment(currentRecord!)?.confirmation.locator ?? "",
+          locator,
           {
             status: "FAILED",
             failureReason: failure,
@@ -989,7 +1036,7 @@ export function createDurableConfirmationHandlers(input: {
           : "网站预约已经确认且 PDF 已保存；Discord 回执发送失败。请勿重新预约，请人工检查或补发回执。",
         {
           needsAction: pdfFailure,
-          dedupeKey: `${failure}:${input.applicantId}`,
+          dedupeKey: `${failure}:${input.applicantId}:${scopedLocatorKey(locator)}`,
         },
       ).catch(() => undefined);
     },
@@ -1078,6 +1125,13 @@ function discordStep(line: string): string | null {
     // Only known structured progress is used; raw error text is never sent.
   }
   return null;
+}
+
+function scopedLocatorKey(locator: string): string {
+  const normalized = locator.trim();
+  return /^[A-Za-z0-9_.-]{1,128}$/.test(normalized)
+    ? normalized
+    : createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 32);
 }
 
 async function readProxyEntries(file: string | null): Promise<string[]> {

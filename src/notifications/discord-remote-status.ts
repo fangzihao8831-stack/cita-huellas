@@ -27,6 +27,36 @@ interface ApplicantIdentity {
   readonly documentNumber: string;
 }
 
+type ConfirmationDeliveryStatus = "PENDING" | "SENT" | "FAILED";
+type PdfDeliveryStatus = "PENDING" | "SAVED" | "FAILED";
+
+interface PendingPdfReference {
+  relativePath: string;
+  fileName: string;
+  sha256: string;
+  byteLength: number;
+}
+
+/**
+ * Delivery state for one authoritative appointment locator. Keeping this
+ * separate from the applicant's live status card prevents a later continuous
+ * booking from replacing an earlier appointment's message or PDF retry.
+ */
+interface AppointmentNotificationStatus {
+  locator: string;
+  confirmationKey: string;
+  pdfKey: string;
+  confirmationMessage: string;
+  confirmationStatus: ConfirmationDeliveryStatus;
+  confirmationFailureReason: string | null;
+  messageId?: string;
+  pdfStatus: PdfDeliveryStatus;
+  pdfFailureReason: string | null;
+  pdfAttached: boolean;
+  pdfEvidence?: PendingPdfReference;
+  pendingPdf?: PendingPdfReference;
+}
+
 interface ApplicantStatus extends ApplicantIdentity {
   messageId?: string;
   status: string;
@@ -49,7 +79,11 @@ interface ApplicantStatus extends ApplicantIdentity {
   anomalyAlerted: boolean;
   deliveryOverflow?: number;
   pdfAttached?: boolean;
-  pendingPdf?: { relativePath: string; fileName: string; sha256: string; byteLength: number };
+  pendingPdf?: PendingPdfReference;
+  /** Locator-keyed confirmation/PDF delivery state for continuous booking. */
+  appointments?: Record<string, AppointmentNotificationStatus>;
+  /** Applicant-card event keys are kept apart from the batch outbox keys. */
+  dedupeKeys?: string[];
 }
 
 interface PendingEvent {
@@ -119,9 +153,19 @@ export class DiscordRemoteStatus {
         statuses[identity.id] = resume && previous !== undefined ? {
           ...previous,
           ...identity,
+          ...(previous.appointments === undefined
+            ? {}
+            : { appointments: structuredClone(previous.appointments) }),
         } : {
           ...identity,
           ...(previous?.messageId === undefined ? {} : { messageId: previous.messageId }),
+          ...(previous?.pdfAttached === undefined ? {} : { pdfAttached: previous.pdfAttached }),
+          ...(previous?.pendingPdf === undefined
+            ? {}
+            : { pendingPdf: structuredClone(previous.pendingPdf) }),
+          ...(previous?.appointments === undefined
+            ? {}
+            : { appointments: structuredClone(previous.appointments) }),
           status: "正常运行",
           currentStep: "准备浏览器",
           furthestStep: "准备浏览器",
@@ -322,16 +366,37 @@ export class DiscordRemoteStatus {
     await this.#transport.postJson(this.#webhookUrl, payload);
   }
 
-  markConfirmed(applicantId: string, message: string): Promise<void> {
+  markConfirmed(applicantId: string, message: string): Promise<void>;
+  markConfirmed(applicantId: string, locator: string, message: string): Promise<void>;
+  markConfirmed(applicantId: string, confirmation: { locator: string; message: string }): Promise<void>;
+  markConfirmed(
+    applicantId: string,
+    locatorOrMessage: string | { locator: string; message: string },
+    maybeMessage?: string,
+  ): Promise<void> {
+    const objectInput = typeof locatorOrMessage === "object";
+    const locator = objectInput
+      ? requireLocator(locatorOrMessage.locator)
+      : maybeMessage === undefined
+        ? undefined
+        : requireLocator(locatorOrMessage);
+    const message = objectInput
+      ? locatorOrMessage.message
+      : maybeMessage ?? locatorOrMessage;
     return this.#serialize(async () => {
       const item = this.#state?.applicants[applicantId];
       if (item === undefined) throw new Error("DISCORD_APPLICANT_STATUS_MISSING");
+      if (locator !== undefined) {
+        const appointment = ensureAppointmentNotification(item, locator, message);
+        appointment.confirmationStatus = "PENDING";
+        appointment.confirmationFailureReason = null;
+      }
       item.confirmed = true;
       item.needsAction = false;
       item.status = "网站已确认";
       item.currentStep = "网站已确认";
       item.furthestStep = "网站已确认";
-      item.latestResult = message;
+      item.latestResult = boundedLatestResult(message);
       item.lastProgressAt = this.#now();
       await this.#persist();
       void this.#backgroundFlush();
@@ -343,11 +408,73 @@ export class DiscordRemoteStatus {
     fileName: string;
     sha256: string;
     byteLength: number;
-  }): Promise<void> {
+    locator?: string;
+  }): Promise<void>;
+  attachApplicantPdf(applicantId: string, locator: string, attachment: {
+    filePath: string;
+    fileName: string;
+    sha256: string;
+    byteLength: number;
+  }): Promise<void>;
+  attachApplicantPdf(applicantId: string, attachment: {
+    filePath: string;
+    fileName: string;
+    sha256: string;
+    byteLength: number;
+  }, locator: string): Promise<void>;
+  attachApplicantPdf(
+    applicantId: string,
+    locatorOrAttachment: string | {
+      filePath: string;
+      fileName: string;
+      sha256: string;
+      byteLength: number;
+      locator?: string;
+    },
+    maybeAttachment?: {
+      filePath: string;
+      fileName: string;
+      sha256: string;
+      byteLength: number;
+    } | string,
+  ): Promise<void> {
+    const inlineLocator = typeof locatorOrAttachment === "string"
+      ? undefined
+      : locatorOrAttachment.locator;
+    const trailingLocator = typeof maybeAttachment === "string"
+      ? maybeAttachment
+      : undefined;
+    const locator = locatorOrAttachment === undefined
+      ? undefined
+      : requireOptionalLocator(inlineLocator ?? (
+        typeof locatorOrAttachment === "string" ? locatorOrAttachment : trailingLocator
+      ));
+    const attachment = typeof locatorOrAttachment === "string"
+      ? typeof maybeAttachment === "string" ? undefined : maybeAttachment
+      : locatorOrAttachment;
+    if (attachment === undefined) throw new Error("DISCORD_PDF_ATTACHMENT_REQUIRED");
     return this.#serialize(async () => {
       const item = this.#state?.applicants[applicantId];
       if (item === undefined) throw new Error("DISCORD_APPLICANT_STATUS_MISSING");
       const trusted = await trustedPdfReference(this.#pdfRoot, attachment);
+      if (locator !== undefined) {
+        const appointment = ensureAppointmentNotification(item, locator, "网站已确认预约");
+        const existing = appointment.pendingPdf ?? appointment.pdfEvidence;
+        if (existing !== undefined) {
+          if (!samePdfReference(existing, trusted)) {
+            throw new Error("DISCORD_APPOINTMENT_PDF_CONFLICT");
+          }
+          if (appointment.pdfStatus === "SAVED") return;
+        }
+        appointment.pendingPdf = trusted;
+        delete appointment.pdfEvidence;
+        appointment.pdfStatus = "PENDING";
+        appointment.pdfFailureReason = null;
+        appointment.pdfAttached = false;
+        await this.#persist();
+        void this.#backgroundFlush();
+        return;
+      }
       item.pendingPdf = trusted;
       item.pdfAttached = false;
       item.latestResult = "网站已确认，正在附加 PDF 回执";
@@ -381,12 +508,19 @@ export class DiscordRemoteStatus {
     if (this.#state.sentKeys.includes(key) || this.#state.pending.some((item) => item.key === key)) return;
     const applicant = applicantId === null ? undefined : this.#state.applicants[applicantId];
     if (applicant !== undefined) {
+      applicant.dedupeKeys ??= [];
+      if (applicant.dedupeKeys.includes(key)) return;
+      if (applicant.dedupeKeys.length >= MAX_ACTIVE_BATCH_SENT_KEYS) {
+        this.#markDedupeCapacity(applicant);
+        return;
+      }
       applicant.latestResult = message.slice(0, 1_024);
       applicant.lastHeartbeat = this.#now();
       if (options.needsAction === true) {
         applicant.needsAction = true;
         applicant.status = "需要处理";
       }
+      applicant.dedupeKeys = [...applicant.dedupeKeys, key];
       return;
     }
     const action = options.needsAction === true ? "需要操作" : "无需操作";
@@ -486,15 +620,16 @@ export class DiscordRemoteStatus {
     );
     if (item.messageId === undefined) {
       try { item.messageId = (await this.#transport.createJson(this.#webhookUrl, payload)).id; } catch { return; }
-      return;
-    }
-    try {
-      await this.#transport.editJson(this.#webhookUrl, item.messageId, payload);
-    } catch (error) {
-      if (httpStatus(error) !== 404) return;
-      try { item.messageId = (await this.#transport.createJson(this.#webhookUrl, payload)).id; } catch { /* retry later */ }
+    } else {
+      try {
+        await this.#transport.editJson(this.#webhookUrl, item.messageId, payload);
+      } catch (error) {
+        if (httpStatus(error) !== 404) return;
+        try { item.messageId = (await this.#transport.createJson(this.#webhookUrl, payload)).id; } catch { /* retry later */ }
+      }
     }
     await this.#flushApplicantPdf(item);
+    await this.#flushAppointmentNotifications(item);
   }
 
   async #upsertBatch(): Promise<void> {
@@ -544,6 +679,109 @@ export class DiscordRemoteStatus {
     }
     delete item.pendingPdf;
     item.pdfAttached = true;
+    item.latestResult = "网站已确认，PDF 回执已附加";
+    await this.#persist();
+  }
+
+  async #flushAppointmentNotifications(item: ApplicantStatus): Promise<void> {
+    if (item.appointments === undefined) return;
+    for (const appointment of Object.values(item.appointments)) {
+      if (appointment.messageId === undefined) {
+        try {
+          appointment.messageId = (await this.#transport.createJson(
+            this.#webhookUrl,
+            appointmentPayload(
+              item,
+              appointment,
+              this.#clock(),
+              this.#identityRotationCounts.get(item.id) ?? 0,
+            ),
+          )).id;
+          appointment.confirmationStatus = "SENT";
+          appointment.confirmationFailureReason = null;
+          await this.#persist();
+        } catch (error) {
+          appointment.confirmationStatus = "FAILED";
+          appointment.confirmationFailureReason = deliveryFailureReason(error, "DISCORD_CONFIRMATION_FAILED");
+          await this.#persist();
+          continue;
+        }
+      } else if (appointment.confirmationStatus !== "SENT") {
+        try {
+          await this.#transport.editJson(
+            this.#webhookUrl,
+            appointment.messageId,
+            appointmentPayload(
+              item,
+              appointment,
+              this.#clock(),
+              this.#identityRotationCounts.get(item.id) ?? 0,
+            ),
+          );
+          appointment.confirmationStatus = "SENT";
+          appointment.confirmationFailureReason = null;
+          await this.#persist();
+        } catch (error) {
+          if (httpStatus(error) === 404) {
+            delete appointment.messageId;
+          }
+          appointment.confirmationStatus = "FAILED";
+          appointment.confirmationFailureReason = deliveryFailureReason(error, "DISCORD_CONFIRMATION_FAILED");
+          await this.#persist();
+          continue;
+        }
+      }
+      await this.#flushAppointmentPdf(item, appointment);
+    }
+  }
+
+  async #flushAppointmentPdf(
+    item: ApplicantStatus,
+    appointment: AppointmentNotificationStatus,
+  ): Promise<void> {
+    if (
+      appointment.pendingPdf === undefined ||
+      appointment.messageId === undefined ||
+      this.#transport.editPdf === undefined
+    ) return;
+    const pending = appointment.pendingPdf;
+    let bytes: Buffer;
+    try {
+      const root = await realpath(this.#pdfRoot);
+      const candidate = resolve(root, pending.relativePath);
+      const actual = await realpath(candidate);
+      if (!isContained(root, actual)) throw new Error("DISCORD_PDF_OUTSIDE_ROOT");
+      bytes = await readFile(actual);
+      if (
+        bytes.length !== pending.byteLength ||
+        `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== pending.sha256
+      ) throw new Error("DISCORD_PDF_INVALID");
+      await this.#transport.editPdf(
+        this.#webhookUrl,
+        appointment.messageId,
+        {
+          ...appointmentPayload(
+            item,
+            appointment,
+            this.#clock(),
+            this.#identityRotationCounts.get(item.id) ?? 0,
+          ),
+          attachments: [{ id: 0, filename: pending.fileName, description: "预约回执 PDF" }],
+        },
+        { fileName: pending.fileName, data: bytes },
+      );
+    } catch (error) {
+      appointment.pdfStatus = "FAILED";
+      appointment.pdfFailureReason = deliveryFailureReason(error, "DISCORD_PDF_FAILED");
+      item.latestResult = "网站已确认，但 PDF 回执附加失败，需要人工检查";
+      await this.#persist();
+      return;
+    }
+    delete appointment.pendingPdf;
+    appointment.pdfEvidence = pending;
+    appointment.pdfStatus = "SAVED";
+    appointment.pdfFailureReason = null;
+    appointment.pdfAttached = true;
     item.latestResult = "网站已确认，PDF 回执已附加";
     await this.#persist();
   }
@@ -659,6 +897,32 @@ function applicantPayload(
   ] }], allowed_mentions: { parse: [] } };
 }
 
+function appointmentPayload(
+  item: ApplicantStatus,
+  appointment: AppointmentNotificationStatus,
+  now: Date,
+  identityRotationCount: number,
+): Record<string, unknown> {
+  const payload = applicantPayload(item, now, identityRotationCount);
+  const embeds = payload.embeds;
+  if (!Array.isArray(embeds) || embeds.length === 0 || !record(embeds[0])) return payload;
+  const first = embeds[0];
+  const fields = Array.isArray(first.fields) ? first.fields : [];
+  return {
+    ...payload,
+    embeds: [{
+      ...first,
+      title: `${item.fullName} · ${item.documentNumber} · 预约 ${appointment.locator}`,
+      description: appointment.confirmationMessage.slice(0, 1_500),
+      fields: [
+        ...fields,
+        field("预约编号", appointment.locator, false),
+      ],
+      footer: { text: `confirmation:${appointment.confirmationKey}` },
+    }],
+  };
+}
+
 function batchPayload(state: PersistedState, now: Date): Record<string, unknown> {
   const all = Object.values(state.applicants);
   return { embeds: [{ title: "预约程序总状态", color: 0x5865f2, fields: [
@@ -704,6 +968,68 @@ function attemptOutcomeMessage(
 function safeEventKeyPart(value: string): string {
   if (/^[A-Za-z0-9_.-]{1,128}$/.test(value)) return value;
   return createHash("sha256").update(value).digest("hex").slice(0, 32);
+}
+
+function requireLocator(value: unknown): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new Error("DISCORD_APPOINTMENT_LOCATOR_REQUIRED");
+  }
+  const locator = value.trim();
+  if (locator.length > 512 || /[\u0000-\u001f\u007f]/.test(locator)) {
+    throw new Error("DISCORD_APPOINTMENT_LOCATOR_INVALID");
+  }
+  return locator;
+}
+
+function requireOptionalLocator(value: unknown): string | undefined {
+  return value === undefined ? undefined : requireLocator(value);
+}
+
+function ensureAppointmentNotification(
+  item: ApplicantStatus,
+  locator: string,
+  message: string,
+): AppointmentNotificationStatus {
+  const normalizedLocator = requireLocator(locator);
+  const normalizedMessage = boundedLatestResult(message.trim() || "网站已确认预约");
+  item.appointments ??= {};
+  const current = item.appointments[normalizedLocator];
+  if (current !== undefined) {
+    if (current.confirmationMessage !== normalizedMessage) {
+      current.confirmationMessage = normalizedMessage;
+      current.confirmationStatus = "PENDING";
+      current.confirmationFailureReason = null;
+    }
+    return current;
+  }
+  const appointment: AppointmentNotificationStatus = {
+    locator: normalizedLocator,
+    confirmationKey: `confirmed:${item.id}:${safeEventKeyPart(normalizedLocator)}`,
+    pdfKey: `pdf:${item.id}:${safeEventKeyPart(normalizedLocator)}`,
+    confirmationMessage: normalizedMessage,
+    confirmationStatus: "PENDING",
+    confirmationFailureReason: null,
+    pdfStatus: "PENDING",
+    pdfFailureReason: null,
+    pdfAttached: false,
+  };
+  item.appointments[normalizedLocator] = appointment;
+  return appointment;
+}
+
+function samePdfReference(
+  left: PendingPdfReference,
+  right: PendingPdfReference,
+): boolean {
+  return left.relativePath === right.relativePath &&
+    left.fileName === right.fileName &&
+    left.sha256 === right.sha256 &&
+    left.byteLength === right.byteLength;
+}
+
+function deliveryFailureReason(error: unknown, fallback: string): string {
+  void error;
+  return fallback;
 }
 
 function boundedLatestResult(value: string): string {
@@ -771,12 +1097,45 @@ function validatePersistedState(value: unknown): asserts value is PersistedState
     if (candidate.messageId !== undefined) validMessageId(candidate.messageId);
     if (candidate.pdfAttached !== undefined && typeof candidate.pdfAttached !== "boolean") throw new Error();
     if (candidate.pendingPdf !== undefined) validatePendingPdf(candidate.pendingPdf);
+    if (candidate.appointments !== undefined) validateAppointmentNotifications(candidate.appointments, id);
+    if (candidate.dedupeKeys !== undefined && (
+      !Array.isArray(candidate.dedupeKeys) ||
+      candidate.dedupeKeys.length > MAX_ACTIVE_BATCH_SENT_KEYS ||
+      candidate.dedupeKeys.some((key) => !safeText(key, 512))
+    )) throw new Error();
   }
   if (!Array.isArray(value.pending) || value.pending.length > MAX_PENDING_EVENTS) throw new Error();
   for (const item of value.pending) {
     if (!record(item) || !safeText(item.key, 512) || (item.applicantId !== null && !safeText(item.applicantId, 256)) || typeof item.booked !== "boolean" || !record(item.payload)) throw new Error();
   }
   if (!Array.isArray(value.sentKeys) || value.sentKeys.length > MAX_ACTIVE_BATCH_SENT_KEYS || value.sentKeys.some((item) => !safeText(item, 512))) throw new Error();
+}
+
+function validateAppointmentNotifications(value: unknown, applicantId: string): void {
+  if (!record(value) || Array.isArray(value)) throw new Error();
+  for (const [key, candidate] of Object.entries(value)) {
+    if (!safeText(key, 512) || !record(candidate)) throw new Error();
+    if (candidate.locator !== key || !safeText(candidate.locator, 512)) throw new Error();
+    if (!safeText(candidate.confirmationKey, 512) ||
+      candidate.confirmationKey !== `confirmed:${applicantId}:${safeEventKeyPart(candidate.locator)}`) throw new Error();
+    if (!safeText(candidate.pdfKey, 512) ||
+      candidate.pdfKey !== `pdf:${applicantId}:${safeEventKeyPart(candidate.locator)}`) throw new Error();
+    if (!safeText(candidate.confirmationMessage, 2_048)) throw new Error();
+    if (![
+      "PENDING", "SENT", "FAILED",
+    ].includes(candidate.confirmationStatus as string)) throw new Error();
+    if (candidate.confirmationFailureReason !== null &&
+      !safeText(candidate.confirmationFailureReason, 2_048)) throw new Error();
+    if (candidate.messageId !== undefined) validMessageId(candidate.messageId);
+    if (!["PENDING", "SAVED", "FAILED"].includes(candidate.pdfStatus as string)) throw new Error();
+    if (candidate.pdfFailureReason !== null && !safeText(candidate.pdfFailureReason, 2_048)) throw new Error();
+    if (typeof candidate.pdfAttached !== "boolean") throw new Error();
+    if (candidate.pdfEvidence !== undefined) validatePendingPdf(candidate.pdfEvidence);
+    if (candidate.pendingPdf !== undefined) validatePendingPdf(candidate.pendingPdf);
+    if (candidate.pdfStatus === "SAVED" &&
+      (candidate.pdfAttached !== true || candidate.pdfEvidence === undefined || candidate.pendingPdf !== undefined)) throw new Error();
+    if (candidate.pdfStatus !== "SAVED" && candidate.pdfAttached === true) throw new Error();
+  }
 }
 
 function validatePendingPdf(value: unknown): void {

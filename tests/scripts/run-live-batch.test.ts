@@ -13,6 +13,7 @@ import {
   selectRestartSafeBatchWork,
   liveNetworkSettingsFromUnifiedSettings,
   integrationSettingsFromUnifiedSettings,
+  canContinueAfterConfirmedPdf,
   type DurableConfirmationRuntimeState,
 } from "../../scripts/run-live-batch.js";
 import { classifyConfirmationContinuation } from "../../src/app/applicant-attempt.js";
@@ -691,6 +692,7 @@ describe("durable confirmation handlers", () => {
   it("keeps the applicant disabled when PDF succeeds but Discord attachment fails", async () => {
     const state = runtimeState();
     const disable = vi.fn(async () => undefined);
+    const majorEvent = vi.fn(async () => undefined);
     const handlers = createDurableConfirmationHandlers({
       applicantId: "applicant-a",
       applicantFingerprint: fingerprint,
@@ -700,7 +702,7 @@ describe("durable confirmation handlers", () => {
       discord: {
         markConfirmed: vi.fn(async () => undefined),
         attachApplicantPdf: vi.fn(async () => { throw new Error("discord down"); }),
-        majorEvent: vi.fn(async () => undefined),
+        majorEvent,
       } as never,
       clock: () => new Date("2026-08-27T12:01:00.000Z"),
       disableApplicant: disable,
@@ -721,6 +723,52 @@ describe("durable confirmation handlers", () => {
     });
     expect(handlers.canDisableApplicant()).toBe(true);
     expect(disable).toHaveBeenCalledOnce();
+    expect(majorEvent).toHaveBeenCalledWith(
+      "applicant-a",
+      "BOOKED_DISCORD_FAILED",
+      expect.any(String),
+      expect.objectContaining({ dedupeKey: "BOOKED_DISCORD_FAILED:applicant-a:LOC-ROTATED" }),
+    );
+  });
+
+  it("blocks continuation until the current locator's PDF is durably saved", async () => {
+    const state = runtimeState();
+    const handlers = createDurableConfirmationHandlers({
+      applicantId: "applicant-a",
+      applicantFingerprint: fingerprint,
+      province: "MADRID",
+      condition_continuos: true,
+      appointmentWindow: {
+        dateFrom: "2026-09-01",
+        dateTo: "2026-09-03",
+        dailyTimeRanges: [],
+      },
+      state,
+      statusStore: { save: vi.fn(async () => undefined) },
+      clock: () => new Date("2026-08-27T12:01:00.000Z"),
+    } as never);
+
+    await handlers.onWebsiteConfirmed({
+      ...confirmation,
+      locator: "LOC-CURRENT",
+      date: "2026-09-08",
+    }, "Y1234567X");
+    expect(state.appointmentStatus?.appointments[0]?.pdf.status).toBe("PENDING");
+    expect(handlers.canDisableApplicant()).toBe(false);
+
+    await expect(handlers.onPostConfirmationFailure("PDF_EXPORT_FAILED"))
+      .resolves.toBeUndefined();
+    expect(state.appointmentStatus?.appointments[0]?.pdf.status).toBe("FAILED");
+    expect(handlers.canDisableApplicant()).toBe(false);
+
+    await handlers.onPdfPublished({
+      uri: "file:///C:/output/pdf/current.pdf",
+      sha256: `sha256:${"d".repeat(64)}`,
+      byteLength: 123,
+    });
+    expect(state.appointmentStatus?.appointments[0]?.pdf.status).toBe("SAVED");
+    expect(canContinueAfterConfirmedPdf(state, "LOC-CURRENT")).toBe(true);
+    expect(canContinueAfterConfirmedPdf(state, "LOC-MISSING")).toBe(false);
   });
 
   it("flags durable persistence failure for action-required handling", async () => {

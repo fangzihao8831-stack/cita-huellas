@@ -127,6 +127,11 @@ export {
   type ConfirmationContinuationDecision,
 } from "./continuous-appointment-policy.js";
 
+/** Published evidence carries the authoritative locator through post-processing. */
+export type PublishedAppointmentPdfEvidence = PublishedPdfEvidence & {
+  readonly locator?: string;
+};
+
 export interface ApplicantAttemptExecutionInput {
   readonly applicant: LocalApplicant;
   readonly bookingCase: BookingCase;
@@ -149,8 +154,11 @@ export interface ApplicantAttemptExecutionInput {
     confirmation: DurableConfirmation,
     documentNumber: string,
   ) => Promise<ConfirmationContinuationDecision | void>;
-  readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
-  readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
+  readonly onPostConfirmationFailure?: (
+    failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED",
+    locator?: string,
+  ) => Promise<void>;
+  readonly onPdfPublished?: (published: PublishedAppointmentPdfEvidence) => Promise<void>;
 }
 
 export type ApplicantAttemptExecution = (
@@ -195,8 +203,11 @@ export interface RunApplicantAttemptOptions {
     confirmation: DurableConfirmation,
     documentNumber: string,
   ) => Promise<ConfirmationContinuationDecision | void>;
-  readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
-  readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
+  readonly onPostConfirmationFailure?: (
+    failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED",
+    locator?: string,
+  ) => Promise<void>;
+  readonly onPdfPublished?: (published: PublishedAppointmentPdfEvidence) => Promise<void>;
 }
 
 export interface PublishApplicantConfirmationInput {
@@ -964,8 +975,11 @@ async function waitBeforeBrowserClose(signal?: AbortSignal): Promise<void> {
 export async function publishApplicantConfirmationBestEffort(
   input: PublishApplicantConfirmationInput,
   log?: (message: string) => void,
-  onFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>,
-  onPublished?: (published: PublishedPdfEvidence) => Promise<void>,
+  onFailure?: (
+    failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED",
+    locator?: string,
+  ) => Promise<void>,
+  onPublished?: (published: PublishedAppointmentPdfEvidence) => Promise<void>,
 ): Promise<void> {
   const confirmedCase = recordAppointmentConfirmation(input.bookingCase, {
     confirmationId: input.confirmation.locator,
@@ -1000,15 +1014,15 @@ export async function publishApplicantConfirmationBestEffort(
     });
   } catch {
     log?.("[post-confirmation] PDF_EXPORT_FAILED");
-    await onFailure?.("PDF_EXPORT_FAILED");
+    await onFailure?.("PDF_EXPORT_FAILED", input.confirmation.locator);
     return;
   }
   if (onPublished !== undefined) {
     try {
-      await onPublished(published);
+      await onPublished({ ...published, locator: input.confirmation.locator });
     } catch {
       log?.("[post-confirmation] BOOKED_DISCORD_FAILED");
-      await onFailure?.("BOOKED_DISCORD_FAILED");
+      await onFailure?.("BOOKED_DISCORD_FAILED", input.confirmation.locator);
     }
   }
   if (input.notifier === undefined) return;
@@ -1026,7 +1040,7 @@ export async function publishApplicantConfirmationBestEffort(
     });
   } catch {
     log?.("[post-confirmation] BOOKED_DISCORD_FAILED");
-    await onFailure?.("BOOKED_DISCORD_FAILED");
+    await onFailure?.("BOOKED_DISCORD_FAILED", input.confirmation.locator);
   }
 }
 

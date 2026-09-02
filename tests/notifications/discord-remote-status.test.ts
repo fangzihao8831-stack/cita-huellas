@@ -473,6 +473,80 @@ describe("DiscordRemoteStatus", () => {
     expect(card).not.toContain("PDF 回执已附加");
   });
 
+  it("keeps PDF recovery and delivery idempotency state separate for each locator", async () => {
+    const { service, transport, directory } = await fixture();
+    const firstPath = join(directory, "first.pdf");
+    const secondPath = join(directory, "second.pdf");
+    const firstBytes = Buffer.from("%PDF-first\n%%EOF", "ascii");
+    const secondBytes = Buffer.from("%PDF-second\n%%EOF", "ascii");
+    await writeFile(firstPath, firstBytes);
+    await writeFile(secondPath, secondBytes);
+    const { createHash } = await import("node:crypto");
+    const firstAttachment = {
+      filePath: firstPath,
+      fileName: "first.pdf",
+      sha256: `sha256:${createHash("sha256").update(firstBytes).digest("hex")}`,
+      byteLength: firstBytes.length,
+    };
+    const secondAttachment = {
+      filePath: secondPath,
+      fileName: "second.pdf",
+      sha256: `sha256:${createHash("sha256").update(secondBytes).digest("hex")}`,
+      byteLength: secondBytes.length,
+    };
+    transport.failPdfEdits = true;
+
+    await (service.markConfirmed as unknown as (...args: unknown[]) => Promise<void>)(
+      "a1", "LOC-FIRST", "网站已确认 LOC-FIRST",
+    );
+    await (service.attachApplicantPdf as unknown as (...args: unknown[]) => Promise<void>)(
+      "a1", "LOC-FIRST", firstAttachment,
+    );
+    await (service.markConfirmed as unknown as (...args: unknown[]) => Promise<void>)(
+      "a1", "LOC-SECOND", "网站已确认 LOC-SECOND",
+    );
+    await (service.attachApplicantPdf as unknown as (...args: unknown[]) => Promise<void>)(
+      "a1", "LOC-SECOND", secondAttachment,
+    );
+    await service.heartbeat();
+
+    const persisted = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(persisted.applicants.a1.appointments).toEqual(expect.objectContaining({
+      "LOC-FIRST": expect.objectContaining({
+        locator: "LOC-FIRST",
+        pdfAttached: false,
+        pendingPdf: expect.objectContaining({ fileName: "first.pdf" }),
+      }),
+      "LOC-SECOND": expect.objectContaining({
+        locator: "LOC-SECOND",
+        pdfAttached: false,
+        pendingPdf: expect.objectContaining({ fileName: "second.pdf" }),
+      }),
+    }));
+    expect(persisted.applicants.a1.appointments["LOC-FIRST"].pendingPdf.fileName)
+      .not.toBe(persisted.applicants.a1.appointments["LOC-SECOND"].pendingPdf.fileName);
+
+    transport.failPdfEdits = false;
+    await service.heartbeat();
+    expect(transport.pdfEdits.map(({ id, fileName }) => ({ id, fileName }))).toEqual([
+      { id: "3", fileName: "first.pdf" },
+      { id: "4", fileName: "second.pdf" },
+    ]);
+    const delivered = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(delivered.applicants.a1.appointments["LOC-FIRST"]).toMatchObject({
+      confirmationStatus: "SENT",
+      pdfStatus: "SAVED",
+      pdfAttached: true,
+      pdfEvidence: expect.objectContaining({ fileName: "first.pdf" }),
+    });
+    expect(delivered.applicants.a1.appointments["LOC-SECOND"]).toMatchObject({
+      confirmationStatus: "SENT",
+      pdfStatus: "SAVED",
+      pdfAttached: true,
+      pdfEvidence: expect.objectContaining({ fileName: "second.pdf" }),
+    });
+  });
+
   it("rejects PDF paths outside the trusted root and symlinks that escape it", async () => {
     const { service, directory } = await fixture();
     const outside = join(tmpdir(), `outside-${Date.now()}.pdf`);

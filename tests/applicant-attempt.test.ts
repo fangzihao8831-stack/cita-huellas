@@ -1002,6 +1002,42 @@ describe("publishApplicantConfirmation", () => {
       byteLength: receipt.length,
     }));
   });
+
+  it("keeps the authoritative locator on each published PDF fact", async () => {
+    const receipt = Buffer.from("%PDF-test\n%%EOF", "ascii");
+    const published: Array<Record<string, unknown>> = [];
+    const exporter = {
+      publishWithEvidence: vi.fn(async (input: { locator: string }) => ({
+        uri: `file:///output/pdf/${input.locator}.pdf`,
+        sha256: `sha256:${"1".repeat(64)}`,
+        byteLength: receipt.length,
+      })),
+    };
+    const onPublished = vi.fn(async (value: Record<string, unknown>) => {
+      published.push(value);
+    });
+
+    for (const locator of ["LOC-FIRST", "LOC-SECOND"]) {
+      await publishApplicantConfirmationBestEffort({
+        applicant,
+        bookingCase: await runCase(),
+        runId: `run-${locator}`,
+        session: {} as never,
+        confirmation: {
+          locator, procedure: "TOMA", office: "OFFICE",
+          date: "2026-08-03", time: "10:00",
+          source: "CREATED_BY_THIS_ATTEMPT" as never,
+          confirmedAt: "2026-08-02T12:00:00.000Z",
+        },
+        receipt: { fetchReceipt: async () => receipt },
+        exporter: exporter as never,
+      }, undefined, undefined, onPublished as never);
+    }
+
+    expect(published.map((value) => value.locator)).toEqual(["LOC-FIRST", "LOC-SECOND"]);
+    expect(exporter.publishWithEvidence.mock.calls.map(([value]) => value.locator))
+      .toEqual(["LOC-FIRST", "LOC-SECOND"]);
+  });
 });
 
 async function runCase() {
