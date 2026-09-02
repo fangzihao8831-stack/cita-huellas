@@ -99,9 +99,13 @@ requirements.txt not found under <release>/tools/captcha-model.
 The setup script now resolves either the source layout or the compiled lite
 layout. The packager copies the two small verification fixtures into
 `dist/tests/fixtures/verification`, next to the compiled recognizer and model.
-The package-level test builds a real lite release, runs its real
-`scripts/setup-captcha-runtime.mjs`, and scans the final ZIP. The test-level
-red/green result is:
+The packager accepts explicit `--output-root` and `--archive-path` overrides;
+production defaults remain `output/` and its standard ZIP. Both generated
+targets are resolved and checked as children of the selected output root
+before any cleanup. The package-level test creates an independent temporary
+output root, builds a real lite release, runs its real
+`scripts/setup-captcha-runtime.mjs`, scans the final ZIP, and retries cleanup
+of only that `mkdtemp` directory. The test-level red/green result is:
 
 ```text
 npm test -- tests/scripts/setup-captcha-runtime.test.ts
@@ -109,7 +113,8 @@ RED: the new dist-layout test failed before the resolver was implemented.
 GREEN: 7 passed.
 
 npm test -- tests/scripts/package-lite.test.ts
-GREEN: 5 passed; the real release CAPTCHA setup and ZIP scan passed.
+GREEN: 5 passed; the real release CAPTCHA setup and ZIP scan passed in an
+isolated temporary output directory.
 ```
 
 Fresh real-release verification after `npm run package:lite`:
@@ -130,5 +135,5 @@ Final regression checks:
 ```text
 npm run package:lite       # passed; 1934 files, 102.388 MiB ZIP
 npm run typecheck          # passed
-npm test                   # 88 files, 1011 tests passed
+npm test                   # 88 files, 1017 tests passed
 ```

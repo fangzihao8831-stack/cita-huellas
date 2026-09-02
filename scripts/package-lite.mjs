@@ -23,11 +23,14 @@ import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const workspace = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const outputRoot = resolve(workspace, "output");
+const packageOptions = parsePackageOptions(process.argv.slice(2));
+const outputRoot = resolve(packageOptions.outputRoot ?? join(workspace, "output"));
 const buildRoot = resolve(workspace, "tmp", "lite-build");
 const releaseName = "cita-huellas-assistant-lite";
 const releaseDirectory = resolve(outputRoot, releaseName);
-const archivePath = resolve(outputRoot, `${releaseName}.zip`);
+const archivePath = resolve(
+  packageOptions.archivePath ?? join(outputRoot, `${releaseName}.zip`),
+);
 const reportPath = resolve(outputRoot, `${releaseName}.report.json`);
 const runtimeRoot = join(releaseDirectory, "dist");
 const modelRoot = resolve(workspace, "tools", "captcha-model");
@@ -40,6 +43,28 @@ const fixtureManifestPath = resolve(
 );
 
 await main();
+
+function parsePackageOptions(arguments_) {
+  const options = {};
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const argument = arguments_[index];
+    const separator = argument.indexOf("=");
+    const name = separator === -1 ? argument : argument.slice(0, separator);
+    if (name !== "--output-root" && name !== "--archive-path") {
+      throw new Error(`UNKNOWN_PACKAGE_OPTION:${argument}`);
+    }
+    const value = separator === -1 ? arguments_[++index] : argument.slice(separator + 1);
+    if (typeof value !== "string" || value === "" || value.startsWith("--")) {
+      throw new Error(`MISSING_PACKAGE_OPTION_VALUE:${name}`);
+    }
+    const key = name === "--output-root" ? "outputRoot" : "archivePath";
+    if (options[key] !== undefined) {
+      throw new Error(`DUPLICATE_PACKAGE_OPTION:${name}`);
+    }
+    options[key] = value;
+  }
+  return options;
+}
 
 async function main() {
   requireSafeGeneratedPath(buildRoot, resolve(workspace, "tmp"), "lite-build");
@@ -667,16 +692,17 @@ function hasBrowserArtifactPath(path) {
 }
 
 async function createArchive() {
+  const archiveFileName = basename(archivePath);
   await run("tar.exe", [
     "-a",
     "-c",
     "-f",
-    `${releaseName}.zip`,
+    archiveFileName,
     releaseName,
   ], {
     cwd: outputRoot,
   });
-  const listing = await run("tar.exe", ["-tf", `${releaseName}.zip`], {
+  const listing = await run("tar.exe", ["-tf", archiveFileName], {
     cwd: outputRoot,
   });
   if (!listing.stdout.includes(`${releaseName}/package.json`)) {
