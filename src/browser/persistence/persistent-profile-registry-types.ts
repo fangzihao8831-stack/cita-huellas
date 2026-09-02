@@ -1,0 +1,66 @@
+import type {
+  AdsPowerCreatedProfile,
+  AdsPowerCreateProfileInput,
+  AdsPowerProfile,
+  AdsPowerProfileStatus,
+  AdsPowerProxyInput,
+  AdsPowerStartOptions,
+  AdsPowerStartResult,
+} from "../adspower/index.js";
+import type {
+  PendingProfileOperation,
+  ProfileRegistryRecord,
+  RegistryData,
+  RegistryLifecycleState,
+  RegistryProfileAction,
+} from "./persistent-profile-registry-codec.js";
+
+/** The narrow AdsPower surface used by the local profile lifecycle. */
+export interface AdsPowerProfileClient {
+  listAllProfiles(): Promise<readonly AdsPowerProfile[]>;
+  createProfile(input?: AdsPowerCreateProfileInput): Promise<AdsPowerCreatedProfile>;
+  updateProfile(profileId: string, proxy?: AdsPowerProxyInput): Promise<void>;
+  startProfile(profileId: string, options?: AdsPowerStartOptions): Promise<AdsPowerStartResult>;
+  getProfileStatus(profileId: string): Promise<AdsPowerProfileStatus>;
+  stopProfile(profileId: string): Promise<void>;
+  deleteProfile(profileId: string): Promise<void>;
+}
+
+/** Local metadata paths. No browser data is stored below this root. */
+export interface ProfileStore {
+  readonly root: string;
+  readonly registryPath: string;
+  readonly secretPath: string;
+}
+
+export interface ReadyPersistentProfileLease {
+  /** Logical profile identity derived from the verified exit IP. */
+  readonly logicalProfileId: string;
+  /** Transitional alias for logicalProfileId. */
+  readonly profileId: string;
+  readonly exitIpHash: string;
+  readonly adsPowerProfileId: string;
+  readonly profileAction: RegistryProfileAction;
+  /** Kept while Task 4 replaces the old phase-based runtime boundary. */
+  readonly phase: "ready";
+  readonly requiresReset: false;
+  readonly lifecycle: RegistryLifecycleState;
+  readonly state: RegistryLifecycleState;
+  /** Starts the owned AdsPower profile and returns its CDP endpoint. */
+  readonly start: (options?: AdsPowerStartOptions) => Promise<AdsPowerStartResult>;
+  /** Stops the owned AdsPower profile and proves it is inactive. */
+  readonly stop: () => Promise<void>;
+  /** Releases only after the profile was never started or is proven inactive. */
+  readonly release: () => Promise<void>;
+  /** Alias useful to runtime owners. */
+  readonly close: () => Promise<void>;
+}
+
+export type PersistentProfileLease = ReadyPersistentProfileLease;
+
+/** Narrow callbacks shared by lifecycle helpers without importing the registry. */
+export type ProfileState = "active" | "inactive" | "unknown";
+export type ObserveProfileState = Promise<{
+  readonly state: ProfileState;
+  readonly cdpUrl?: string;
+}>;

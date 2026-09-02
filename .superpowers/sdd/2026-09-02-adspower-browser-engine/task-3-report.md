@@ -46,19 +46,39 @@ be shared by workers or processes. It exposes no browser data directory.
   stop releases only after `INACTIVE`; delete completes only after list absence.
 - Proxy fingerprints are HMACs over canonical AdsPower proxy config. Raw proxy
   credentials are sent to AdsPower in memory but never stored in local metadata.
+- The registry lock waits across the full remote-operation window instead of
+  failing at a fixed five-second boundary. Remote profile leases remain
+  exclusive across processes, while distinct logical profiles can queue and
+  proceed independently.
+- Every acquire reconciles all pending records and enforces capacity, including
+  reuse. Eviction refreshes the complete catalog after each deletion and uses a
+  deterministic missing-time ordering. Definitive AdsPower rejections restore
+  the prior stable state; only `AdsPowerApiError.retryable` outcomes enter
+  ambiguous recovery.
+- A successful create/update is not ready until a fresh complete catalog proves
+  the expected remote ID, ownership marker, and proxy fingerprint. Registry v2
+  recovery artifacts fail closed when malformed or damaged; a genuinely empty
+  v2 directory remains valid on first startup.
+- Capacity, recovery, and lease lifecycle logic are separated into dedicated
+  `persistent-profile-registry-capacity.ts`,
+  `persistent-profile-registry-recovery.ts`, and
+  `persistent-profile-registry-lifecycle.ts` helpers. The public registry API
+  remains exported from `persistent-profile-registry.ts`.
 
 ## TDD evidence
 
-RED before implementation: 9 of 10 new focused registry tests failed against the
-old filesystem registry (`INVALID_MAX_PERSISTENT_PROFILES`); the key-only test
-was already green.
+RED before implementation: 12 focused review-regression tests failed against
+the pre-fix registry (short-circuited recovery, fixed five-second lock wait,
+missing capacity passes, unverified create/update results, permanent unknown
+states, silent damaged-artifact recovery, and mapped-unknown codec conflicts).
+The pre-existing key-only test was already green.
 
 GREEN:
 
 ```text
-npm test -- tests/browser/persistence/persistent-profile-registry.test.ts
+npm test -- --run tests/browser/persistence/persistent-profile-registry.test.ts
 Test Files  1 passed
-Tests       19 passed
+Tests       33 passed
 ```
 
 `npm run typecheck` and `npm run build` are currently blocked only by the

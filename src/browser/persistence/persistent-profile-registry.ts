@@ -4,14 +4,12 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 import {
+  AdsPowerApiError,
   AdsPowerApiClient,
   type AdsPowerCreatedProfile,
-  type AdsPowerCreateProfileInput,
   type AdsPowerProfile,
   type AdsPowerProfileStatus,
   type AdsPowerProxyInput,
-  type AdsPowerStartOptions,
-  type AdsPowerStartResult,
   type AdsPowerUserProxyConfig,
   toAdsPowerUserProxyConfig,
 } from "../adspower/index.js";
@@ -37,21 +35,31 @@ import {
 } from "./persistent-profile-registry-storage.js";
 import { acquireFileLease, type FileLease } from "./persistent-profile-lease.js";
 import { createPersistentProfileKey, type PersistentProfileKey } from "./persistent-profile-key.js";
+import {
+  ensureRemoteCapacity,
+} from "./persistent-profile-registry-capacity.js";
+import { reconcileRegistry as reconcileProfileRegistry } from "./persistent-profile-registry-recovery.js";
+import { createPublicLease as createAdsPowerLease } from "./persistent-profile-registry-lifecycle.js";
+import {
+  AdsPowerProfileInUseError,
+  AdsPowerProfileReleaseUnprovenError,
+  AdsPowerProfileUnknownStateError,
+} from "./persistent-profile-registry-errors.js";
+import type {
+  AdsPowerProfileClient,
+  ProfileStore,
+  ReadyPersistentProfileLease,
+} from "./persistent-profile-registry-types.js";
 
 const SECRET_FILENAME = "installation.secret";
 const SECRET_BYTES = 32;
 const DEFAULT_MAX_PROFILES = 15;
 const DEFAULT_PROTECTED_IDS = ["k1578wth"] as const;
+const REGISTRY_LOCK_ATTEMPT_MS = 60_000;
+const REGISTRY_LOCK_RETRY_WINDOW_MS = 10 * 60_000;
 
-export interface AdsPowerProfileClient {
-  listAllProfiles(): Promise<readonly AdsPowerProfile[]>;
-  createProfile(input?: AdsPowerCreateProfileInput): Promise<AdsPowerCreatedProfile>;
-  updateProfile(profileId: string, proxy?: AdsPowerProxyInput): Promise<void>;
-  startProfile(profileId: string, options?: AdsPowerStartOptions): Promise<AdsPowerStartResult>;
-  getProfileStatus(profileId: string): Promise<AdsPowerProfileStatus>;
-  stopProfile(profileId: string): Promise<void>;
-  deleteProfile(profileId: string): Promise<void>;
-}
+export type { AdsPowerProfileClient, ReadyPersistentProfileLease } from "./persistent-profile-registry-types.js";
+export type { PersistentProfileLease } from "./persistent-profile-registry-types.js";
 
 export interface AcquirePersistentProfileOptions {
   readonly exitAddress: string;
@@ -73,71 +81,16 @@ export interface AcquirePersistentProfileOptions {
 
 export type PersistentProfileFaultPoint = never;
 
-export interface ReadyPersistentProfileLease {
-  /** Logical profile identity derived from the verified exit IP. */
-  readonly logicalProfileId: string;
-  /** Transitional alias for logicalProfileId. */
-  readonly profileId: string;
-  readonly exitIpHash: string;
-  readonly adsPowerProfileId: string;
-  readonly profileAction: RegistryProfileAction;
-  /** Kept while Task 4 replaces the old phase-based runtime boundary. */
-  readonly phase: "ready";
-  readonly requiresReset: false;
-  readonly lifecycle: RegistryLifecycleState;
-  readonly state: RegistryLifecycleState;
-  /** Starts the owned AdsPower profile and returns its CDP endpoint. */
-  readonly start: (options?: AdsPowerStartOptions) => Promise<AdsPowerStartResult>;
-  /** Stops the owned AdsPower profile and proves it is inactive. */
-  readonly stop: () => Promise<void>;
-  /** Releases only after the profile was never started or is proven inactive. */
-  readonly release: () => Promise<void>;
-  /** Alias useful to runtime owners. */
-  readonly close: () => Promise<void>;
-}
-
-export type PersistentProfileLease = ReadyPersistentProfileLease;
-
-export class AdsPowerProfileInUseError extends Error {
-  readonly code = "PERSISTENT_PROFILE_IN_USE";
-
-  constructor() {
-    super("PERSISTENT_PROFILE_IN_USE");
-    this.name = "AdsPowerProfileInUseError";
-  }
-}
-
-export class AdsPowerProfileUnknownStateError extends Error {
-  readonly code = "PERSISTENT_PROFILE_STATE_UNKNOWN";
-
-  constructor() {
-    super("PERSISTENT_PROFILE_STATE_UNKNOWN");
-    this.name = "AdsPowerProfileUnknownStateError";
-  }
-}
-
-export class AdsPowerProfileReleaseUnprovenError extends Error {
-  readonly code = "PERSISTENT_PROFILE_RELEASE_UNPROVEN";
-
-  constructor() {
-    super("PERSISTENT_PROFILE_RELEASE_UNPROVEN");
-    this.name = "AdsPowerProfileReleaseUnprovenError";
-  }
-}
-
-/** Fatal batch-level error: no remote profile can safely be evicted. */
-export class AdsPowerProfileCapacityError extends Error {
-  readonly code = "PERSISTENT_PROFILE_CAPACITY_EXHAUSTED";
-  readonly fatal = true;
-
-  constructor() {
-    super("PERSISTENT_PROFILE_CAPACITY_EXHAUSTED");
-    this.name = "AdsPowerProfileCapacityError";
-  }
-}
-
-export { AdsPowerProfileCapacityError as PersistentProfileCapacityError };
-export { AdsPowerProfileCapacityError as ProfileCapacityError };
+export {
+  AdsPowerProfileCapacityError,
+  AdsPowerProfileInUseError,
+  AdsPowerProfileReleaseUnprovenError,
+  AdsPowerProfileUnknownStateError,
+} from "./persistent-profile-registry-errors.js";
+export {
+  AdsPowerProfileCapacityError as PersistentProfileCapacityError,
+  AdsPowerProfileCapacityError as ProfileCapacityError,
+} from "./persistent-profile-registry-errors.js";
 
 export async function acquirePersistentProfile(
   options: AcquirePersistentProfileOptions,
@@ -147,11 +100,7 @@ export async function acquirePersistentProfile(
   const store = await prepareStore(resolveProfileRoot(options));
   const installationSecret = await loadOrCreateInstallationSecret(store);
   const client = options.client ?? options.adsPowerClient ?? new AdsPowerApiClient();
-  const registryLease = await acquireFileLease(join(store.root, ".ipc-registry-v2"), {
-    busyError: "PERSISTENT_PROFILE_REGISTRY_BUSY",
-    endpointSecret: installationSecret,
-    waitMilliseconds: 5_000,
-  });
+  const registryLease = await acquireRegistryLease(store, installationSecret);
 
   try {
     const key = createPersistentProfileKey(options, installationSecret);
@@ -159,14 +108,35 @@ export async function acquirePersistentProfile(
     const registry = loaded.registry;
     let remoteProfiles = [...await client.listAllProfiles()];
     let changed = loaded.recoveryPending;
-    changed ||= await reconcileRegistry(
+    const reconciliationChanged = await reconcileRegistry(
       registry,
       remoteProfiles,
       client,
       installationSecret,
       options,
     );
+    changed ||= reconciliationChanged;
     if (changed) await writeRegistry(store, registry, installationSecret);
+
+    // Even a reuse must bring an over-capacity remote catalog back under the
+    // configured limit. Preserve the requested mapping while evicting extras;
+    // a create below capacity is handled by the second pass below.
+    const mappedForCapacity = registry.profiles.find((record) =>
+      record.logicalProfileId === key.logicalProfileId);
+    remoteProfiles = await ensureCapacity(
+      store,
+      registry,
+      remoteProfiles,
+      maxProfiles,
+      protectedIds,
+      client,
+      installationSecret,
+      options.now,
+      false,
+      mappedForCapacity?.adsPowerProfileId === null || mappedForCapacity === undefined
+        ? new Set<string>()
+        : new Set([mappedForCapacity.adsPowerProfileId]),
+    );
 
     const latestProfile = registry.profiles
       .filter(isAssignedRegistryRecord)
@@ -270,10 +240,12 @@ export async function acquirePersistentProfile(
       client,
       installationSecret,
       options.now,
+      true,
     );
 
     const marker = makeMarker(options);
     const createdAt = timestamp(options.now);
+    const requestedProxyFingerprint = proxyFingerprint(options.proxy, installationSecret);
     const creating: ProfileRegistryRecord = {
       logicalProfileId: key.logicalProfileId,
       exitIpHash: key.exitIpHash,
@@ -288,27 +260,33 @@ export async function acquirePersistentProfile(
         "create",
         options.now,
         marker,
-        proxyFingerprint(options.proxy, installationSecret),
+        requestedProxyFingerprint,
       ),
     };
     registry.profiles.push(creating);
     await writeRegistry(store, registry, installationSecret);
 
     let created: AdsPowerCreatedProfile;
+    let verifiedCatalog: readonly AdsPowerProfile[] | undefined;
     try {
       created = await client.createProfile({
         marker,
         ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
       });
     } catch (error) {
+      if (!isRetryableMutationError(error)) {
+        removeRecord(registry, creating);
+        await writeRegistry(store, registry, installationSecret);
+        throw error;
+      }
       try {
-        remoteProfiles = [...await client.listAllProfiles()];
+        verifiedCatalog = [...await client.listAllProfiles()];
       } catch (recoveryError) {
         creating.state = "unknown";
         await writeRegistry(store, registry, installationSecret);
         throw recoveryError;
       }
-      const matches = remoteProfiles.filter((profile) => profile.remark === marker);
+      const matches = verifiedCatalog.filter((profile) => profile.remark === marker);
       if (matches.length !== 1) {
         creating.state = "unknown";
         await writeRegistry(store, registry, installationSecret);
@@ -320,10 +298,33 @@ export async function acquirePersistentProfile(
       };
     }
 
+    if (verifiedCatalog === undefined) {
+      try {
+        verifiedCatalog = [...await client.listAllProfiles()];
+      } catch (error) {
+        creating.adsPowerProfileId = created.profileId;
+        creating.state = "unknown";
+        await writeRegistry(store, registry, installationSecret);
+        throw error;
+      }
+    }
+    const verified = verifyCreatedCatalog(
+      verifiedCatalog,
+      created.profileId,
+      marker,
+      requestedProxyFingerprint,
+      installationSecret,
+    );
+    if (verified === undefined) {
+      creating.adsPowerProfileId = created.profileId;
+      creating.state = "unknown";
+      await writeRegistry(store, registry, installationSecret);
+      throw new AdsPowerProfileUnknownStateError();
+    }
     creating.adsPowerProfileId = created.profileId;
     creating.state = "ready";
     creating.profileAction = "CREATED";
-    creating.proxyFingerprint = proxyFingerprint(options.proxy, installationSecret);
+    creating.proxyFingerprint = requestedProxyFingerprint;
     delete creating.pendingOperation;
     await writeRegistry(store, registry, installationSecret);
     const profileLease = await acquireRemoteProfileLease(
@@ -417,12 +418,6 @@ async function prepareStore(root: string): Promise<ProfileStore> {
   };
 }
 
-interface ProfileStore {
-  readonly root: string;
-  readonly registryPath: string;
-  readonly secretPath: string;
-}
-
 async function loadOrCreateInstallationSecret(store: ProfileStore): Promise<Buffer> {
   if (await pathExists(store.secretPath)) return readInstallationSecret(store.secretPath);
   const secret = randomBytes(SECRET_BYTES);
@@ -470,98 +465,18 @@ async function reconcileRegistry(
   secret: Uint8Array,
   options: AcquirePersistentProfileOptions,
 ): Promise<boolean> {
-  let changed = false;
-  const remoteIds = new Set(remoteProfiles.map((profile) => profile.profileId));
-  for (const record of [...registry.profiles]) {
-    if (record.adsPowerProfileId !== null && !remoteIds.has(record.adsPowerProfileId)) {
-      // A complete catalog is authoritative. A create still in flight has no
-      // remote ID yet, so any record with an ID that is absent is stale.
-      removeRecord(registry, record);
-      changed = true;
-      continue;
-    }
-    const result = await reconcilePendingRecord(record, remoteProfiles, client, secret, options);
-    changed ||= result;
-  }
-  const liveIds = new Set(remoteProfiles.map((profile) => profile.profileId));
-  const beforeUnknown = registry.unknownRemoteProfileIds.length;
-  registry.unknownRemoteProfileIds = registry.unknownRemoteProfileIds.filter((id) => liveIds.has(id));
-  changed ||= beforeUnknown !== registry.unknownRemoteProfileIds.length;
-  return changed;
-}
-
-async function reconcilePendingRecord(
-  record: ProfileRegistryRecord,
-  remoteProfiles: readonly AdsPowerProfile[],
-  client: AdsPowerProfileClient,
-  secret: Uint8Array,
-  options: AcquirePersistentProfileOptions,
-): Promise<boolean> {
-  const operation = record.pendingOperation;
-  if (operation === undefined) return false;
-  if (operation.kind === "create") {
-    const matches = record.marker === undefined ? [] : remoteProfiles.filter((profile) =>
-      profile.remark === record.marker);
-    if (matches.length === 1) {
-      record.adsPowerProfileId = matches[0]!.profileId;
-      record.state = "ready";
-      delete record.pendingOperation;
-      record.proxyFingerprint = operation.targetProxyFingerprint ??
-        record.proxyFingerprint ?? proxyFingerprint(options.proxy, secret);
-      return true;
-    }
-    if (matches.length === 0) {
-      record.state = "unknown";
-      return true;
-    }
-    record.state = "unknown";
-    return true;
-  }
-  if (record.adsPowerProfileId === null) {
-    record.state = "unknown";
-    return true;
-  }
-  const remote = remoteProfiles.find((profile) => profile.profileId === record.adsPowerProfileId);
-  if (!remote) return false;
-  if (operation.kind === "update") {
-    const target = operation.targetProxyFingerprint;
-    if (target !== undefined && proxyFingerprintFromCatalog(remote, secret) === target) {
-      record.proxyFingerprint = target;
-      record.state = "ready";
-      delete record.pendingOperation;
-      return true;
-    }
-    record.state = "unknown";
-    return true;
-  }
-  if (operation.kind === "start") {
-    const observed = await observeProfileState(client, remote.profileId);
-    if (observed.state === "active" && observed.cdpUrl !== undefined) {
-      record.state = "active";
-      delete record.pendingOperation;
-      return true;
-    }
-    if (observed.state === "inactive") {
-      record.state = "ready";
-      delete record.pendingOperation;
-      return true;
-    }
-    record.state = "unknown";
-    return true;
-  }
-  const status = await readActiveState(client, remote.profileId);
-  if (operation.kind === "stop") {
-    if (status === "inactive") {
-      record.state = "ready";
-      delete record.pendingOperation;
-      return true;
-    }
-    record.state = "unknown";
-    return true;
-  }
-  // A delete is complete only when the complete profile list proves absence.
-  record.state = "unknown";
-  return true;
+  return reconcileProfileRegistry({
+    registry,
+    remoteProfiles,
+    secret,
+    options: { proxy: options.proxy, now: options.now },
+    removeRecord: (recordToRemove) => removeRecord(registry, recordToRemove),
+    proxyFingerprint,
+    proxyFingerprintFromCatalog,
+    pending: (kind, now) => pending(kind, now),
+    readActiveState: (profileId) => readActiveState(client, profileId),
+    observeProfileState: (profileId) => observeProfileState(client, profileId),
+  });
 }
 
 async function ensureProxyConfiguration(
@@ -591,6 +506,12 @@ async function ensureProxyConfiguration(
   try {
     await client.updateProfile(remote.profileId, proxy);
   } catch (error) {
+    if (!isRetryableMutationError(error)) {
+      record.state = "ready";
+      delete record.pendingOperation;
+      await writeRegistry(store, registry, secret);
+      throw error;
+    }
     let after: readonly AdsPowerProfile[];
     try {
       after = await client.listAllProfiles();
@@ -611,6 +532,20 @@ async function ensureProxyConfiguration(
     await writeRegistry(store, registry, secret);
     throw error;
   }
+  let after: readonly AdsPowerProfile[];
+  try {
+    after = await client.listAllProfiles();
+  } catch (error) {
+    record.state = "unknown";
+    await writeRegistry(store, registry, secret);
+    throw error;
+  }
+  const catalog = after.find((profile) => profile.profileId === remote.profileId);
+  if (catalog === undefined || proxyFingerprintFromCatalog(catalog, secret) !== requestedFingerprint) {
+    record.state = "unknown";
+    await writeRegistry(store, registry, secret);
+    throw new AdsPowerProfileUnknownStateError();
+  }
   record.state = "ready";
   record.proxyFingerprint = requestedFingerprint;
   delete record.pendingOperation;
@@ -626,96 +561,28 @@ async function ensureCapacity(
   client: AdsPowerProfileClient,
   secret: Uint8Array,
   now: (() => number) | undefined,
+  requireFreeSlot: boolean,
+  preserveRemoteIds: ReadonlySet<string> = new Set(),
 ): Promise<AdsPowerProfile[]> {
-  let profiles = [...initialProfiles];
-  while (profiles.length >= maxProfiles) {
-    const candidates = profiles
-      .filter((profile) => !protectedIds.has(profile.profileId))
-      .filter((profile) => !registry.unknownRemoteProfileIds.includes(profile.profileId))
-      .sort(compareLeastRecentRemote);
-    let evicted = false;
-    for (const candidate of candidates) {
-      const mapped = registry.profiles.find((record) =>
-        record.adsPowerProfileId === candidate.profileId);
-      if (mapped && [
-        "unknown", "active", "creating", "updating", "starting", "stopping", "deleting",
-      ].includes(mapped.state)) continue;
-      let candidateLease: FileLease;
-      try {
-        candidateLease = await acquireRemoteProfileLease(store, candidate.profileId, secret);
-      } catch (error) {
-        if (error instanceof Error && error.message === "PERSISTENT_PROFILE_IN_USE") continue;
-        throw error;
-      }
-      try {
-        const status = await readActiveState(client, candidate.profileId);
-        if (status !== "inactive") {
-          if (status === "active" && mapped) mapped.state = "active";
-          if (status === "unknown") {
-            addUnknownRemoteProfile(registry, candidate.profileId);
-            if (mapped) mapped.state = "unknown";
-          }
-          if (mapped || status === "unknown") {
-            await writeRegistry(store, registry, secret);
-          }
-          continue;
-        }
-        if (mapped) {
-          mapped.state = "deleting";
-          mapped.pendingOperation = pending("delete", now);
-          await writeRegistry(store, registry, secret);
-        }
-        try {
-          await client.deleteProfile(candidate.profileId);
-        } catch {
-          let afterError: readonly AdsPowerProfile[];
-          try {
-            afterError = await client.listAllProfiles();
-          } catch {
-            addUnknownRemoteProfile(registry, candidate.profileId);
-            if (mapped) mapped.state = "unknown";
-            await writeRegistry(store, registry, secret);
-            continue;
-          }
-          if (afterError.some((profile) => profile.profileId === candidate.profileId)) {
-            addUnknownRemoteProfile(registry, candidate.profileId);
-            if (mapped) {
-              mapped.state = "unknown";
-            }
-            await writeRegistry(store, registry, secret);
-            continue;
-          }
-          // Complete list absence proves an ambiguous delete succeeded.
-        }
-        try {
-          profiles = [...await client.listAllProfiles()];
-        } catch {
-          addUnknownRemoteProfile(registry, candidate.profileId);
-          if (mapped) mapped.state = "unknown";
-          await writeRegistry(store, registry, secret);
-          continue;
-        }
-        if (profiles.some((profile) => profile.profileId === candidate.profileId)) {
-          addUnknownRemoteProfile(registry, candidate.profileId);
-          if (mapped) {
-            mapped.state = "unknown";
-          }
-          await writeRegistry(store, registry, secret);
-          continue;
-        }
-        if (mapped) removeRecord(registry, mapped);
-        registry.unknownRemoteProfileIds = registry.unknownRemoteProfileIds.filter((id) =>
-          id !== candidate.profileId);
-        await writeRegistry(store, registry, secret);
-        evicted = true;
-        break;
-      } finally {
-        await candidateLease.release().catch(() => undefined);
-      }
-    }
-    if (!evicted) throw new AdsPowerProfileCapacityError();
-  }
-  return profiles;
+  return ensureRemoteCapacity({
+    store,
+    registry,
+    initialProfiles,
+    maxProfiles,
+    protectedIds,
+    client,
+    secret,
+    now,
+    requireFreeSlot,
+    preserveRemoteIds,
+    acquireRemoteProfileLease: (profileId) => acquireRemoteProfileLease(store, profileId, secret),
+    readActiveState: (profileId) => readActiveState(client, profileId),
+    writeRegistry: () => writeRegistry(store, registry, secret),
+    removeRecord: (record) => removeRecord(registry, record),
+    addUnknownRemoteProfile: (profileId) => addUnknownRemoteProfile(registry, profileId),
+    pending: (kind, pendingNow) => pending(kind, pendingNow),
+    isRetryableMutationError,
+  });
 }
 
 function createPublicLease(
@@ -728,214 +595,21 @@ function createPublicLease(
   now: (() => number) | undefined,
   profileAction: RegistryProfileAction,
 ): ReadyPersistentProfileLease {
-  if (record.adsPowerProfileId === null) throw new AdsPowerProfileUnknownStateError();
-  const remoteId = record.adsPowerProfileId;
-  const logicalId = record.logicalProfileId;
-  let lifecycle: RegistryLifecycleState = "ready";
-  let startResult: AdsPowerStartResult | undefined;
-  let closed = false;
-  let releasePromise: Promise<void> | undefined;
-  let startPromise: Promise<AdsPowerStartResult> | undefined;
-  let stopPromise: Promise<void> | undefined;
-
-  const lease = {
-    logicalProfileId: logicalId,
-    profileId: logicalId,
-    exitIpHash: record.exitIpHash,
-    adsPowerProfileId: remoteId,
+  return createAdsPowerLease({
+    record,
+    profileLease,
+    client,
+    secret,
+    now,
     profileAction,
-    phase: "ready" as const,
-    requiresReset: false as const,
-    get lifecycle(): RegistryLifecycleState { return lifecycle; },
-    get state(): RegistryLifecycleState { return lifecycle; },
-    start: (options?: AdsPowerStartOptions): Promise<AdsPowerStartResult> => {
-      if (startPromise === undefined) {
-        startPromise = startOwnedProfile().catch((error: unknown) => {
-          startPromise = undefined;
-          throw error;
-        });
-      }
-      return startPromise;
-      async function startOwnedProfile(): Promise<AdsPowerStartResult> {
-        return withRegistryLock(store, secret, async () => {
-          if (closed) throw new AdsPowerProfileReleaseUnprovenError();
-          if (lifecycle === "active" && startResult !== undefined) return startResult;
-          if (lifecycle === "unknown") {
-            const observed = await observeProfileState(client, remoteId);
-            if (observed.state === "active" && observed.cdpUrl !== undefined) {
-              startResult = { profileId: remoteId, cdpUrl: observed.cdpUrl };
-              lifecycle = "active";
-              await updatePersistedState(store, registry, logicalId, "active", undefined, secret);
-              return startResult;
-            }
-            if (observed.state === "inactive") {
-              lifecycle = "ready";
-              await updatePersistedState(store, registry, logicalId, "ready", undefined, secret);
-            } else {
-              throw new AdsPowerProfileUnknownStateError();
-            }
-          }
-          if (lifecycle !== "ready") throw new AdsPowerProfileUnknownStateError();
-          stopPromise = undefined;
-          lifecycle = "starting";
-          await updatePersistedState(
-            store,
-            registry,
-            logicalId,
-            "starting",
-            pending("start", now),
-            secret,
-          );
-          for (let attempt = 0; attempt < 2; attempt += 1) {
-            try {
-              const result = await client.startProfile(remoteId, options);
-              startResult = result;
-              lifecycle = "active";
-              await updatePersistedState(store, registry, logicalId, "active", undefined, secret);
-              return result;
-            } catch (error) {
-              const observed = await observeProfileState(client, remoteId);
-              if (observed.state === "active" && observed.cdpUrl !== undefined) {
-                startResult = { profileId: remoteId, cdpUrl: observed.cdpUrl };
-                lifecycle = "active";
-                await updatePersistedState(store, registry, logicalId, "active", undefined, secret);
-                return startResult;
-              }
-              if (observed.state === "inactive" && isAmbiguous(error) && attempt === 0) {
-                lifecycle = "ready";
-                await updatePersistedState(store, registry, logicalId, "ready", undefined, secret);
-                lifecycle = "starting";
-                await updatePersistedState(
-                  store,
-                  registry,
-                  logicalId,
-                  "starting",
-                  pending("start", now),
-                  secret,
-                );
-                continue;
-              }
-              lifecycle = "unknown";
-              await updatePersistedState(
-                store,
-                registry,
-                logicalId,
-                "unknown",
-                pending("start", now),
-                secret,
-              );
-              if (observed.state === "active") {
-                throw new AdsPowerProfileUnknownStateError();
-              }
-              throw error;
-            }
-          }
-          throw new AdsPowerProfileUnknownStateError();
-        });
-      }
-    },
-    stop: (): Promise<void> => {
-      if (stopPromise === undefined) {
-        stopPromise = stopOwnedProfile().catch((error: unknown) => {
-          stopPromise = undefined;
-          throw error;
-        });
-      }
-      return stopPromise;
-      async function stopOwnedProfile(): Promise<void> {
-        return withRegistryLock(store, secret, async () => {
-          if (closed) return;
-          if (lifecycle === "ready") return;
-          if (lifecycle !== "active" && lifecycle !== "starting" && lifecycle !== "unknown") {
-            throw new AdsPowerProfileUnknownStateError();
-          }
-          if (lifecycle === "unknown") {
-            const observed = await readActiveState(client, remoteId);
-            if (observed === "inactive") {
-              lifecycle = "ready";
-              await updatePersistedState(store, registry, logicalId, "ready", undefined, secret);
-              startResult = undefined;
-              startPromise = undefined;
-              return;
-            }
-            if (observed === "unknown") {
-              await updatePersistedState(
-                store,
-                registry,
-                logicalId,
-                "unknown",
-                pending("stop", now),
-                secret,
-              );
-              throw new AdsPowerProfileUnknownStateError();
-            }
-          }
-          lifecycle = "stopping";
-          await updatePersistedState(
-            store,
-            registry,
-            logicalId,
-            "stopping",
-            pending("stop", now),
-            secret,
-          );
-          try {
-            await client.stopProfile(remoteId);
-          } catch {
-            // The status query below is authoritative for an ambiguous stop.
-          }
-          const status = await readActiveState(client, remoteId);
-          if (status === "inactive") {
-            lifecycle = "ready";
-            await updatePersistedState(store, registry, logicalId, "ready", undefined, secret);
-            startResult = undefined;
-            startPromise = undefined;
-            return;
-          }
-          lifecycle = "unknown";
-          await updatePersistedState(
-            store,
-            registry,
-            logicalId,
-            "unknown",
-            pending("stop", now),
-            secret,
-          );
-          throw new AdsPowerProfileUnknownStateError();
-        });
-      }
-    },
-    release: (): Promise<void> => {
-      releasePromise ??= releaseOwnedProfile().catch((error: unknown) => {
-        releasePromise = undefined;
-        throw error;
-      });
-      return releasePromise;
-      async function releaseOwnedProfile(): Promise<void> {
-        return withRegistryLock(store, secret, async () => {
-          if (closed) return;
-          const status = await readActiveState(client, remoteId);
-          if (status !== "inactive") {
-            lifecycle = status === "active" ? "active" : "unknown";
-            await updatePersistedState(
-              store,
-              registry,
-              logicalId,
-              lifecycle,
-              undefined,
-              secret,
-            );
-            throw new AdsPowerProfileReleaseUnprovenError();
-          }
-          await updatePersistedState(store, registry, logicalId, "ready", undefined, secret);
-          await profileLease.release();
-          closed = true;
-        });
-      }
-    },
-    close: (): Promise<void> => lease.release(),
-  } satisfies ReadyPersistentProfileLease;
-  return Object.freeze(lease);
+    withRegistryLock: (task) => withRegistryLock(store, secret, task),
+    updatePersistedState: (logicalProfileId, state, operation) =>
+      updatePersistedState(store, registry, logicalProfileId, state, operation, secret),
+    readActiveState: (profileId) => readActiveState(client, profileId),
+    observeProfileState: (profileId) => observeProfileState(client, profileId),
+    pending: (kind, pendingNow) => pending(kind, pendingNow),
+    isRetryableMutationError,
+  });
 }
 
 async function updatePersistedState(
@@ -959,16 +633,34 @@ async function updatePersistedState(
   await writeRegistry(store, registry, secret);
 }
 
+async function acquireRegistryLease(
+  store: ProfileStore,
+  secret: Uint8Array,
+): Promise<FileLease> {
+  const deadline = Date.now() + REGISTRY_LOCK_RETRY_WINDOW_MS;
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("PERSISTENT_PROFILE_REGISTRY_BUSY");
+    try {
+      return await acquireFileLease(join(store.root, ".ipc-registry-v2"), {
+        busyError: "PERSISTENT_PROFILE_REGISTRY_BUSY",
+        endpointSecret: secret,
+        waitMilliseconds: Math.min(REGISTRY_LOCK_ATTEMPT_MS, remaining),
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "PERSISTENT_PROFILE_REGISTRY_BUSY") {
+        throw error;
+      }
+    }
+  }
+}
+
 async function withRegistryLock<T>(
   store: ProfileStore,
   secret: Uint8Array,
   task: () => Promise<T>,
 ): Promise<T> {
-  const lock = await acquireFileLease(join(store.root, ".ipc-registry-v2"), {
-    busyError: "PERSISTENT_PROFILE_REGISTRY_BUSY",
-    endpointSecret: secret,
-    waitMilliseconds: 5_000,
-  });
+  const lock = await acquireRegistryLease(store, secret);
   try {
     return await task();
   } finally {
@@ -1024,12 +716,6 @@ function compareMostRecent(left: ProfileRegistryRecord, right: ProfileRegistryRe
   return right.accessSequence - left.accessSequence ||
     right.lastUsedAt - left.lastUsedAt ||
     right.logicalProfileId.localeCompare(left.logicalProfileId);
-}
-
-function compareLeastRecentRemote(left: AdsPowerProfile, right: AdsPowerProfile): number {
-  const leftTime = left.lastOpenTime ?? left.createdTime ?? 0;
-  const rightTime = right.lastOpenTime ?? right.createdTime ?? 0;
-  return leftTime - rightTime || left.profileId.localeCompare(right.profileId);
 }
 
 function nextAccessSequence(registry: RegistryData): number {
@@ -1094,15 +780,31 @@ function proxyFingerprintFromCatalog(profile: AdsPowerProfile, secret: Uint8Arra
   return proxyFingerprint(config, secret);
 }
 
+function verifyCreatedCatalog(
+  profiles: readonly AdsPowerProfile[],
+  profileId: string,
+  marker: string,
+  expectedProxyFingerprint: string,
+  secret: Uint8Array,
+): AdsPowerProfile | undefined {
+  const markerMatches = profiles.filter((profile) => profile.remark === marker);
+  if (markerMatches.length !== 1 || markerMatches[0]!.profileId !== profileId) {
+    return undefined;
+  }
+  const profile = profiles.find((candidate) => candidate.profileId === profileId);
+  if (profile === undefined || proxyFingerprintFromCatalog(profile, secret) !== expectedProxyFingerprint) {
+    return undefined;
+  }
+  return profile;
+}
+
 function isAdsPowerUserProxyConfig(value: unknown): value is AdsPowerUserProxyConfig {
   return typeof value === "object" && value !== null && !Array.isArray(value) &&
     "proxy_soft" in value;
 }
 
-function isAmbiguous(error: unknown): boolean {
-  if (typeof error === "object" && error !== null && "retryable" in error &&
-    (error as { retryable?: unknown }).retryable === true) return true;
-  return error instanceof Error && /TIMEOUT|AMBIGUOUS|UNAVAILABLE|RATE_LIMIT/i.test(error.message);
+function isRetryableMutationError(error: unknown): boolean {
+  return error instanceof AdsPowerApiError && error.retryable;
 }
 
 function isNodeError(error: unknown, code: string): boolean {

@@ -20,6 +20,7 @@ export const REGISTRY_FILENAME = "registry.v2.json";
 const REGISTRY_MAX_BYTES = 1_048_576;
 const RECOVERY_SCAN_BUDGET = 128;
 const REGISTRY_ARTIFACT = /^registry\.v2\.[0-9a-f-]{36}\.(?:tmp|backup)$/;
+const RECOVERY_ARTIFACT = /^registry\.v2\..+\.(?:tmp|backup)$/;
 
 export interface RegistryStorageStore {
   readonly root: string;
@@ -41,16 +42,34 @@ interface ParsedRegistryCandidate extends RecoveryCandidate {
   readonly registry: RegistryData;
 }
 
+interface DiscoveredCandidates {
+  readonly candidates: RecoveryCandidate[];
+  /** Any v2 tmp/backup entry, including malformed or unsafe entries. */
+  readonly hasRecoveryArtifacts: boolean;
+  /** A v2 artifact had an invalid name or filesystem type. */
+  readonly hasInvalidArtifact: boolean;
+}
+
+interface ParsedCandidates {
+  readonly candidates: ParsedRegistryCandidate[];
+  /** A matching artifact existed but could not be authenticated/parsed. */
+  readonly hasInvalidCandidate: boolean;
+}
+
 export async function loadRegistry(
   store: RegistryStorageStore,
   installationSecret: Uint8Array,
   assertSafeForMutation: () => Promise<void>,
 ): Promise<LoadedRegistry> {
-  const candidates = await discoverCandidates(store.root);
-  const validCandidates = await parseValidRegistryCandidates(
-    candidates,
+  const discovered = await discoverCandidates(store.root);
+  const parsedCandidates = await parseValidRegistryCandidates(
+    discovered.candidates,
     installationSecret,
   );
+  const validCandidates = parsedCandidates.candidates;
+  if (discovered.hasInvalidArtifact || parsedCandidates.hasInvalidCandidate) {
+    throw new Error("PERSISTENT_PROFILE_REGISTRY_INVALID");
+  }
   if (await pathExists(store.registryPath)) {
     try {
       const current = await parseRegistryFile(store.registryPath, installationSecret);
@@ -85,6 +104,12 @@ export async function loadRegistry(
   }
   const recovered = selectUniqueNewestRegistry(validCandidates);
   if (recovered) return { registry: recovered.registry, recoveryPending: true };
+  if (discovered.hasRecoveryArtifacts) {
+    // An empty v2 directory is the only safe first-start state. Once a
+    // transaction artifact exists, silently starting from an empty registry
+    // could create duplicate remote profiles after a crash.
+    throw new Error("PERSISTENT_PROFILE_REGISTRY_INVALID");
+  }
   // `registry.v1.json` and its old artifacts are intentionally ignored. They
   // may describe local browser directories and are not a migration source.
   return {
@@ -147,7 +172,7 @@ export async function writeRegistry(
     const remaining = await discoverCandidates(store.root);
     await cleanupCommittedRegistryCandidates(
       store,
-      await parseValidRegistryCandidates(remaining, installationSecret),
+      (await parseValidRegistryCandidates(remaining.candidates, installationSecret)).candidates,
       registry.generation,
       assertSafeForMutation,
     );
@@ -168,8 +193,9 @@ export async function writeRegistry(
 async function parseValidRegistryCandidates(
   candidates: readonly RecoveryCandidate[],
   installationSecret: Uint8Array,
-): Promise<ParsedRegistryCandidate[]> {
+): Promise<ParsedCandidates> {
   const parsed: ParsedRegistryCandidate[] = [];
+  let hasInvalidCandidate = false;
   for (const candidate of candidates) {
     try {
       parsed.push({
@@ -177,10 +203,10 @@ async function parseValidRegistryCandidates(
         registry: await parseRegistryFile(candidate.path, installationSecret),
       });
     } catch {
-      // Invalid/unauthenticated metadata never participates in recovery.
+      hasInvalidCandidate = true;
     }
   }
-  return parsed;
+  return { candidates: parsed, hasInvalidCandidate };
 }
 
 function selectUniqueNewestRegistry(
@@ -232,9 +258,11 @@ async function cleanupCommittedRegistryCandidates(
   }
 }
 
-async function discoverCandidates(root: string): Promise<RecoveryCandidate[]> {
+async function discoverCandidates(root: string): Promise<DiscoveredCandidates> {
   const directory = await opendir(root);
   const candidates: RecoveryCandidate[] = [];
+  let hasRecoveryArtifacts = false;
+  let hasInvalidArtifact = false;
   let visitedEntries = 0;
   try {
     for await (const entry of directory) {
@@ -242,10 +270,18 @@ async function discoverCandidates(root: string): Promise<RecoveryCandidate[]> {
       if (visitedEntries > RECOVERY_SCAN_BUDGET) {
         throw new Error("PERSISTENT_PROFILE_RECOVERY_BUDGET_EXCEEDED");
       }
-      if (!REGISTRY_ARTIFACT.test(entry.name)) continue;
+      if (!RECOVERY_ARTIFACT.test(entry.name)) continue;
+      hasRecoveryArtifacts = true;
+      if (!REGISTRY_ARTIFACT.test(entry.name)) {
+        hasInvalidArtifact = true;
+        continue;
+      }
       const path = join(root, entry.name);
       const info = await lstat(path);
-      if (!info.isFile() || info.isSymbolicLink()) continue;
+      if (!info.isFile() || info.isSymbolicLink()) {
+        hasInvalidArtifact = true;
+        continue;
+      }
       candidates.push({ path, modifiedAt: info.mtimeMs });
     }
   } finally {
@@ -253,7 +289,7 @@ async function discoverCandidates(root: string): Promise<RecoveryCandidate[]> {
   }
   candidates.sort((left, right) =>
     right.modifiedAt - left.modifiedAt || right.path.localeCompare(left.path));
-  return candidates;
+  return { candidates, hasRecoveryArtifacts, hasInvalidArtifact };
 }
 
 async function writeExclusiveFile(
