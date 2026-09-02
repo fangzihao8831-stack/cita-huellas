@@ -63,7 +63,7 @@ export type { PersistentProfileLease } from "./persistent-profile-registry-types
 
 export interface AcquirePersistentProfileOptions {
   readonly exitAddress: string;
-  /** New AdsPower limit. Values above 15 are rejected. */
+  /** Per-deployment AdsPower catalog limit; the default remains 15. */
   readonly maxProfiles?: number;
   /** Transitional input alias removed when the local Chromium runtime is gone. */
   readonly maxPersistentProfiles?: number;
@@ -387,7 +387,7 @@ function resolveMaxProfiles(options: AcquirePersistentProfileOptions): number {
     throw new Error("PROFILE_LIMIT_CONFLICT");
   }
   const value = options.maxProfiles ?? options.maxPersistentProfiles ?? DEFAULT_MAX_PROFILES;
-  if (!Number.isSafeInteger(value) || value < 1 || value > DEFAULT_MAX_PROFILES) {
+  if (!Number.isSafeInteger(value) || value < 1) {
     throw new Error("INVALID_MAX_PROFILES");
   }
   return value;

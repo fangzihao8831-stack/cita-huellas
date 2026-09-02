@@ -46,7 +46,9 @@ export async function ensureRemoteCapacity(
   let profiles = [...context.initialProfiles];
   const capacityBoundary = context.requireFreeSlot
     ? context.maxProfiles
-    : context.maxProfiles + 1;
+    : context.maxProfiles === Number.MAX_SAFE_INTEGER
+      ? Number.POSITIVE_INFINITY
+      : context.maxProfiles + 1;
   while (profiles.length >= capacityBoundary) {
     const candidates = profiles
       .filter((profile) => !context.protectedIds.has(profile.profileId))

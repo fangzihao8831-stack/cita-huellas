@@ -213,10 +213,11 @@ function migrateV1Document(root: Record<string, unknown>): UnifiedSettingsSnapsh
 }
 
 function migratedMaxProfiles(value: unknown): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < C.maxProfiles.minimum) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) ||
+    value < C.maxProfiles.minimum || value > C.maxProfiles.maximum) {
     invalid("profiles.maxProfiles");
   }
-  return Math.min(value, C.maxProfiles.maximum);
+  return value;
 }
 
 function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {

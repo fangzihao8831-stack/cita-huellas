@@ -122,7 +122,7 @@ describe("unified settings schema v2", () => {
     expect(migrated.debug.value).toBe(true);
   });
 
-  it("caps an old profile limit to the v2 maximum during migration", async () => {
+  it("preserves an old profile limit when it is above the default", async () => {
     const root = await workspace();
     await writeFile(join(root, "settings.local.json"), JSON.stringify({
       schemaVersion: 1,
@@ -149,7 +149,21 @@ describe("unified settings schema v2", () => {
     }));
 
     await expect(loadUnifiedSettings(root)).resolves.toMatchObject({
-      profiles: { maxProfiles: 15, protectedIds: ["k1578wth"] },
+      profiles: { maxProfiles: 25, protectedIds: ["k1578wth"] },
+    });
+  });
+
+  it.each([15, 30, 50])("accepts a per-deployment Profile limit of %s", async (maxProfiles) => {
+    const root = await workspace();
+    const defaults = await loadUnifiedSettings(root);
+
+    await writeUnifiedSettings(root, {
+      ...defaults,
+      profiles: { ...defaults.profiles, maxProfiles },
+    });
+
+    await expect(loadUnifiedSettings(root)).resolves.toMatchObject({
+      profiles: { maxProfiles },
     });
   });
 
@@ -159,7 +173,8 @@ describe("unified settings schema v2", () => {
 
   it.each([
     ["profiles.maxProfiles", 0],
-    ["profiles.maxProfiles", 16],
+    ["profiles.maxProfiles", Number.MAX_SAFE_INTEGER + 1],
+    ["profiles.maxProfiles", 15.5],
     ["runtime.concurrentBrowsers", 0],
     ["runtime.concurrentBrowsers", 11],
     ["runtime.caseLimit", 0],

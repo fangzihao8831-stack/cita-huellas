@@ -5,7 +5,9 @@ export const UNIFIED_SETTINGS_CONSTRAINTS = Object.freeze({
   caseLimit: Object.freeze({ minimum: 1, maximum: 100 }),
   attemptIntervalSeconds: Object.freeze({ minimum: 0, maximum: 86_400 }),
   routeCooldownSeconds: Object.freeze({ minimum: 60, maximum: 86_400 }),
-  maxProfiles: Object.freeze({ minimum: 1, maximum: 15 }),
+  // 15 is the local deployment default, not an AdsPower plan limit. The
+  // actual per-account allowance is supplied by the deployment configuration.
+  maxProfiles: Object.freeze({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   networkModes: Object.freeze(["direct-only", "direct-then-proxy", "proxy-only", "smart-auto", "smart-proxy"] as const),
 });
 
@@ -20,7 +22,7 @@ export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
     routeCooldownSeconds: "一条路线再次允许使用前的冷却秒数。",
   }),
   profiles: Object.freeze({
-    maxProfiles: "最多保留多少个 Profile；达到上限后按 LRU 清理最久未使用且未锁定的 Profile。",
+    maxProfiles: "本部署允许保留多少个 Profile；默认 15，请按 AdsPower 账号实际额度填写；达到上限后按 LRU 清理最久未使用且未锁定的 Profile。",
     protectedIds: "永不自动停止或删除的 AdsPower Profile ID 列表。",
   }),
   autoVerification: Object.freeze({

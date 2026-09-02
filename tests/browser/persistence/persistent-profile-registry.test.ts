@@ -578,6 +578,25 @@ describe("remote AdsPower profile registry", () => {
     await reused.release();
   });
 
+  it.each([30, 50])("uses the configured catalog limit instead of a fixed 15-profile ceiling (%s)", async (maxProfiles) => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    for (let index = 0; index < maxProfiles; index += 1) {
+      const profileId = `external-${index}`;
+      client.profiles.set(profileId, makeProfile(profileId, "manual", undefined, 1, index + 1));
+    }
+
+    const lease = await acquire(profileRoot, client, {
+      exitAddress: `1.1.1.${maxProfiles}`,
+      maxProfiles,
+    });
+
+    expect(client.profiles.size).toBe(maxProfiles);
+    expect(client.deleteCalls).toHaveLength(1);
+    expect(client.createCalls).toHaveLength(1);
+    await lease.release();
+  });
+
   it("updates a reused profile with the raw proxy and never writes credentials", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();
