@@ -53,6 +53,23 @@ export async function reconcileRegistry(
     }
     const result = await reconcilePendingRecord(context, record);
     changed ||= result;
+    if (record.pendingOperation === undefined &&
+      record.state === "unknown" && record.adsPowerProfileId !== null) {
+      // Unknown is a recoverable observation, not a permanent tombstone. A
+      // fresh status check can prove the profile is available again or show
+      // that another worker still owns it. If the query itself fails, retain
+      // unknown and make the next acquire try again.
+      const status = await context.readActiveState(record.adsPowerProfileId);
+      const recoveredState = status === "inactive"
+        ? "ready"
+        : status === "active"
+          ? "active"
+          : undefined;
+      if (recoveredState !== undefined) {
+        record.state = recoveredState;
+        changed = true;
+      }
+    }
   }
   const beforeUnknown = context.registry.unknownRemoteProfileIds.length;
   context.registry.unknownRemoteProfileIds = context.registry.unknownRemoteProfileIds.filter((id) =>

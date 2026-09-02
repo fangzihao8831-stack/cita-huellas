@@ -41,6 +41,10 @@ function definitiveError(operation: "create" | "update" | "start" | "stop" | "de
   return new AdsPowerApiError(operation, "REMOTE_ERROR");
 }
 
+function retryableStatusError(): AdsPowerApiError {
+  return new AdsPowerApiError("active", "TIMEOUT", { retryable: true });
+}
+
 afterEach(async () => {
   await Promise.allSettled(roots.splice(0).map((root) => rm(root, {
     recursive: true,
@@ -362,6 +366,105 @@ describe("remote AdsPower profile registry", () => {
       record.adsPowerProfileId === old.adsPowerProfileId);
     expect(mapped?.state).toBe("unknown");
     expect(persisted.unknownRemoteProfileIds).not.toContain(old.adsPowerProfileId);
+  });
+
+  it("rechecks a mapped unknown record on the next acquire and reuses it after inactive proof", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const originalStatus = client.getProfileStatus.bind(client);
+    let failSecondStatus = false;
+    let statusesAfterFailureArmed = 0;
+    client.getProfileStatus = async (profileId: string) => {
+      if (failSecondStatus) {
+        statusesAfterFailureArmed += 1;
+        if (statusesAfterFailureArmed === 2) throw retryableStatusError();
+      }
+      return originalStatus(profileId);
+    };
+
+    const first = await acquire(profileRoot, client);
+    await first.release();
+    failSecondStatus = true;
+    await expect(acquire(profileRoot, client)).rejects.toThrow(
+      "PERSISTENT_PROFILE_STATE_UNKNOWN",
+    );
+    failSecondStatus = false;
+
+    const recovered = await acquire(profileRoot, client);
+    expect(recovered.profileAction).toBe("REUSED");
+    expect(recovered.adsPowerProfileId).toBe(first.adsPowerProfileId);
+    await recovered.release();
+  });
+
+  it("rechecks an unknown record left by create status failure", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const originalStatus = client.getProfileStatus.bind(client);
+    let failNextStatus = true;
+    client.getProfileStatus = async (profileId: string) => {
+      if (failNextStatus) {
+        failNextStatus = false;
+        throw retryableStatusError();
+      }
+      return originalStatus(profileId);
+    };
+
+    await expect(acquire(profileRoot, client)).rejects.toThrow(
+      "PERSISTENT_PROFILE_STATE_UNKNOWN",
+    );
+    const recovered = await acquire(profileRoot, client);
+    expect(recovered.profileAction).toBe("REUSED");
+    await recovered.release();
+  });
+
+  it("rechecks a mapped unknown record left by capacity status failure", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const old = await acquire(profileRoot, client, { maxProfiles: 1 });
+    await old.release();
+    const originalStatus = client.getProfileStatus.bind(client);
+    let failNextStatus = true;
+    client.getProfileStatus = async (profileId: string) => {
+      if (failNextStatus) {
+        failNextStatus = false;
+        throw retryableStatusError();
+      }
+      return originalStatus(profileId);
+    };
+
+    await expect(acquire(profileRoot, client, {
+      exitAddress: "1.1.1.1",
+      maxProfiles: 1,
+    })).rejects.toBeInstanceOf(AdsPowerProfileCapacityError);
+    const replacement = await acquire(profileRoot, client, {
+      exitAddress: "1.1.1.1",
+      maxProfiles: 1,
+    });
+    expect(replacement.profileAction).toBe("CREATED");
+    await replacement.release();
+  });
+
+  it("rechecks an unknown record left by a release status failure", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const lease = await acquire(profileRoot, client);
+    await lease.start();
+    const originalStatus = client.getProfileStatus.bind(client);
+    let failNextStatus = true;
+    client.getProfileStatus = async (profileId: string) => {
+      if (failNextStatus) {
+        failNextStatus = false;
+        throw retryableStatusError();
+      }
+      return originalStatus(profileId);
+    };
+
+    await expect(lease.release()).rejects.toThrow("PERSISTENT_PROFILE_RELEASE_UNPROVEN");
+    await expect(acquire(profileRoot, client)).rejects.toBeInstanceOf(
+      AdsPowerProfileInUseError,
+    );
+    client.active.clear();
+    await lease.release();
   });
 
   it("serializes slow allocations long enough for distinct workers to succeed", async () => {

@@ -62,6 +62,17 @@ export function createPublicLease(
   let releasePromise: Promise<void> | undefined;
   let startPromise: Promise<AdsPowerStartResult> | undefined;
   let stopPromise: Promise<void> | undefined;
+  let lifecycleQueue: Promise<void> = Promise.resolve();
+
+  function enqueueLifecycleMutation<T>(task: () => Promise<T>): Promise<T> {
+    // The registry lock serializes processes, but it cannot preserve the
+    // invocation order of two methods on this same lease when the first lock
+    // attempt is still pending. Keep a local queue so stop cannot observe the
+    // initial ready state and return before an earlier start reaches AdsPower.
+    const run = lifecycleQueue.then(task);
+    lifecycleQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
 
   const lease = {
     logicalProfileId: logicalId,
@@ -75,7 +86,7 @@ export function createPublicLease(
     get state(): RegistryLifecycleState { return lifecycle; },
     start: (options?: AdsPowerStartOptions): Promise<AdsPowerStartResult> => {
       if (startPromise === undefined) {
-        startPromise = startOwnedProfile().catch((error: unknown) => {
+        startPromise = enqueueLifecycleMutation(startOwnedProfile).catch((error: unknown) => {
           startPromise = undefined;
           throw error;
         });
@@ -158,7 +169,7 @@ export function createPublicLease(
     },
     stop: (): Promise<void> => {
       if (stopPromise === undefined) {
-        stopPromise = stopOwnedProfile().catch((error: unknown) => {
+        stopPromise = enqueueLifecycleMutation(stopOwnedProfile).catch((error: unknown) => {
           stopPromise = undefined;
           throw error;
         });
@@ -225,7 +236,7 @@ export function createPublicLease(
       }
     },
     release: (): Promise<void> => {
-      releasePromise ??= releaseOwnedProfile().catch((error: unknown) => {
+      releasePromise ??= enqueueLifecycleMutation(releaseOwnedProfile).catch((error: unknown) => {
         releasePromise = undefined;
         throw error;
       });

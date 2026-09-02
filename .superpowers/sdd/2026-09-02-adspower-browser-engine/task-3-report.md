@@ -59,6 +59,14 @@ be shared by workers or processes. It exposes no browser data directory.
   the expected remote ID, ownership marker, and proxy fingerprint. Registry v2
   recovery artifacts fail closed when malformed or damaged; a genuinely empty
   v2 directory remains valid on first startup.
+- A mapped `unknown` record without a pending operation is re-checked on every
+  later acquire. An inactive status returns it to `ready`; an active status
+  remains occupied; an unavailable status query leaves it unknown for the next
+  attempt instead of permanently locking the mapping.
+- Lease `start`, `stop`, and `release` mutations are queued per lease in call
+  order in addition to the cross-process registry lock, so overlapping calls
+  cannot let `stop()` return from the initial ready state before an earlier
+  `start()` reaches AdsPower.
 - Capacity, recovery, and lease lifecycle logic are separated into dedicated
   `persistent-profile-registry-capacity.ts`,
   `persistent-profile-registry-recovery.ts`, and
@@ -67,18 +75,19 @@ be shared by workers or processes. It exposes no browser data directory.
 
 ## TDD evidence
 
-RED before implementation: 12 focused review-regression tests failed against
+RED before implementation: 17 focused review-regression tests failed against
 the pre-fix registry (short-circuited recovery, fixed five-second lock wait,
 missing capacity passes, unverified create/update results, permanent unknown
-states, silent damaged-artifact recovery, and mapped-unknown codec conflicts).
-The pre-existing key-only test was already green.
+states, silent damaged-artifact recovery, mapped-unknown codec conflicts, and
+non-serialized lifecycle calls). The pre-existing key-only test was already
+green.
 
 GREEN:
 
 ```text
-npm test -- --run tests/browser/persistence/persistent-profile-registry.test.ts
-Test Files  1 passed
-Tests       33 passed
+npm test -- --run tests/browser/persistence/persistent-profile-registry.test.ts tests/browser/persistence/persistent-profile-registry-lifecycle.test.ts
+Test Files  2 passed
+Tests       38 passed
 ```
 
 `npm run typecheck` and `npm run build` are currently blocked only by the
