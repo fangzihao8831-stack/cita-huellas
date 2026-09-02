@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+
 import type { BrowserContextOptions } from "playwright";
 
 import {
@@ -24,11 +28,50 @@ export async function liveHarContextOptions(
   }
   // Read the debug snapshot so the function remains consistent with the
   // existing diagnostics gate. HAR itself is unavailable over AdsPower CDP.
-  await (debugModeState === undefined
+  const debug = await (debugModeState === undefined
     ? readDebugModeState(workspaceRoot)
     : Promise.resolve(debugModeState));
+  if (debug.enabled) await writeHarUnavailableRecord(workspaceRoot, runId);
   return {};
 }
 
 /** The supported debug artifacts do not include a HAR for an AdsPower CDP run. */
 export const LIVE_HAR_UNAVAILABLE_REASON = "ADSPOWER_CDP_HAR_UNAVAILABLE" as const;
+
+export interface LiveHarUnavailableRecord {
+  readonly schemaVersion: 1;
+  readonly event: "DEBUG_ARTIFACT_UNAVAILABLE";
+  readonly artifact: "HAR";
+  readonly reason: typeof LIVE_HAR_UNAVAILABLE_REASON;
+  readonly runIdHash: string;
+}
+
+export function createLiveHarUnavailableRecord(
+  runId: string,
+): LiveHarUnavailableRecord {
+  return Object.freeze({
+    schemaVersion: 1,
+    event: "DEBUG_ARTIFACT_UNAVAILABLE",
+    artifact: "HAR",
+    reason: LIVE_HAR_UNAVAILABLE_REASON,
+    runIdHash: `sha256:${createHash("sha256").update(runId, "utf8").digest("hex")}`,
+  });
+}
+
+async function writeHarUnavailableRecord(
+  workspaceRoot: string,
+  runId: string,
+): Promise<void> {
+  try {
+    const directory = resolve(workspaceRoot, "reports", "debug-artifacts");
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const record = createLiveHarUnavailableRecord(runId);
+    await writeFile(
+      resolve(directory, `${record.runIdHash.slice(7)}.json`),
+      `${JSON.stringify(record)}\n`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+  } catch {
+    // Debug artifacts remain best-effort and must not change the booking flow.
+  }
+}

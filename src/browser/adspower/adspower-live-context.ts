@@ -14,6 +14,12 @@ import {
 } from "../../runtime/run-browser-context.js";
 import { createMaximizedPage } from "../profile/maximized-page.js";
 
+const ADSPOWER_LEASE_CLEANUP_COMPLETE = Symbol("adspowerLeaseCleanupComplete");
+
+interface LeaseCleanupMarkedError extends Error {
+  readonly [ADSPOWER_LEASE_CLEANUP_COMPLETE]?: boolean;
+}
+
 /** The browser object returned by AdsPower's CDP endpoint. */
 export interface AdsPowerLiveContext {
   readonly browser: Browser;
@@ -33,6 +39,12 @@ export interface AdsPowerLiveContextDependencies {
     endpoint: string,
   ) => Promise<Browser>;
   readonly createMaximizedPage?: (context: BrowserContext) => Promise<Page>;
+}
+
+/** Whether a failed launch already completed the lease stop/release sequence. */
+export function adsPowerLaunchLeaseCleanupComplete(error: unknown): boolean {
+  return error instanceof Error &&
+    (error as LeaseCleanupMarkedError)[ADSPOWER_LEASE_CLEANUP_COMPLETE] === true;
 }
 
 /**
@@ -62,10 +74,9 @@ export async function launchAdsPowerLiveRunContext(
     }
     browser = await connectOverCDP(cdpUrl);
     const contexts = browser.contexts();
-    const context = contexts[0];
-    if (context === undefined) {
-      throw new Error("ADSPOWER_DEFAULT_CONTEXT_MISSING");
-    }
+    if (contexts.length === 0) throw new Error("ADSPOWER_DEFAULT_CONTEXT_MISSING");
+    if (contexts.length !== 1) throw new Error("ADSPOWER_DEFAULT_CONTEXT_AMBIGUOUS");
+    const context = contexts[0]!;
     // AdsPower can restore tabs from the profile. The run always starts from
     // one new blank page, while cookies/storage remain intentionally intact.
     await Promise.all(context.pages().map((page) => page.close()));
@@ -78,12 +89,41 @@ export async function launchAdsPowerLiveRunContext(
     );
     return Object.freeze({ browser, context, page, session });
   } catch (error) {
-    // The caller owns the lease and performs the authoritative stop/release
-    // sequence. This boundary only disposes handles it created before the
-    // run context was returned, avoiding duplicate profile mutations.
     await closeStartedResources(browser, session);
-    throw error;
+    let leaseCleanupComplete = false;
+    try {
+      // A failed attach still owns the started profile. Stop is authoritative
+      // and release is attempted only after stop has proved it inactive.
+      await options.lease.stop();
+      await options.lease.release();
+      leaseCleanupComplete = true;
+    } catch (cleanupError) {
+      if (error instanceof Error && error.cause === undefined) {
+        try {
+          Object.defineProperty(error, "cause", {
+            value: cleanupError,
+            configurable: true,
+          });
+        } catch {
+          // Keep the original launch error when an error object is sealed.
+        }
+      }
+    }
+    throw markLeaseCleanup(error, leaseCleanupComplete);
   }
+}
+
+function markLeaseCleanup(error: unknown, complete: boolean): Error {
+  const failure = error instanceof Error ? error : new Error(String(error));
+  try {
+    Object.defineProperty(failure, ADSPOWER_LEASE_CLEANUP_COMPLETE, {
+      value: complete,
+      configurable: true,
+    });
+  } catch {
+    // A non-extensible error still carries its original launch message.
+  }
+  return failure;
 }
 
 export interface AdsPowerLiveRuntimeOwnerInput {

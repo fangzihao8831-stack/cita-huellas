@@ -39,6 +39,26 @@ npx playwright test tests/e2e/cancellation-preparer.spec.ts --reporter=line
 9 passed (57.8s)
 ```
 
+## Review fixes
+
+- Cancellation now treats runtime-close failure as a failed CLI run, adopts the
+  runtime through pending retention, and preserves the cleanup error. The
+  cancellation runtime test exercises the open → operation → owner-close path.
+- AdsPower CDP attachment requires exactly one default context. Zero and
+  multi-context responses stop the started profile and release only after the
+  lease stop proves inactivity.
+- `runProvinceScoutWithAdsPower` is the production scout entry point. It opens
+  one exclusive AdsPower runtime, passes its page to the existing scout
+  algorithm, and closes or retains the owner on every outcome.
+- Debug-enabled live attempts now emit a hashed, structured
+  `DEBUG_ARTIFACT_UNAVAILABLE` record containing
+  `ADSPOWER_CDP_HAR_UNAVAILABLE`; the applicant-attempt call chain invokes it
+  before AdsPower startup.
+
+The review-focused rerun passed 163 tests across cancellation, AdsPower
+runtime, live attempts, HAR diagnostics, scouting, PDF, extraction, and run
+context suites.
+
 The full Vitest run completed 975/978 tests. The three failures are pre-existing Task 1 configuration assertions outside Task 4: two still assume the old menu field sequence and one still expects the old profile limit of 25 instead of the v2 limit of 15.
 
 ## Ownership note

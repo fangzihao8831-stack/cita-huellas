@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { chromium, type Browser, type Page } from "playwright";
-import { afterAll, beforeAll, test, vi } from "vitest";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 
 import {
   PUBLIC_ENTRY_URL,
@@ -14,6 +14,7 @@ import {
   discoverProvinces,
   inspectProvince,
   runProvinceScout,
+  runProvinceScoutWithAdsPower,
 } from "../../src/scout/province-scout.js";
 import { buildJsonMatrix } from "../../src/scout/reporter.js";
 import { MAX_TIMER_DELAY_MS } from "../../src/scout/source-policy.js";
@@ -62,6 +63,62 @@ const entryHtml = `
     <button id="btnAceptar" type="button">Aceptar</button>
   </main>
 `;
+
+const route = {
+  id: "DIRECT",
+  kind: "DIRECT" as const,
+  fingerprint: () => "DIRECT",
+  environment: (base: NodeJS.ProcessEnv) => base,
+};
+
+test("production scout acquires one AdsPower runtime, uses its page, and cleans it on failure", async () => {
+  const events: string[] = [];
+  const page = {} as Page;
+  const session = {
+    page: vi.fn(async () => page),
+  };
+  const runtime = {
+    session,
+    close: vi.fn(async () => { events.push("runtime.close"); }),
+  };
+  const openRuntime = vi.fn(async (input: unknown) => {
+    events.push("open.runtime");
+    expect(input).toMatchObject({
+      route,
+      profileSettings: { maxProfiles: 15, protectedIds: ["protected"] },
+      binding: { caseId: "scout-case", runId: "scout-run" },
+      identityKey: "scout-identity",
+    });
+    return { session, runtime };
+  });
+  const run = vi.fn(async (selectedPage: Page) => {
+    events.push(selectedPage === page ? "scout" : "wrong-page");
+    throw new Error("SCOUT_FAILED");
+  });
+  const retain = vi.fn(async () => { events.push("retain-pending"); });
+
+  await expect(runProvinceScoutWithAdsPower({
+    sourceUrl: "https://fixture.invalid/icpplus/index.html",
+    route,
+    environment: {},
+    profileSettings: { maxProfiles: 15, protectedIds: ["protected"] },
+    binding: { caseId: "scout-case", runId: "scout-run" },
+    identityKey: "scout-identity",
+    delayMs: 0,
+    timeoutMs: 1_000,
+    settleMs: 0,
+  }, {
+    openRuntime: openRuntime as never,
+    runScout: run as never,
+    registerPendingCleanup: retain,
+  })).rejects.toThrow("SCOUT_FAILED");
+
+  expect(openRuntime).toHaveBeenCalledOnce();
+  expect(session.page).toHaveBeenCalledOnce();
+  expect(runtime.close).toHaveBeenCalledOnce();
+  expect(retain).not.toHaveBeenCalled();
+  expect(events).toEqual(["open.runtime", "scout", "runtime.close"]);
+});
 
 test("parses Retry-After without persisting the header value", () => {
   const now = Date.parse("2026-07-20T12:00:00.000Z");

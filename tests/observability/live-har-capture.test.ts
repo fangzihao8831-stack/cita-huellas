@@ -1,10 +1,11 @@
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  LIVE_HAR_UNAVAILABLE_REASON,
   liveHarContextOptions,
 } from "../../src/observability/live-har-capture.js";
 
@@ -71,6 +72,32 @@ describe("liveHarContextOptions", () => {
       "run-normal",
       { CITA_HAR_CAPTURE: "1" },
     )).resolves.toEqual({});
+  });
+
+  it("writes a structured AdsPower HAR-unavailable record through the debug call chain", async () => {
+    const workspace = await temporaryWorkspace();
+    await expect(liveHarContextOptions(
+      workspace,
+      "run-debug-record",
+      {},
+      { configured: true, enabled: true },
+    )).resolves.toEqual({});
+
+    const files = await readdir(join(workspace, "reports", "debug-artifacts"));
+    expect(files).toHaveLength(1);
+    const record = JSON.parse(await readFile(join(
+      workspace,
+      "reports",
+      "debug-artifacts",
+      files[0]!,
+    ), "utf8"));
+    expect(record).toMatchObject({
+      schemaVersion: 1,
+      event: "DEBUG_ARTIFACT_UNAVAILABLE",
+      artifact: "HAR",
+      reason: LIVE_HAR_UNAVAILABLE_REASON,
+    });
+    expect(JSON.stringify(record)).not.toContain("run-debug-record");
   });
 
   it("uses a supplied attempt snapshot without rereading changed config", async () => {

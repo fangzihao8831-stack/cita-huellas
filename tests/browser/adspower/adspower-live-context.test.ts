@@ -67,6 +67,62 @@ describe("AdsPower live context", () => {
     expect(context.newContext).not.toHaveBeenCalled();
   });
 
+  it("rejects an AdsPower CDP connection that exposes more than one context and cleans its lease", async () => {
+    const page = { url: () => "about:blank", close: vi.fn(async () => undefined) };
+    const inherited = {
+      close: vi.fn(async () => { firstPages.splice(0, 1); }),
+    };
+    const firstPages = [inherited];
+    const firstContext = {
+      pages: vi.fn(() => firstPages),
+      newPage: vi.fn(async () => {
+        firstPages.push(page);
+        return page;
+      }),
+    };
+    const secondContext = {
+      pages: vi.fn(() => []),
+      newPage: vi.fn(async () => page),
+    };
+    const browser = {
+      contexts: vi.fn(() => [firstContext, secondContext]),
+      isConnected: vi.fn(() => true),
+      close: vi.fn(async () => undefined),
+    };
+    const profileLease = lease();
+    const stop = profileLease.stop;
+    const release = profileLease.release;
+
+    await expect(launchAdsPowerLiveRunContext({
+      lease: profileLease,
+      binding: { caseId: "case-many-contexts", runId: "run-many-contexts" },
+    }, {
+      connectOverCDP: vi.fn(async () => browser as never),
+    })).rejects.toThrow("ADSPOWER_DEFAULT_CONTEXT_AMBIGUOUS");
+
+    expect(stop).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a CDP connection without a default context and cleans its lease", async () => {
+    const browser = {
+      contexts: vi.fn(() => []),
+      isConnected: vi.fn(() => true),
+      close: vi.fn(async () => undefined),
+    };
+    const profileLease = lease();
+
+    await expect(launchAdsPowerLiveRunContext({
+      lease: profileLease,
+      binding: { caseId: "case-no-context", runId: "run-no-context" },
+    }, {
+      connectOverCDP: vi.fn(async () => browser as never),
+    })).rejects.toThrow("ADSPOWER_DEFAULT_CONTEXT_MISSING");
+
+    expect(profileLease.stop).toHaveBeenCalledOnce();
+    expect(profileLease.release).toHaveBeenCalledOnce();
+  });
+
   it("cleans the CDP session, stops and releases the profile, then closes the route", async () => {
     const order: string[] = [];
     let connected = true;

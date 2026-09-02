@@ -3,6 +3,15 @@ import { performance } from "node:perf_hooks";
 import type { Dialog, Locator, Page, Response } from "playwright";
 
 import {
+  openLiveBrowserRuntime,
+  type LiveBrowserPersistentProfileSettings,
+  type OpenLiveBrowserRuntimeDependencies,
+} from "../app/live-browser.js";
+import {
+  latestLiveBrowserRetention,
+  type RetainedLiveBrowser,
+} from "../app/live-browser-retention.js";
+import {
   ensureReadOnlyNetworkGuard,
   openPublicEntry,
   parseRetryAfter,
@@ -36,6 +45,11 @@ import type {
   PublicPageSnapshot,
   RunProvinceScoutOptions,
 } from "./types.js";
+import type { LiveNetworkRoute } from "../network/live-network-route.js";
+import type {
+  RunContextBinding,
+  RunContextCloseOptions,
+} from "../runtime/run-browser-context.js";
 import {
   PROVINCE_SCOUT_COMPLETED_STATUSES,
   PROVINCE_SCOUT_PROCEDURE,
@@ -884,6 +898,100 @@ function transportFailure(error: unknown): {
     ? { status: "PROXY_TRANSPORT_ERROR", reasonCode: "PROXY_TRANSPORT_ERROR" }
     : { status: "NETWORK_ERROR", reasonCode: "NAVIGATION_FAILED" };
 }
+
+/**
+ * Production entry point for a province scout. The caller supplies the same
+ * route and AdsPower profile settings used by live attempts; this function
+ * acquires one exclusive runtime, runs the existing page algorithm on its
+ * page, and always closes (or retains) that runtime before returning.
+ */
+export interface AdsPowerProvinceScoutOptions
+  extends RunProvinceScoutOptions {
+  readonly route: LiveNetworkRoute;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly profileSettings: LiveBrowserPersistentProfileSettings;
+  readonly binding: RunContextBinding;
+  readonly identityKey: string;
+  readonly closeOptions?: RunContextCloseOptions;
+  readonly signal?: AbortSignal;
+}
+
+export interface AdsPowerProvinceScoutDependencies {
+  readonly openRuntime?: typeof openLiveBrowserRuntime;
+  readonly runtimeDependencies?: OpenLiveBrowserRuntimeDependencies;
+  readonly runScout?: typeof runProvinceScout;
+  readonly registerPendingCleanup?: (owner: RetainedLiveBrowser) => Promise<void>;
+}
+
+export async function runProvinceScoutWithAdsPower(
+  options: AdsPowerProvinceScoutOptions,
+  dependencies: AdsPowerProvinceScoutDependencies = {},
+): Promise<ProvinceScoutMatrix> {
+  const openRuntime = dependencies.openRuntime ?? openLiveBrowserRuntime;
+  const runScout = dependencies.runScout ?? runProvinceScout;
+  const registerPendingCleanup = dependencies.registerPendingCleanup ??
+    ((owner: RetainedLiveBrowser) => latestLiveBrowserRetention.adoptPending(owner));
+  const {
+    route,
+    environment,
+    profileSettings,
+    binding,
+    identityKey,
+    closeOptions,
+    signal,
+    ...scoutOptions
+  } = options;
+
+  let opened: Awaited<ReturnType<typeof openLiveBrowserRuntime>> | null = null;
+  let result!: ProvinceScoutMatrix;
+  let operationError: unknown;
+  try {
+    opened = await openRuntime({
+      route,
+      environment,
+      profileSettings,
+      binding,
+      identityKey,
+      contextOptions: {},
+      ...(closeOptions === undefined ? {} : { closeOptions }),
+      ...(signal === undefined ? {} : { signal }),
+    }, dependencies.runtimeDependencies);
+    const page = await opened.session.page();
+    result = await runScout(page, scoutOptions);
+  } catch (error) {
+    operationError = error;
+  }
+
+  if (opened !== null) {
+    try {
+      await opened.runtime.close();
+    } catch (closeError) {
+      try {
+        await registerPendingCleanup(opened.runtime);
+      } catch (retentionError) {
+        const errors = operationError === undefined
+          ? [closeError, retentionError]
+          : [operationError, closeError, retentionError];
+        throw new AggregateError(errors, "PROVINCE_SCOUT_RUNTIME_CLEANUP_FAILED", {
+          cause: closeError,
+        });
+      }
+      if (operationError !== undefined) {
+        throw new AggregateError(
+          [operationError, closeError],
+          "PROVINCE_SCOUT_RUNTIME_CLOSE_FAILED",
+          { cause: operationError },
+        );
+      }
+      throw closeError;
+    }
+  }
+  if (operationError !== undefined) throw operationError;
+  return result;
+}
+
+/** Descriptive alias for callers that name the runtime boundary explicitly. */
+export const runAdsPowerProvinceScout = runProvinceScoutWithAdsPower;
 
 export async function runProvinceScout(
   page: Page,
