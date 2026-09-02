@@ -95,7 +95,7 @@ npm run typecheck
 
 ### Commit
 
-Fix round 1 commit is recorded below after the final self-review.
+Fix round 1 implementation, tests, and wiring: `ae53045`.
 
 ### Concerns
 
