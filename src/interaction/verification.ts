@@ -1,6 +1,21 @@
 import type { Dialog, Locator, Page } from "playwright";
 
+import {
+  appointmentDateIsIdeal,
+  appointmentPreferenceTier,
+  appointmentTimeIsIdeal,
+  appointmentWindowDates,
+  rankAppointmentCandidates,
+  type AppointmentPreferenceTier,
+  type AppointmentWindow,
+} from "../domain/index.js";
 import { BrowserActionSequence } from "../runtime/browser-action-sequence.js";
+
+const HUECO_SLOT_SELECTOR = [
+  '[id^="HUECO" i][role="button"]',
+  'a[id^="HUECO" i]',
+  'button[id^="HUECO" i]',
+].join(",");
 
 type VerificationSource =
   | "IMAGE"
@@ -18,6 +33,8 @@ export interface VerificationOptions {
     readonly start: string;
     readonly end: string;
   }[];
+  /** Normalized window used by the shared ranking policy. */
+  readonly appointmentWindow?: AppointmentWindow | null;
 }
 
 export interface VerificationResult {
@@ -36,7 +53,8 @@ export type VerificationWorkflowErrorCode =
   | "VERIFICATION_ADVANCE_FAILED"
   | "VERIFICATION_INPUT_NOT_FOUND"
   | "VERIFICATION_FILL_FAILED"
-  | "VERIFICATION_CLEARED_AFTER_FILL";
+  | "VERIFICATION_CLEARED_AFTER_FILL"
+  | "APPOINTMENT_SLOT_UNPARSEABLE";
 
 export class VerificationWorkflowError extends Error {
   public constructor(readonly code: VerificationWorkflowErrorCode) {
@@ -73,11 +91,11 @@ export interface VerificationReloadOptions {
   readonly afterReload?: () => Promise<void> | void;
 }
 
-type AppointmentSelectionKind = "SELECT" | "RADIO" | "VALUE";
+type AppointmentSelectionKind = "SELECT" | "RADIO" | "VALUE" | "HUECO";
 
 interface AppointmentSelectionSnapshot {
   readonly kind: AppointmentSelectionKind;
-  readonly tag: "input" | "select" | "textarea";
+  readonly tag: "input" | "select" | "textarea" | "a";
   readonly type: string | null;
   readonly id: string | null;
   readonly name: string | null;
@@ -93,6 +111,21 @@ export interface VerificationAdvanceOptions {
     readonly start: string;
     readonly end: string;
   }[];
+  /** Normalized window used by the shared ranking policy. */
+  readonly appointmentWindow?: AppointmentWindow | null;
+  /** Best-effort run-local metadata for the candidate selected on this page. */
+  readonly onSlotSelected?: (
+    selection: VerificationAppointmentSelection,
+  ) => Promise<void> | void;
+}
+
+/** Preference facts for the candidate selected by a verification advance. */
+export interface VerificationAppointmentSelection {
+  readonly date: string;
+  readonly time: string;
+  readonly preferenceTier: AppointmentPreferenceTier;
+  readonly idealDate: boolean;
+  readonly idealTime: boolean;
 }
 
 interface VerificationCandidate {
@@ -396,7 +429,36 @@ async function captureAppointmentSelections(
       }
       return output;
     });
-  return snapshots as AppointmentSelectionSnapshot[];
+  const selectedHueco = await page.locator(HUECO_SLOT_SELECTOR).evaluateAll((elements) => {
+    const selectedValue = Array.from(
+      document.querySelectorAll('input[type="hidden"]'),
+    ).map((element) => (element as HTMLInputElement).value)
+      .find((value) => /^HUECO/i.test(value));
+    const selected = elements.find((element) =>
+      element.id === selectedValue ||
+      element.getAttribute("aria-pressed") === "true" ||
+      element.getAttribute("aria-selected") === "true" ||
+      element.getAttribute("data-selected") === "true" ||
+      element.classList.contains("selected") ||
+      element.classList.contains("ui-state-active")
+    );
+    return selected?.id ?? null;
+  }).catch(() => null);
+  if (selectedHueco === null || selectedHueco.length === 0) {
+    return snapshots as AppointmentSelectionSnapshot[];
+  }
+  return [
+    ...(snapshots as AppointmentSelectionSnapshot[]),
+    {
+      kind: "HUECO",
+      tag: "a",
+      type: null,
+      id: selectedHueco,
+      name: null,
+      value: selectedHueco,
+      label: "",
+    },
+  ];
 }
 
 async function restoreAppointmentSelections(
@@ -434,6 +496,8 @@ async function restoreAppointmentSelections(
         if (option !== null) await actions.selectOption(page, control, option);
       } else if (snapshot.kind === "RADIO") {
         await actions.check(page, control);
+      } else if (snapshot.kind === "HUECO") {
+        await actions.click(page, control);
       } else if (await control.isEditable()) {
         await actions.fill(page, control, snapshot.value);
       }
@@ -449,7 +513,10 @@ async function findRestorableAppointmentControl(
   snapshot: AppointmentSelectionSnapshot,
   deadlineAt: number,
 ): Promise<Locator | null> {
-  const controls = page.locator('input:not([type="hidden"]), select, textarea');
+  const controls = page.locator([
+    'input:not([type="hidden"]), select, textarea',
+    HUECO_SLOT_SELECTOR,
+  ].join(","));
   do {
     for (let index = 0; index < await controls.count(); index += 1) {
       const control = controls.nth(index);
@@ -490,9 +557,11 @@ export async function advanceAfterVerification(
     'input[type="button"][value="Siguiente" i]',
     'button:has-text("Siguiente")',
   ].join(",")).first();
-  const trigger = await visibleEnabled(next)
-    ? next
-    : await findEarliestHuecoSlot(page, options);
+  const nextVisible = await visibleEnabled(next);
+  const huecoSelection = nextVisible
+    ? null
+    : await inspectEarliestHuecoSlot(page, options);
+  const trigger = nextVisible ? next : huecoSelection?.locator ?? null;
   if (trigger === null) {
     throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
   }
@@ -518,6 +587,19 @@ export async function advanceAfterVerification(
   page.on("dialog", onDialog);
   try {
     await actions.click(page, trigger, { timeout: timeoutMs });
+    if (huecoSelection !== null) {
+      try {
+        await options.onSlotSelected?.({
+          date: huecoSelection.date,
+          time: huecoSelection.time,
+          preferenceTier: huecoSelection.preferenceTier,
+          idealDate: huecoSelection.idealDate,
+          idealTime: huecoSelection.idealTime,
+        });
+      } catch {
+        // Metadata consumers are diagnostic and must not change navigation.
+      }
+    }
     const deadlineAt = Date.now() + timeoutMs;
     do {
       if (dialogResolution !== null) await dialogResolution;
@@ -555,41 +637,84 @@ async function visibleEnabled(locator: Locator): Promise<boolean> {
     await locator.isEnabled().catch(() => false);
 }
 
-async function findEarliestHuecoSlot(
+export interface InspectedHuecoSlot extends VerificationAppointmentSelection {
+  readonly locator: Locator;
+}
+
+export async function inspectEarliestHuecoSlot(
   page: Page,
   options: Pick<
     VerificationAdvanceOptions,
-    "acceptableDates" | "acceptableTimeRanges"
-  >,
-): Promise<Locator | null> {
-  const candidates = page.locator('[id^="HUECO" i][role="button"]');
-  const acceptableDates = options.acceptableDates ?? [];
-  const acceptableTimeRanges = options.acceptableTimeRanges ?? [];
-  let firstMatching: Locator | null = null;
-  let earliest: { readonly locator: Locator; readonly key: string } | null = null;
+    "acceptableDates" | "acceptableTimeRanges" | "appointmentWindow"
+  > = {},
+): Promise<InspectedHuecoSlot | null> {
+  const candidates = page.locator(HUECO_SLOT_SELECTOR);
+  const observed: Array<{
+    readonly locator: Locator;
+    readonly date: string;
+    readonly time: string;
+  }> = [];
   for (let index = 0; index < await candidates.count(); index += 1) {
     const candidate = candidates.nth(index);
     if (!(await visibleEnabled(candidate))) continue;
     const description = await huecoSlotDescription(candidate);
-    if (
-      !appointmentSlotMatches(
-        description,
-        acceptableDates,
-        acceptableTimeRanges,
-      )
-    ) continue;
-    firstMatching ??= candidate;
-    if (
-      description.date !== null &&
-      description.time !== null
-    ) {
-      const key = `${description.date}T${description.time}`;
-      if (earliest === null || key < earliest.key) {
-        earliest = { locator: candidate, key };
-      }
+    if (description.date === null || description.time === null) {
+      throw new VerificationWorkflowError("APPOINTMENT_SLOT_UNPARSEABLE");
     }
+    if (!legacyHuecoMatches(options, description.date, description.time)) continue;
+    observed.push({
+      locator: candidate,
+      date: description.date,
+      time: description.time,
+    });
   }
-  return earliest?.locator ?? firstMatching;
+  const ranked = rankAppointmentCandidates(observed, options.appointmentWindow);
+  const selected = ranked[0];
+  if (selected === undefined) return null;
+  const preferenceTier = appointmentPreferenceTier(
+    selected,
+    options.appointmentWindow,
+  );
+  if (preferenceTier === null) return null;
+  return {
+    locator: selected.locator,
+    date: selected.date,
+    time: selected.time,
+    preferenceTier,
+    idealDate: appointmentDateIsIdeal(selected.date, options.appointmentWindow),
+    idealTime: appointmentTimeIsIdeal(selected.time, options.appointmentWindow),
+  };
+}
+
+async function findEarliestHuecoSlot(
+  page: Page,
+  options: Pick<
+    VerificationAdvanceOptions,
+    "acceptableDates" | "acceptableTimeRanges" | "appointmentWindow"
+  >,
+): Promise<Locator | null> {
+  return (await inspectEarliestHuecoSlot(page, options))?.locator ?? null;
+}
+
+function legacyHuecoMatches(
+  options: Pick<
+    VerificationAdvanceOptions,
+    "acceptableDates" | "acceptableTimeRanges" | "appointmentWindow"
+  >,
+  date: string,
+  time: string,
+): boolean {
+  if (options.appointmentWindow !== undefined && options.appointmentWindow !== null) {
+    return true;
+  }
+  const acceptableDates = options.acceptableDates ?? [];
+  const acceptableTimeRanges = options.acceptableTimeRanges ?? [];
+  return (
+    (acceptableDates.length === 0 || acceptableDates.includes(date)) &&
+    (acceptableTimeRanges.length === 0 || acceptableTimeRanges.some(
+      ({ start, end }) => time >= start && time <= end,
+    ))
+  );
 }
 
 async function prepareAppointmentCalendar(
@@ -597,45 +722,237 @@ async function prepareAppointmentCalendar(
   options: VerificationOptions,
   timeoutMs: number,
 ): Promise<void> {
+  // Ordinary slot lists can share the verification workflow but do not have
+  // a Barcelona datepicker. In that case the preference-aware scan is not
+  // applicable; the ordinary slot handler already ranked its radios.
+  const hasBarcelonaSurface = await page.locator([
+    HUECO_SLOT_SELECTOR,
+    '#VistaMapa_Datatable',
+    '.ui-datepicker-calendar',
+  ].join(",")).count() > 0;
+  if (!hasBarcelonaSurface) return;
+  // A Barcelona table can be rendered without a datepicker at all. There is
+  // no date to scan in that shape, so preserve its displayed candidate as the
+  // allowed outside-date fallback.
+  if (await page.locator('.ui-datepicker-calendar').count() === 0) return;
+
+  const appointmentWindow = options.appointmentWindow ?? null;
+  if (appointmentWindow !== null) {
+    // A slot on an ideal date always outranks an outside-date slot. Keep the
+    // latter visible as a fallback, but inspect every configured ideal date
+    // that the calendar exposes before accepting that fallback.
+    const currentlySelected = await inspectEarliestHuecoSlot(page, options);
+    if (
+      currentlySelected?.idealDate === true &&
+      currentlySelected.idealTime === true
+    ) return;
+
+    const examinedDates = new Set(await displayedHuecoDates(page));
+    const deadlineAt = Date.now() + timeoutMs;
+    for (const date of appointmentWindowDates(appointmentWindow)) {
+      if (examinedDates.has(date)) continue;
+      const prepared = await prepareCalendarDate(
+        page,
+        date,
+        options.actionSequence,
+        deadlineAt,
+      );
+      if (prepared.kind === "INCOMPLETE") {
+        throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+      }
+      if (prepared.kind === "UNAVAILABLE") continue;
+      for (const displayedDate of prepared.displayedDates) examinedDates.add(displayedDate);
+      const selected = await inspectEarliestHuecoSlot(page, options);
+      if (
+        selected?.idealDate === true &&
+        selected.idealTime === true
+      ) return;
+    }
+    // No ideal candidate was exposed. The caller may still use an outside
+    // date that is currently displayed, so do not reject the page here.
+    return;
+  }
+
   const acceptableDates = options.acceptableDates ?? [];
   if (acceptableDates.length === 0) return;
   if (await findEarliestHuecoSlot(page, options) !== null) return;
 
   const examinedDates = new Set(await displayedHuecoDates(page));
   const deadlineAt = Date.now() + timeoutMs;
-  do {
-    const target = await findEarliestEnabledCalendarDay(
+  for (const date of [...acceptableDates].sort()) {
+    if (examinedDates.has(date)) continue;
+    const prepared = await prepareCalendarDate(
       page,
-      acceptableDates,
-      examinedDates,
+      date,
+      options.actionSequence,
+      deadlineAt,
     );
-    if (target === null) return;
-
-    try {
-      const remainingBeforeClick = deadlineAt - Date.now();
-      if (remainingBeforeClick <= 0) break;
-      await verificationActions(options.actionSequence).click(
-        page,
-        target.control,
-        { timeout: remainingBeforeClick },
-      );
-      let displayedDates: readonly string[] = [];
-      do {
-        displayedDates = await displayedHuecoDates(page);
-        if (displayedDates.includes(target.date)) break;
-        const remainingMs = deadlineAt - Date.now();
-        if (remainingMs <= 0) break;
-        await page.waitForTimeout(Math.min(50, remainingMs));
-      } while (true);
-      if (!displayedDates.includes(target.date)) break;
-      for (const date of displayedDates) examinedDates.add(date);
-      if (await findEarliestHuecoSlot(page, options) !== null) return;
-    } catch {
+    if (prepared.kind === "INCOMPLETE") {
       throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
     }
-  } while (Date.now() < deadlineAt);
+    if (prepared.kind === "UNAVAILABLE") continue;
+    for (const displayedDate of prepared.displayedDates) examinedDates.add(displayedDate);
+    if (await findEarliestHuecoSlot(page, options) !== null) return;
+  }
 
   throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+}
+
+type CalendarDatePreparation =
+  | {
+      readonly kind: "DISPLAYED";
+      readonly displayedDates: readonly string[];
+    }
+  | { readonly kind: "UNAVAILABLE" }
+  | { readonly kind: "INCOMPLETE" };
+
+interface CalendarDateEvidence {
+  readonly date: string;
+  readonly control: Locator | null;
+  readonly unavailable: boolean;
+}
+
+async function prepareCalendarDate(
+  page: Page,
+  targetDate: string,
+  actionSequence: BrowserActionSequence | undefined,
+  deadlineAt: number,
+): Promise<CalendarDatePreparation> {
+  const initiallyDisplayed = await displayedHuecoDates(page);
+  if (initiallyDisplayed.includes(targetDate)) {
+    return { kind: "DISPLAYED", displayedDates: initiallyDisplayed };
+  }
+
+  do {
+    const evidence = await calendarDateEvidence(page);
+    const exact = evidence.find(({ date }) => date === targetDate);
+    if (exact !== undefined) {
+      if (exact.unavailable) return { kind: "UNAVAILABLE" };
+      if (exact.control === null) return { kind: "INCOMPLETE" };
+      const remainingBeforeClick = deadlineAt - Date.now();
+      if (remainingBeforeClick <= 0) return { kind: "INCOMPLETE" };
+      try {
+        await verificationActions(actionSequence).click(page, exact.control, {
+          timeout: remainingBeforeClick,
+        });
+      } catch {
+        return { kind: "INCOMPLETE" };
+      }
+      do {
+        const displayedDates = await displayedHuecoDates(page);
+        if (displayedDates.includes(targetDate)) {
+          return { kind: "DISPLAYED", displayedDates };
+        }
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) return { kind: "INCOMPLETE" };
+        await page.waitForTimeout(Math.min(50, remainingMs));
+      } while (true);
+    }
+    if (evidence.length === 0) return { kind: "INCOMPLETE" };
+    const dates = evidence.map(({ date }) => date).sort();
+    const firstDate = dates[0]!;
+    const lastDate = dates.at(-1)!;
+    const direction = targetDate < firstDate
+      ? "PREVIOUS"
+      : targetDate > lastDate
+        ? "NEXT"
+        : null;
+    // A valid date omitted between the visible calendar bounds is unavailable;
+    // do not click a neighboring day in its place.
+    if (direction === null) return { kind: "UNAVAILABLE" };
+    const navigationControl = page.locator(
+      direction === "PREVIOUS"
+        ? ".ui-datepicker-prev"
+        : ".ui-datepicker-next",
+    ).first();
+    // A missing/disabled month control is a public calendar boundary, not a
+    // transient failure. This also allows sparse test/live calendars that
+    // expose only selected dates in the current month.
+    if (!(await visibleEnabled(navigationControl))) {
+      return { kind: "UNAVAILABLE" };
+    }
+    const navigated = await navigateCalendarMonth(
+      page,
+      direction,
+      actionSequence,
+      deadlineAt,
+      dates.join("|"),
+    );
+    if (!navigated) return { kind: "INCOMPLETE" };
+  } while (Date.now() < deadlineAt);
+
+  return { kind: "INCOMPLETE" };
+}
+
+async function calendarDateEvidence(page: Page): Promise<readonly CalendarDateEvidence[]> {
+  const cells = page.locator(
+    '.ui-datepicker-calendar td[data-year][data-month]',
+  );
+  const evidence: CalendarDateEvidence[] = [];
+  for (let index = 0; index < await cells.count(); index += 1) {
+    const cell = cells.nth(index);
+    const year = Number.parseInt(await cell.getAttribute("data-year") ?? "", 10);
+    const zeroBasedMonth = Number.parseInt(
+      await cell.getAttribute("data-month") ?? "",
+      10,
+    );
+    const day = Number.parseInt(
+      await cell.locator("a.ui-state-default, a, span.ui-state-default, span").first()
+        .innerText().catch(() => ""),
+      10,
+    );
+    const date = calendarIsoDate(year, zeroBasedMonth, day);
+    if (date === null) continue;
+    const unavailable = await cell.evaluate((element) =>
+      element.classList.contains("ui-datepicker-unselectable") ||
+      element.classList.contains("ui-state-disabled")
+    ).catch(() => true);
+    if (unavailable) {
+      evidence.push({ date, control: null, unavailable: true });
+      continue;
+    }
+    const control = cell.locator("a.ui-state-default, a").first();
+    evidence.push({
+      date,
+      control: await visibleEnabled(control) ? control : null,
+      unavailable: false,
+    });
+  }
+  return evidence;
+}
+
+async function navigateCalendarMonth(
+  page: Page,
+  direction: "PREVIOUS" | "NEXT",
+  actionSequence: BrowserActionSequence | undefined,
+  deadlineAt: number,
+  previousSignature: string,
+): Promise<boolean> {
+  const control = page.locator(
+    direction === "PREVIOUS"
+      ? ".ui-datepicker-prev"
+      : ".ui-datepicker-next",
+  ).first();
+  if (!(await visibleEnabled(control))) return false;
+  const remainingBeforeClick = deadlineAt - Date.now();
+  if (remainingBeforeClick <= 0) return false;
+  try {
+    await verificationActions(actionSequence).click(page, control, {
+      timeout: remainingBeforeClick,
+    });
+  } catch {
+    return false;
+  }
+  do {
+    const signature = (await calendarDateEvidence(page))
+      .map(({ date }) => date)
+      .sort()
+      .join("|");
+    if (signature.length > 0 && signature !== previousSignature) return true;
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return false;
+    await page.waitForTimeout(Math.min(50, remainingMs));
+  } while (true);
 }
 
 async function displayedHuecoDates(page: Page): Promise<readonly string[]> {
@@ -650,45 +967,6 @@ async function displayedHuecoDates(page: Page): Promise<readonly string[]> {
     if (date !== null) dates.add(date);
   }
   return [...dates];
-}
-
-async function findEarliestEnabledCalendarDay(
-  page: Page,
-  acceptableDates: readonly string[],
-  displayedDates: ReadonlySet<string>,
-): Promise<{ readonly control: Locator; readonly date: string } | null> {
-  const acceptable = new Set(acceptableDates);
-  const cells = page.locator([
-    '.ui-datepicker-calendar td[data-handler="selectDay"]',
-    '.ui-datepicker-calendar td[data-event="click"]',
-  ].join(","));
-  let earliest: { readonly control: Locator; readonly date: string } | null = null;
-  for (let index = 0; index < await cells.count(); index += 1) {
-    const cell = cells.nth(index);
-    const unavailable = await cell.evaluate((element) =>
-      element.classList.contains("ui-datepicker-unselectable") ||
-      element.classList.contains("ui-state-disabled")
-    ).catch(() => true);
-    if (unavailable) continue;
-    const year = Number.parseInt(await cell.getAttribute("data-year") ?? "", 10);
-    const zeroBasedMonth = Number.parseInt(
-      await cell.getAttribute("data-month") ?? "",
-      10,
-    );
-    const control = cell.locator("a.ui-state-default, a").first();
-    const day = Number.parseInt(await control.innerText().catch(() => ""), 10);
-    const date = calendarIsoDate(year, zeroBasedMonth, day);
-    if (
-      date === null ||
-      !acceptable.has(date) ||
-      displayedDates.has(date) ||
-      !(await visibleEnabled(control))
-    ) continue;
-    if (earliest === null || date < earliest.date) {
-      earliest = { control, date };
-    }
-  }
-  return earliest;
 }
 
 function calendarIsoDate(
@@ -729,29 +1007,27 @@ async function huecoSlotDescription(
   };
 }
 
-function appointmentSlotMatches(
-  slot: { readonly date: string | null; readonly time: string | null },
-  acceptableDates: readonly string[],
-  acceptableTimeRanges: readonly {
-    readonly start: string;
-    readonly end: string;
-  }[],
-): boolean {
-  const dateMatches = acceptableDates.length === 0 ||
-    slot.date !== null && acceptableDates.includes(slot.date);
-  const timeMatches = acceptableTimeRanges.length === 0 ||
-    slot.time !== null && acceptableTimeRanges.some(
-      ({ start, end }) => slot.time! >= start && slot.time! < end,
-    );
-  return dateMatches && timeMatches;
-}
-
 function appointmentSlotDate(value: string): string | null {
+  const iso = value.match(/(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
+  if (iso !== null) {
+    return validAppointmentDate(iso[1], iso[2], iso[3]);
+  }
   const european = value.match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
   if (european === null) return null;
-  const day = Number.parseInt(european[1]!, 10);
-  const month = Number.parseInt(european[2]!, 10);
-  const year = Number.parseInt(european[3]!, 10);
+  return validAppointmentDate(european[3], european[2], european[1]);
+}
+
+function validAppointmentDate(
+  yearValue: string | undefined,
+  monthValue: string | undefined,
+  dayValue: string | undefined,
+): string | null {
+  if (yearValue === undefined || monthValue === undefined || dayValue === undefined) {
+    return null;
+  }
+  const year = Number.parseInt(yearValue, 10);
+  const month = Number.parseInt(monthValue, 10);
+  const day = Number.parseInt(dayValue, 10);
   const candidate = new Date(Date.UTC(year, month - 1, day));
   if (
     candidate.getUTCFullYear() !== year ||

@@ -55,6 +55,39 @@ describe("BaselineGuard", () => {
     ).toMatchObject({ kind: "RECOVER", finalSubmitCount: 0 });
   });
 
+  it("recovers an ideal-date appointment even when its horario is outside the preferred range", () => {
+    const configured = createBookingCase({
+      caseId: "case-window",
+      documentType: "NIE",
+      documentNumber: "TEST-DOCUMENT",
+      fullName: "TEST PERSON",
+      nationality: "TEST",
+      phone: "000000000",
+      email: "person@example.test",
+      provincePreference: "ASTURIAS",
+      procedure: "POLICÍA – TOMA DE HUELLAS",
+      acceptableOffices: ["TEST OFFICE"],
+      acceptableDates: ["2026-08-01"],
+      acceptableTimeRanges: [{ start: "09:00", end: "12:00" }],
+      appointmentWindow: {
+        dateFrom: "2026-08-01",
+        dateTo: "2026-08-01",
+        dailyTimeRanges: [{ start: "09:00", end: "12:00" }],
+      },
+      appointmentIntent: AppointmentIntent.RECOVER_EXISTING,
+      existingAppointmentLocator: "TEST-LOCATOR",
+      authorizationRecord: null,
+      status: BookingCaseStatus.READY,
+      nextRunAt: null,
+      now: "2026-07-20T10:00:00.000Z",
+    });
+
+    expect(new BaselineGuard().evaluate(
+      configured,
+      [candidate({ time: "14:00" })],
+    )).toMatchObject({ kind: "RECOVER", finalSubmitCount: 0 });
+  });
+
   it.each([
     [[], "LOCATOR_NOT_FOUND"],
     [[candidate(), candidate()], "LOCATOR_NOT_UNIQUE"],

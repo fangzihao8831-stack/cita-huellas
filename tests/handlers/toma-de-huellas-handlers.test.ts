@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
 
-import { PageState } from "../../src/domain/index.js";
+import {
+  AppointmentPreferenceTier,
+  PageState,
+} from "../../src/domain/index.js";
 import {
   emptyCapabilities,
   markCapability,
   type CapabilityName,
 } from "../../src/recognition/index.js";
 import { HandlerRegistry, HandlerResolutionError } from "../../src/recognition/index.js";
-import { createTomaDeHuellasHandlers } from "../../src/handlers/index.js";
+import {
+  createTomaDeHuellasHandlers,
+  inspectEarliestSlot,
+} from "../../src/handlers/index.js";
 import type { FinalSubmitCommand } from "../../src/runtime/index.js";
 
 const cases: readonly [PageState, CapabilityName][] = [
@@ -43,6 +49,42 @@ function dependencies(procedure = "POLICÍA – TOMA DE HUELLAS") {
 }
 
 describe("Toma de Huellas handler matching", () => {
+  it("exposes the shared preference tier for the selected ordinary slot", async () => {
+    const descriptions = [
+      "05/10/2026 14:00",
+      "05/10/2026 10:00",
+      "06/10/2026 14:00",
+      "06/10/2026 10:00",
+    ];
+    const radios = descriptions.map((description) => ({
+      isEnabled: async () => true,
+      // inspectEarliestSlot delegates DOM text extraction to Locator.evaluate;
+      // this unit double supplies the already-extracted description.
+      evaluate: async () => description,
+    }));
+    const locator = {
+      count: async () => radios.length,
+      nth: (index: number) => radios[index],
+    };
+
+    const selected = await inspectEarliestSlot(locator as never, {
+      acceptableDates: [],
+      acceptableTimeRanges: [],
+      appointmentWindow: {
+        dateFrom: "2026-10-06",
+        dateTo: "2026-10-06",
+        dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+      },
+    });
+
+    expect(selected.locator).toBe(radios[3]);
+    expect(selected.preferenceTier).toBe(
+      AppointmentPreferenceTier.IDEAL_DATE_IDEAL_TIME,
+    );
+    expect(selected.idealDate).toBe(true);
+    expect(selected.idealTime).toBe(true);
+  });
+
   it.each(cases)(
     "matches exactly one handler for %s using state + capabilities + procedure",
     (state, capability) => {

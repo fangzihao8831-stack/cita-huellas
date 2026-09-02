@@ -3,6 +3,11 @@ import type { Locator, Page } from "playwright";
 import {
   AppointmentIntent,
   PageState,
+  appointmentDateIsIdeal,
+  appointmentPreferenceTier,
+  appointmentTimeIsIdeal,
+  rankAppointmentCandidates,
+  type AppointmentPreferenceTier,
   type BookingCase,
 } from "../domain/index.js";
 import {
@@ -685,11 +690,21 @@ export function createTomaDeHuellasHandlers(
       precondition: async () =>
         (await hasSelectableSlot(page)) && canResolveControls(page, [NEXT]),
       execute: async () => {
-        const slot = await findEarliestSlot(
+        const selected = await inspectEarliestSlot(
           page.getByRole("radio"),
           bookingCase,
         );
-        await actions.check(page, slot);
+        await actions.check(page, selected.locator);
+        const selectionAwareSink = dependencies.selectedSlot as {
+          readonly rememberSelection?: (selection: AppointmentSlotSelection) => void;
+        };
+        selectionAwareSink.rememberSelection?.({
+          date: selected.date,
+          time: selected.time,
+          preferenceTier: selected.preferenceTier,
+          idealDate: selected.idealDate,
+          idealTime: selected.idealTime,
+        });
         // Deliberately retain only a constant run-local marker, never a live
         // slot value/token that could be replayed by another run.
         dependencies.selectedSlot.remember("selected-in-this-run");
@@ -876,42 +891,82 @@ export async function findEarliestSlot(
   locator: Locator,
   bookingCase: Pick<
     BookingCase,
-    "acceptableDates" | "acceptableTimeRanges"
+    "acceptableDates" | "acceptableTimeRanges" | "appointmentWindow"
   >,
 ): Promise<Locator> {
+  return (await inspectEarliestSlot(locator, bookingCase)).locator;
+}
+
+/** The preference facts attached to the run-local selected slot. */
+export interface AppointmentSlotSelection {
+  readonly date: string;
+  readonly time: string;
+  readonly preferenceTier: AppointmentPreferenceTier;
+  readonly idealDate: boolean;
+  readonly idealTime: boolean;
+}
+
+export interface InspectedAppointmentSlot extends AppointmentSlotSelection {
+  readonly locator: Locator;
+}
+
+/**
+ * Inspect and rank every enabled ordinary slot with the domain policy. The
+ * returned locator is still the only browser handle; the other fields are
+ * sanitized run-local facts useful to recovery and timeline consumers.
+ */
+export async function inspectEarliestSlot(
+  locator: Locator,
+  bookingCase: Pick<
+    BookingCase,
+    "acceptableDates" | "acceptableTimeRanges" | "appointmentWindow"
+  >,
+): Promise<InspectedAppointmentSlot> {
   const count = await locator.count();
   if (count === 0) throw new Error("no selectable slots were found");
 
-  let firstMatching: Locator | null = null;
-  let earliest: {
+  const observed: Array<{
     readonly locator: Locator;
-    readonly chronologicalKey: string;
-  } | null = null;
+    readonly date: string;
+    readonly time: string;
+  }> = [];
   for (let index = 0; index < count; index += 1) {
     const radio = locator.nth(index);
     if (!(await radio.isEnabled())) continue;
     const label = await slotDescription(radio);
-    if (
-      !slotMatches(
-        label,
-        bookingCase.acceptableDates,
-        bookingCase.acceptableTimeRanges,
-      )
-    ) {
-      continue;
-    }
-    firstMatching ??= radio;
-    const chronologicalKey = slotChronologicalKey(label);
-    if (
-      chronologicalKey !== null &&
-      (earliest === null || chronologicalKey < earliest.chronologicalKey)
-    ) {
-      earliest = { locator: radio, chronologicalKey };
-    }
+    const date = slotDate(label);
+    const time = slotTime(label);
+    // An unparseable live candidate cannot be selected or used as a fallback.
+    if (date === null || time === null) continue;
+    if (!legacySlotMatches(bookingCase, date, time)) continue;
+    observed.push({ locator: radio, date, time });
   }
-  if (earliest) return earliest.locator;
-  if (firstMatching) return firstMatching;
-  throw new Error("no slot satisfies the booking case preferences");
+
+  const ranked = rankAppointmentCandidates(
+    observed,
+    bookingCase.appointmentWindow,
+  );
+  const selected = ranked[0];
+  if (selected === undefined) {
+    throw new Error("no slot satisfies the booking case preferences");
+  }
+  const preferenceTier = appointmentPreferenceTier(
+    selected,
+    bookingCase.appointmentWindow,
+  );
+  if (preferenceTier === null) {
+    // rankAppointmentCandidates already excludes this case; keep the guard
+    // here so a future classifier change still fails closed at the boundary.
+    throw new Error("no slot satisfies the booking case preferences");
+  }
+  return {
+    locator: selected.locator,
+    date: selected.date,
+    time: selected.time,
+    preferenceTier,
+    idealDate: appointmentDateIsIdeal(selected.date, bookingCase.appointmentWindow),
+    idealTime: appointmentTimeIsIdeal(selected.time, bookingCase.appointmentWindow),
+  };
 }
 
 async function slotDescription(radio: Locator): Promise<string> {
@@ -955,25 +1010,22 @@ async function slotDescription(radio: Locator): Promise<string> {
   });
 }
 
-function slotMatches(
-  label: string,
-  dates: readonly string[],
-  ranges: readonly { readonly start: string; readonly end: string }[],
+function legacySlotMatches(
+  bookingCase: Pick<BookingCase, "acceptableDates" | "acceptableTimeRanges" | "appointmentWindow">,
+  date: string,
+  time: string,
 ): boolean {
-  const date = slotDate(label);
-  const dateMatches =
-    dates.length === 0 || (date !== null && dates.includes(date));
-  const time = slotTime(label);
-  const timeMatches = ranges.length === 0 ||
-    (time !== null &&
-      ranges.some(({ start, end }) => time >= start && time < end));
+  // Task 1 keeps these fields for callers that still construct a legacy
+  // BookingCase. A normalized appointmentWindow is authoritative whenever it
+  // is present, so an ideal date never becomes a hard time filter.
+  if (bookingCase.appointmentWindow !== undefined) return true;
+  const dateMatches = bookingCase.acceptableDates.length === 0 ||
+    bookingCase.acceptableDates.includes(date);
+  const timeMatches = bookingCase.acceptableTimeRanges.length === 0 ||
+    bookingCase.acceptableTimeRanges.some(
+      ({ start, end }) => time >= start && time <= end,
+    );
   return dateMatches && timeMatches;
-}
-
-function slotChronologicalKey(label: string): string | null {
-  const date = slotDate(label);
-  const time = slotTime(label);
-  return date === null || time === null ? null : `${date}T${time}`;
 }
 
 function slotDate(label: string): string | null {

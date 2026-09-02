@@ -161,6 +161,91 @@ test("selects the earliest date before comparing the appointment time", async ({
   expect(await slot.getAttribute("value")).toBe("SLOT-1");
 });
 
+test("ranks ordinary slots by shared preference tier before chronology", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <label><input name="rdbCita" type="radio" value="OUTSIDE-OTHER"> 05/10/2026 14:00</label>
+      <label><input name="rdbCita" type="radio" value="OUTSIDE-IDEAL"> 05/10/2026 10:00</label>
+      <label><input name="rdbCita" type="radio" value="IDEAL-OTHER"> 06/10/2026 14:00</label>
+      <label><input name="rdbCita" type="radio" value="IDEAL-IDEAL"> 06/10/2026 10:00</label>
+    </main>
+  `);
+
+  const slot = await findEarliestSlot(page.getByRole("radio"), {
+    acceptableDates: [],
+    acceptableTimeRanges: [],
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-06",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await slot.getAttribute("value")).toBe("IDEAL-IDEAL");
+});
+
+test("allows an ideal-date ordinary slot when its horario is outside the preferred range", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <label><input name="rdbCita" type="radio" value="IDEAL-OTHER"> 06/10/2026 14:00</label>
+      <label><input name="rdbCita" type="radio" value="OUTSIDE-IDEAL"> 08/10/2026 10:00</label>
+    </main>
+  `);
+
+  const slot = await findEarliestSlot(page.getByRole("radio"), {
+    acceptableDates: ["2026-10-06"],
+    acceptableTimeRanges: [{ start: "09:00", end: "11:00" }],
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-06",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await slot.getAttribute("value")).toBe("IDEAL-OTHER");
+});
+
+test("does not select an ordinary slot whose date or time cannot be parsed", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main><label><input name="rdbCita" type="radio" value="UNKNOWN"> Slot sin fecha ni hora</label></main>
+  `);
+
+  await expect(findEarliestSlot(page.getByRole("radio"), {
+    acceptableDates: [],
+    acceptableTimeRanges: [],
+  })).rejects.toThrow(/no slot satisfies/i);
+});
+
+test("keeps ordinary verification independent of a Barcelona calendar", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <p>Introduzca el código de verificación</p>
+      <img alt="captcha" width="220" height="80" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <input id="captcha" name="txtCaptcha">
+    </main>
+  `);
+
+  const captured = await verification(page, {
+    timeoutMs: 500,
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-08",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(captured).not.toBeNull();
+  discardVerification(captured);
+});
+
 test("keeps the verification image in memory and zeroes it after use", async ({
   page,
 }) => {
@@ -658,6 +743,143 @@ test("submits the earliest matching HUECO table slot after CAPTCHA entry", async
   await expect(page.locator("#review")).toBeVisible();
 });
 
+test("ranks Barcelona HUECO slots by the shared preference tier", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <form id="appointment">
+      <table id="VistaMapa_Datatable">
+        <thead><tr><th></th><th class="colFecha0">05/10/2026</th><th class="colFecha1">06/10/2026</th></tr></thead>
+        <tbody>
+          <tr><th>14:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td><td class="colFecha1"><a id="HUECO2" role="button" href="#">LIBRE</a></td></tr>
+          <tr><th>10:00</th><td class="colFecha0"><a id="HUECO3" role="button" href="#">LIBRE</a></td><td class="colFecha1"><a id="HUECO4" role="button" href="#">LIBRE</a></td></tr>
+        </tbody>
+      </table>
+    </form>
+    <section id="review" hidden>Revisión de la cita</section>
+    <script>
+      window.selectedSlot = null;
+      for (const slot of document.querySelectorAll('a[id^="HUECO"]')) {
+        slot.addEventListener("click", (event) => {
+          event.preventDefault();
+          window.selectedSlot = slot.id;
+          document.querySelector("#appointment").hidden = true;
+          document.querySelector("#review").hidden = false;
+        });
+      }
+    </script>
+  `);
+
+  await advanceAfterVerification(page, {
+    timeoutMs: 2_000,
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-06",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { selectedSlot: string | null }).selectedSlot,
+  )).toBe("HUECO4");
+});
+
+test("selects a Barcelona HUECO anchor even when it has no explicit ARIA role", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <table id="VistaMapa_Datatable">
+      <thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead>
+      <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" href="#">LIBRE</a></td></tr></tbody>
+    </table>
+    <section id="review" hidden>Revisión de la cita</section>
+    <script>
+      window.selectedSlot = null;
+      document.querySelector("#HUECO1").addEventListener("click", (event) => {
+        event.preventDefault();
+        window.selectedSlot = "HUECO1";
+        document.querySelector("#review").hidden = false;
+      });
+    </script>
+  `);
+
+  await advanceAfterVerification(page, {
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-06",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { selectedSlot: string | null }).selectedSlot,
+  )).toBe("HUECO1");
+});
+
+test("allows an ideal-date Barcelona HUECO with another horario", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <table id="VistaMapa_Datatable">
+      <thead><tr><th></th><th class="colFecha0">06/10/2026</th><th class="colFecha1">08/10/2026</th></tr></thead>
+      <tbody><tr><th>14:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td><td class="colFecha1"><a id="HUECO2" role="button" href="#">LIBRE</a></td></tr></tbody>
+    </table>
+    <section id="review" hidden>Revisión de la cita</section>
+    <script>
+      window.selectedSlot = null;
+      for (const slot of document.querySelectorAll('a[id^="HUECO"]')) {
+        slot.addEventListener("click", (event) => {
+          event.preventDefault();
+          window.selectedSlot = slot.id;
+          document.querySelector("#review").hidden = false;
+        });
+      }
+    </script>
+  `);
+
+  await advanceAfterVerification(page, {
+    timeoutMs: 2_000,
+    acceptableDates: ["2026-10-06"],
+    acceptableTimeRanges: [{ start: "09:00", end: "11:00" }],
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-06",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { selectedSlot: string | null }).selectedSlot,
+  )).toBe("HUECO1");
+});
+
+test("keeps a displayed outside Barcelona HUECO as fallback when no calendar is exposed", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <p>Introduzca el código de verificación</p>
+      <img alt="captcha" width="220" height="80" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <input id="captcha" name="txtCaptcha">
+      <table id="VistaMapa_Datatable">
+        <thead><tr><th></th><th class="colFecha0">05/10/2026</th></tr></thead>
+        <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+    </main>
+  `);
+
+  const captured = await verification(page, {
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-08",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(captured).not.toBeNull();
+  discardVerification(captured);
+});
+
 test("selects the requested Barcelona calendar day before capturing CAPTCHA", async ({
   page,
 }) => {
@@ -705,6 +927,184 @@ test("selects the requested Barcelona calendar day before capturing CAPTCHA", as
   await expect(page.locator("th.colFecha0")).toHaveText("08/10/2026");
   expect(captured).not.toBeNull();
   discardVerification(captured);
+});
+
+test("scans configured ideal Barcelona dates before falling back to a displayed outside date", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <table class="ui-datepicker-calendar"><tbody><tr>
+        <td data-handler="selectDay" data-month="9" data-year="2026"><a href="#">8</a></td>
+      </tr></tbody></table>
+      <p>Introduzca el código de verificación</p>
+      <img alt="captcha" width="220" height="80" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <input id="captcha" name="txtCaptcha">
+      <table id="VistaMapa_Datatable">
+        <thead><tr><th></th><th class="colFecha0">05/10/2026</th></tr></thead>
+        <tbody><tr><th id="time">10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+    </main>
+    <script>
+      window.calendarClicks = 0;
+      document.querySelector('[data-handler="selectDay"] a').addEventListener("click", (event) => {
+        event.preventDefault();
+        window.calendarClicks += 1;
+        document.querySelector("th.colFecha0").textContent = "08/10/2026";
+      });
+    </script>
+  `);
+
+  const captured = await verification(page, {
+    appointmentWindow: {
+      dateFrom: "2026-10-08",
+      dateTo: "2026-10-08",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { calendarClicks: number }).calendarClicks,
+  )).toBe(1);
+  await expect(page.locator("th.colFecha0")).toHaveText("08/10/2026");
+  discardVerification(captured);
+});
+
+test("keeps scanning ideal Barcelona dates when the current ideal slot has another horario", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <table class="ui-datepicker-calendar"><tbody><tr>
+        <td data-handler="selectDay" data-month="9" data-year="2026"><a href="#">8</a></td>
+      </tr></tbody></table>
+      <p>Introduzca el código de verificación</p>
+      <img alt="captcha" width="220" height="80" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <input id="captcha" name="txtCaptcha">
+      <table id="VistaMapa_Datatable">
+        <thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead>
+        <tbody><tr><th id="time">14:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+    </main>
+    <script>
+      window.calendarClicks = 0;
+      document.querySelector('[data-handler="selectDay"] a').addEventListener("click", (event) => {
+        event.preventDefault();
+        window.calendarClicks += 1;
+        document.querySelector("th.colFecha0").textContent = "08/10/2026";
+        document.querySelector("#time").textContent = "10:00";
+      });
+    </script>
+  `);
+
+  const captured = await verification(page, {
+    appointmentWindow: {
+      dateFrom: "2026-10-06",
+      dateTo: "2026-10-08",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { calendarClicks: number }).calendarClicks,
+  )).toBe(1);
+  await expect(page.locator("th.colFecha0")).toHaveText("08/10/2026");
+  discardVerification(captured);
+});
+
+test("navigates Barcelona calendar months while scanning the ideal date window", async ({
+  page,
+}) => {
+  await page.setContent(`
+    <main>
+      <a class="ui-datepicker-next" href="#">Siguiente mes</a>
+      <table class="ui-datepicker-calendar"><tbody id="calendar"><tr>
+        <td data-handler="selectDay" data-month="7" data-year="2026"><a href="#">31</a></td>
+      </tr></tbody></table>
+      <p>Introduzca el código de verificación</p>
+      <img alt="captcha" width="220" height="80" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <input id="captcha" name="txtCaptcha">
+      <table id="VistaMapa_Datatable">
+        <thead><tr><th></th><th class="colFecha0">31/08/2026</th></tr></thead>
+        <tbody><tr><th id="time">14:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+    </main>
+    <script>
+      window.monthClicks = 0;
+      document.querySelector(".ui-datepicker-next").addEventListener("click", (event) => {
+        event.preventDefault();
+        window.monthClicks += 1;
+        document.querySelector("#calendar").innerHTML =
+          '<tr><td data-handler="selectDay" data-month="8" data-year="2026"><a href="#">1</a></td></tr>';
+        document.querySelector("#calendar a").addEventListener("click", (dayEvent) => {
+          dayEvent.preventDefault();
+          document.querySelector("th.colFecha0").textContent = "01/09/2026";
+          document.querySelector("#time").textContent = "10:00";
+        });
+      });
+    </script>
+  `);
+
+  const captured = await verification(page, {
+    appointmentWindow: {
+      dateFrom: "2026-08-31",
+      dateTo: "2026-09-01",
+      dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+  } as never);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { monthClicks: number }).monthClicks,
+  )).toBe(1);
+  await expect(page.locator("th.colFecha0")).toHaveText("01/09/2026");
+  discardVerification(captured);
+});
+
+test("restores the selected Barcelona HUECO after a CAPTCHA refresh", async ({
+  page,
+}) => {
+  const reloadedCaptcha = "data:image/svg+xml," + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text y="30">NEW12</text></svg>',
+  );
+  await page.setContent(`
+    <form>
+      <input id="txtIdCita" type="hidden" value="HUECO1">
+      <table id="VistaMapa_Datatable">
+        <thead><tr><th></th><th class="colFecha0">06/10/2026</th></tr></thead>
+        <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>
+      </table>
+      <img alt="captcha" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <a href="#" title="Recargar Captcha">Recargar Captcha</a>
+      <input id="captcha">
+    </form>
+    <script>
+      window.huecoClicks = 0;
+      document.querySelector("#HUECO1").addEventListener("click", (event) => {
+        event.preventDefault();
+        window.huecoClicks += 1;
+        document.querySelector("#txtIdCita").value = "HUECO1";
+      });
+      document.querySelector('a[title="Recargar Captcha"]').addEventListener("click", (event) => {
+        event.preventDefault();
+        document.querySelector("#txtIdCita").value = "";
+        document.querySelector("#VistaMapa_Datatable").innerHTML =
+          '<tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button" href="#">LIBRE</a></td></tr></tbody>';
+        document.querySelector('img[alt="captcha"]').src = ${JSON.stringify(reloadedCaptcha)};
+        document.querySelector("#HUECO1").addEventListener("click", (slotEvent) => {
+          slotEvent.preventDefault();
+          window.huecoClicks += 1;
+          document.querySelector("#txtIdCita").value = "HUECO1";
+        });
+      });
+    </script>
+  `);
+
+  await reloadVerificationChallenge(page);
+
+  expect(await page.evaluate(
+    () => (window as unknown as { huecoClicks: number }).huecoClicks,
+  )).toBe(1);
+  await expect(page.locator("#txtIdCita")).toHaveValue("HUECO1");
 });
 
 test("tries the next acceptable Barcelona day when the first has no matching time", async ({

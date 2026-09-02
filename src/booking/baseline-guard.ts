@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 
-import { AppointmentIntent, type BookingCase } from "../domain/index.js";
+import {
+  AppointmentIntent,
+  appointmentPreferenceTier,
+  type BookingCase,
+} from "../domain/index.js";
 import { normalizeText } from "../recognition/normalize.js";
 
 export interface AppointmentCandidate {
@@ -49,10 +53,19 @@ export function candidateMatchesPreferences(
     bookingCase.acceptableOffices.some(
       (office) => normalizeText(office) === normalizeText(candidate.office),
     );
-  const dateMatches =
+  const tier = appointmentPreferenceTier(
+    candidate,
+    bookingCase.appointmentWindow,
+  );
+  if (tier === null) return false;
+  // A normalized appointment window is a ranking policy, not a hard filter:
+  // every valid date/time remains eligible, including an ideal date at an
+  // outside preferred horario and an outside-date fallback. Legacy cases that
+  // have no window retain their historical allow-list semantics.
+  const legacyDateMatches = bookingCase.appointmentWindow !== undefined ||
     bookingCase.acceptableDates.length === 0 ||
     bookingCase.acceptableDates.includes(candidate.date);
-  const timeMatches =
+  const legacyTimeMatches = bookingCase.appointmentWindow !== undefined ||
     bookingCase.acceptableTimeRanges.length === 0 ||
     bookingCase.acceptableTimeRanges.some(
       ({ start, end }) => candidate.time >= start && candidate.time <= end,
@@ -60,8 +73,8 @@ export function candidateMatchesPreferences(
   return (
     normalizeText(bookingCase.procedure) === normalizeText(candidate.procedure) &&
     officeMatches &&
-    dateMatches &&
-    timeMatches
+    legacyDateMatches &&
+    legacyTimeMatches
   );
 }
 
