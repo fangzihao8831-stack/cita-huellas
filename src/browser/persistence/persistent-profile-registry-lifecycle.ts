@@ -45,6 +45,8 @@ export interface ProfileLifecycleContext {
   readonly isRetryableMutationError: (error: unknown) => boolean;
 }
 
+type LifecycleMutationKind = "start" | "stop" | "release";
+
 /**
  * Expose the single-owner AdsPower lease to the runtime boundary. The remote
  * profile lease remains held until release proves the profile is inactive.
@@ -59,10 +61,11 @@ export function createPublicLease(
   let lifecycle: RegistryLifecycleState = "ready";
   let startResult: AdsPowerStartResult | undefined;
   let closed = false;
-  let releasePromise: Promise<void> | undefined;
-  let startPromise: Promise<AdsPowerStartResult> | undefined;
-  let stopPromise: Promise<void> | undefined;
   let lifecycleQueue: Promise<void> = Promise.resolve();
+  let inFlightMutation: {
+    readonly kind: LifecycleMutationKind;
+    readonly promise: Promise<unknown>;
+  } | undefined;
 
   function enqueueLifecycleMutation<T>(task: () => Promise<T>): Promise<T> {
     // The registry lock serializes processes, but it cannot preserve the
@@ -72,6 +75,29 @@ export function createPublicLease(
     const run = lifecycleQueue.then(task);
     lifecycleQueue = run.then(() => undefined, () => undefined);
     return run;
+  }
+
+  function enqueueOrJoin<T>(
+    kind: LifecycleMutationKind,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    // Join only the currently in-flight operation of the same kind. Once a
+    // different method is queued, a later call must become a new queue item
+    // even if the first operation has not settled yet.
+    if (inFlightMutation?.kind === kind) {
+      return inFlightMutation.promise as Promise<T>;
+    }
+    const run = enqueueLifecycleMutation(task);
+    inFlightMutation = { kind, promise: run };
+    void run.then(
+      () => clearInFlight(run),
+      () => clearInFlight(run),
+    );
+    return run;
+  }
+
+  function clearInFlight(promise: Promise<unknown>): void {
+    if (inFlightMutation?.promise === promise) inFlightMutation = undefined;
   }
 
   const lease = {
@@ -85,13 +111,7 @@ export function createPublicLease(
     get lifecycle(): RegistryLifecycleState { return lifecycle; },
     get state(): RegistryLifecycleState { return lifecycle; },
     start: (options?: AdsPowerStartOptions): Promise<AdsPowerStartResult> => {
-      if (startPromise === undefined) {
-        startPromise = enqueueLifecycleMutation(startOwnedProfile).catch((error: unknown) => {
-          startPromise = undefined;
-          throw error;
-        });
-      }
-      return startPromise;
+      return enqueueOrJoin("start", startOwnedProfile);
 
       async function startOwnedProfile(): Promise<AdsPowerStartResult> {
         return context.withRegistryLock(async () => {
@@ -113,7 +133,6 @@ export function createPublicLease(
             }
           }
           if (lifecycle !== "ready") throw new AdsPowerProfileUnknownStateError();
-          stopPromise = undefined;
           lifecycle = "starting";
           await context.updatePersistedState(
             logicalId,
@@ -168,13 +187,7 @@ export function createPublicLease(
       }
     },
     stop: (): Promise<void> => {
-      if (stopPromise === undefined) {
-        stopPromise = enqueueLifecycleMutation(stopOwnedProfile).catch((error: unknown) => {
-          stopPromise = undefined;
-          throw error;
-        });
-      }
-      return stopPromise;
+      return enqueueOrJoin("stop", stopOwnedProfile);
 
       async function stopOwnedProfile(): Promise<void> {
         return context.withRegistryLock(async () => {
@@ -189,7 +202,6 @@ export function createPublicLease(
               lifecycle = "ready";
               await context.updatePersistedState(logicalId, "ready", undefined);
               startResult = undefined;
-              startPromise = undefined;
               return;
             }
             if (observed === "unknown") {
@@ -222,7 +234,6 @@ export function createPublicLease(
             lifecycle = "ready";
             await context.updatePersistedState(logicalId, "ready", undefined);
             startResult = undefined;
-            startPromise = undefined;
             return;
           }
           lifecycle = "unknown";
@@ -236,11 +247,7 @@ export function createPublicLease(
       }
     },
     release: (): Promise<void> => {
-      releasePromise ??= enqueueLifecycleMutation(releaseOwnedProfile).catch((error: unknown) => {
-        releasePromise = undefined;
-        throw error;
-      });
-      return releasePromise;
+      return enqueueOrJoin("release", releaseOwnedProfile);
 
       async function releaseOwnedProfile(): Promise<void> {
         return context.withRegistryLock(async () => {
