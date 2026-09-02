@@ -8,7 +8,10 @@ import {
   maskUnifiedSettingsSummary,
   writeUnifiedSettings,
 } from "../../src/config/unified-settings.js";
-import { UNIFIED_SETTINGS_ANNOTATIONS } from "../../src/config/unified-settings-definitions.js";
+import {
+  UNIFIED_SETTINGS_ANNOTATIONS,
+  UNIFIED_SETTINGS_DEFINITIONS,
+} from "../../src/config/unified-settings-definitions.js";
 
 async function workspace(): Promise<string> {
   return mkdtemp(join(tmpdir(), "unified-settings-"));
@@ -61,6 +64,97 @@ describe("unified settings schema v2", () => {
     expect(rewritten.runtime.caseLimit.annotation).toBe(
       UNIFIED_SETTINGS_ANNOTATIONS.runtime.caseLimit,
     );
+  });
+
+  it("upgrades an existing v1 document while preserving unrelated settings", async () => {
+    const root = await workspace();
+    const path = join(root, "settings.local.json");
+    await writeFile(path, JSON.stringify({
+      schemaVersion: 1,
+      runtime: {
+        concurrentBrowsers: { value: 4, annotation: "old" },
+        caseLimit: { value: 9, annotation: "old" },
+        attemptIntervalSeconds: { value: 27, annotation: "old" },
+      },
+      network: {
+        mode: { value: "smart-proxy", annotation: "old" },
+        proxyType: { value: "socks5", annotation: "old" },
+        routeCooldownSeconds: { value: 840, annotation: "old" },
+      },
+      profiles: {
+        enabled: { value: false, annotation: "old" },
+        maxProfiles: { value: 12, annotation: "old" },
+      },
+      autoVerification: {
+        username: { value: "v1-user", annotation: "old" },
+        apiKey: { value: "v1-key", annotation: "old" },
+      },
+      discordWebhook: {
+        value: "https://discord.com/api/webhooks/123/v1-token",
+        annotation: "old",
+      },
+      debug: { value: true, annotation: "old" },
+    }));
+
+    await expect(loadUnifiedSettings(root)).resolves.toMatchObject({
+      schemaVersion: 2,
+      runtime: {
+        concurrentBrowsers: 4,
+        caseLimit: 9,
+        attemptIntervalSeconds: 27,
+      },
+      network: { mode: "smart-proxy", routeCooldownSeconds: 840 },
+      profiles: { maxProfiles: 12, protectedIds: ["k1578wth"] },
+      autoVerification: { username: "v1-user", apiKey: "v1-key" },
+      discordWebhook: "https://discord.com/api/webhooks/123/v1-token",
+      debug: true,
+    });
+
+    const migrated = JSON.parse(await readFile(path, "utf8"));
+    expect(migrated.schemaVersion).toBe(2);
+    expect(migrated.network).not.toHaveProperty("proxyType");
+    expect(migrated.profiles).not.toHaveProperty("enabled");
+    expect(migrated.profiles.protectedIds.value).toEqual(["k1578wth"]);
+    expect(migrated.runtime.concurrentBrowsers.value).toBe(4);
+    expect(migrated.network.routeCooldownSeconds.value).toBe(840);
+    expect(migrated.autoVerification.apiKey.value).toBe("v1-key");
+    expect(migrated.discordWebhook.value).toBe("https://discord.com/api/webhooks/123/v1-token");
+    expect(migrated.debug.value).toBe(true);
+  });
+
+  it("caps an old profile limit to the v2 maximum during migration", async () => {
+    const root = await workspace();
+    await writeFile(join(root, "settings.local.json"), JSON.stringify({
+      schemaVersion: 1,
+      runtime: {
+        concurrentBrowsers: { value: 1, annotation: "old" },
+        caseLimit: { value: null, annotation: "old" },
+        attemptIntervalSeconds: { value: 15, annotation: "old" },
+      },
+      network: {
+        mode: { value: "direct-only", annotation: "old" },
+        proxyType: { value: "http", annotation: "old" },
+        routeCooldownSeconds: { value: 300, annotation: "old" },
+      },
+      profiles: {
+        enabled: { value: true, annotation: "old" },
+        maxProfiles: { value: 25, annotation: "old" },
+      },
+      autoVerification: {
+        username: { value: "", annotation: "old" },
+        apiKey: { value: "", annotation: "old" },
+      },
+      discordWebhook: { value: "", annotation: "old" },
+      debug: { value: false, annotation: "old" },
+    }));
+
+    await expect(loadUnifiedSettings(root)).resolves.toMatchObject({
+      profiles: { maxProfiles: 15, protectedIds: ["k1578wth"] },
+    });
+  });
+
+  it("keeps protected IDs out of the editable field catalog", () => {
+    expect(UNIFIED_SETTINGS_DEFINITIONS.some(({ path }) => path === "profiles.protectedIds")).toBe(false);
   });
 
   it.each([

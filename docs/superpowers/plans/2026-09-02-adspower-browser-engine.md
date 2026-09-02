@@ -79,9 +79,12 @@
 
 **Files:**
 - Replace: `src/browser/persistence/persistent-profile-registry.ts`
-- Replace or delete as obsolete: `src/browser/persistence/persistent-profile-key.ts`
 - Replace: `src/browser/persistence/persistent-profile-registry-codec.ts`
-- Delete obsolete filesystem-only modules under `src/browser/persistence/`
+- Replace or delete as obsolete: `src/browser/persistence/persistent-profile-key.ts`
+- Delete obsolete: `src/browser/persistence/persistent-profile-assignment-witness.ts`
+- Delete obsolete: `src/browser/persistence/persistent-profile-filesystem.ts`
+- Delete obsolete: `src/browser/persistence/persistent-profile-registry-storage.ts`
+- Delete obsolete: `src/browser/persistence/persistent-profile-slot-reconciliation.ts`
 - Modify: `src/browser/persistence/index.ts`
 - Test: `tests/browser/persistence/persistent-profile-registry.test.ts`
 
@@ -103,6 +106,12 @@
 - Modify: `src/app/live-browser.ts`
 - Modify: `src/runtime/run-browser-context.ts`
 - Modify: `src/observability/live-har-capture.ts`
+- Replace or delete obsolete: `src/browser/profile/persistent-live-context.ts`
+- Replace or delete obsolete: `src/browser/profile/browser-profile.ts`
+- Replace or delete obsolete: `src/browser/profile/stable-live-profile.ts`
+- Delete obsolete: `src/browser/profile/stealth-chromium.ts`
+- Delete obsolete: `src/browser/profile/interactive-chromium.ts`
+- Delete obsolete: `src/browser/profile/native-live-context.ts`
 - Modify: `scripts/execute-cancellation.ts`
 - Modify: `src/browser/public-entry.ts`
 - Modify: `src/scout/province-scout.ts`

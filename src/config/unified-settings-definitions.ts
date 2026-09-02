@@ -40,7 +40,7 @@ export const UNIFIED_SETTINGS_DEFAULTS = Object.freeze({
   debug: false,
 });
 
-export type UnifiedSettingsFieldKind = "integer" | "nullable-integer" | "enum" | "boolean" | "string" | "string-list" | "secret";
+export type UnifiedSettingsFieldKind = "integer" | "nullable-integer" | "enum" | "boolean" | "string" | "secret";
 
 export interface UnifiedSettingsFieldDefinition {
   readonly path: string;
@@ -62,7 +62,6 @@ export const UNIFIED_SETTINGS_DEFINITIONS: readonly UnifiedSettingsFieldDefiniti
   { path: "network.mode", category: "网络", label: "路线模式", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.mode, kind: "enum", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.mode, choices: UNIFIED_SETTINGS_CONSTRAINTS.networkModes },
   { path: "network.routeCooldownSeconds", category: "网络", label: "路线冷却（秒）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.routeCooldownSeconds, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.routeCooldownSeconds, ...UNIFIED_SETTINGS_CONSTRAINTS.routeCooldownSeconds },
   { path: "profiles.maxProfiles", category: "Profile", label: "Profile 保留上限", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.maxProfiles, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.maxProfiles, ...UNIFIED_SETTINGS_CONSTRAINTS.maxProfiles },
-  { path: "profiles.protectedIds", category: "Profile", label: "受保护 Profile ID", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.protectedIds, kind: "string-list", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.protectedIds },
   { path: "autoVerification.username", category: "AutoVerification", label: "用户名", annotation: UNIFIED_SETTINGS_ANNOTATIONS.autoVerification.username, kind: "string", defaultValue: UNIFIED_SETTINGS_DEFAULTS.autoVerification.username },
   { path: "autoVerification.apiKey", category: "AutoVerification", label: "API Key", annotation: UNIFIED_SETTINGS_ANNOTATIONS.autoVerification.apiKey, kind: "secret", defaultValue: UNIFIED_SETTINGS_DEFAULTS.autoVerification.apiKey },
   { path: "discordWebhook", category: "Discord", label: "Webhook", annotation: UNIFIED_SETTINGS_ANNOTATIONS.discordWebhook, kind: "secret", defaultValue: UNIFIED_SETTINGS_DEFAULTS.discordWebhook },

@@ -157,6 +157,7 @@ export function maskUnifiedSettingsSummary(settings: UnifiedSettingsSnapshot): R
 
 function parseDocument(value: unknown): UnifiedSettingsSnapshot {
   const root = objectAt(value, "settings", ["schemaVersion", "runtime", "network", "profiles", "autoVerification", "discordWebhook", "debug"]);
+  if (root.schemaVersion === 1) return migrateV1Document(root);
   if (root.schemaVersion !== 2) invalid("schemaVersion");
   const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
   const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
@@ -180,6 +181,42 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
     autoVerification: { username: leaf(verification.username, "autoVerification.username"), apiKey: leaf(verification.apiKey, "autoVerification.apiKey") },
     discordWebhook: leaf(root.discordWebhook, "discordWebhook"), debug: leaf(root.debug, "debug"),
   });
+}
+
+function migrateV1Document(root: Record<string, unknown>): UnifiedSettingsSnapshot {
+  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
+  const network = objectAt(root.network, "network", ["mode", "proxyType", "routeCooldownSeconds"]);
+  const profiles = objectAt(root.profiles, "profiles", ["enabled", "maxProfiles"]);
+  const verification = objectAt(root.autoVerification, "autoVerification", ["username", "apiKey"]);
+  return validateSnapshot({
+    schemaVersion: 2,
+    runtime: {
+      concurrentBrowsers: leaf(runtime.concurrentBrowsers, "runtime.concurrentBrowsers"),
+      caseLimit: leaf(runtime.caseLimit, "runtime.caseLimit"),
+      attemptIntervalSeconds: leaf(runtime.attemptIntervalSeconds, "runtime.attemptIntervalSeconds"),
+    },
+    network: {
+      mode: leaf(network.mode, "network.mode"),
+      routeCooldownSeconds: leaf(network.routeCooldownSeconds, "network.routeCooldownSeconds"),
+    },
+    profiles: {
+      maxProfiles: migratedMaxProfiles(leaf(profiles.maxProfiles, "profiles.maxProfiles")),
+      protectedIds: D.profiles.protectedIds,
+    },
+    autoVerification: {
+      username: leaf(verification.username, "autoVerification.username"),
+      apiKey: leaf(verification.apiKey, "autoVerification.apiKey"),
+    },
+    discordWebhook: leaf(root.discordWebhook, "discordWebhook"),
+    debug: leaf(root.debug, "debug"),
+  });
+}
+
+function migratedMaxProfiles(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < C.maxProfiles.minimum) {
+    invalid("profiles.maxProfiles");
+  }
+  return Math.min(value, C.maxProfiles.maximum);
 }
 
 function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {

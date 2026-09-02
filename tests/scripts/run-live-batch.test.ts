@@ -92,6 +92,7 @@ describe("live batch active identity wiring", () => {
       threads: 4,
       routeCooldownSeconds: 420,
       cycleDelaySeconds: 15,
+      protectedIds: ["k1578wth"],
       persistentProfiles: true,
       maxPersistentProfiles: 15,
       onExitIpChange: "switch-profile",
@@ -104,7 +105,7 @@ describe("live batch active identity wiring", () => {
       schemaVersion: 2,
       runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
       network: { mode: "proxy-only", routeCooldownSeconds: 300 },
-      profiles: { maxProfiles: 15, protectedIds: ["k1578wth", "custom-profile"] },
+      profiles: { maxProfiles: 15, protectedIds: ["k1578wth", "custom-profile", "worker-owned_3"] },
       autoVerification: { username: "", apiKey: "" },
       discordWebhook: "",
       debug: false,
@@ -114,6 +115,7 @@ describe("live batch active identity wiring", () => {
       networkMode: "PROXY_ONLY",
       persistentProfiles: true,
       maxPersistentProfiles: 15,
+      protectedIds: ["k1578wth", "custom-profile", "worker-owned_3"],
     });
     expect(settings).not.toHaveProperty("proxyType");
   });

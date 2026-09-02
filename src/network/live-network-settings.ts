@@ -10,6 +10,8 @@ export interface LiveNetworkSettings {
   readonly threads: number;
   readonly routeCooldownSeconds: number;
   readonly cycleDelaySeconds: number;
+  /** Protection IDs supplied by the v2 unified-settings adapter. */
+  readonly protectedIds?: readonly string[];
   /** Transitional fields consumed by the pre-AdsPower browser API. */
   readonly persistentProfiles: boolean;
   readonly maxPersistentProfiles: number;
