@@ -105,7 +105,9 @@
 **Files:**
 - Create: `src/browser/adspower/adspower-live-context.ts`
 - Modify: `src/app/live-browser.ts`
+- Modify: `src/app/applicant-attempt.ts`
 - Modify: `src/runtime/run-browser-context.ts`
+- Modify: `src/runtime/index.ts`
 - Modify: `src/observability/live-har-capture.ts`
 - Replace or delete obsolete: `src/browser/profile/persistent-live-context.ts`
 - Replace or delete obsolete: `src/browser/profile/browser-profile.ts`
@@ -122,10 +124,13 @@
 - Modify: `src/browser/index.ts`
 - Test: `tests/app/live-browser.test.ts`
 - Test: `tests/browser/adspower/adspower-live-context.test.ts`
+- Test: `tests/adapters/run-browser-context.test.ts`
 - Test: `tests/browser/persistent-live-context.test.ts` (replace with AdsPower coverage or delete when fully superseded)
 - Test: `tests/observability/live-har-capture.test.ts`
 - Test: `tests/scout/province-scout.test.ts`
 - Test: `tests/receipt/verified-pdf-exporter.test.ts`
+- Test: `tests/applicant-attempt.test.ts`
+- Test: `tests/extraction/dom-extractors.test.ts`
 - Test: relevant cancellation tests
 
 **Interfaces:**
@@ -134,10 +139,11 @@
 
 - [ ] Write failing tests proving no local launch occurs and verifying update/start/CDP/bind and stop/release ordering.
 - [ ] Verify failures against the current Chromium runtime.
-- [ ] Implement the AdsPower-only runtime and remove ephemeral/persistent local Chromium branches.
+- [ ] Implement the AdsPower-only runtime: start through the lease, attach to the single AdsPower default context, close inherited pages, create/maximize one blank page, bind the existing run wrapper, and remove ephemeral/persistent local Chromium branches. Persistent cookies/storage are expected and must not be rejected as a non-fresh context.
 - [ ] Route cancellation, production scouting, and verified PDF rendering through the AdsPower runtime without changing their domain behavior.
+- [ ] Render PDFs on a temporary page owned by the current worker's AdsPower context with external requests blocked; make scouting reuse its guarded page instead of creating fresh browser contexts.
 - [ ] Add failure tests for aborted open, CDP failure, ambiguous stop, and retained ownership; implement cleanup without releasing an uncertain active profile.
-- [ ] Adapt debug diagnostics honestly for an already-created CDP context, run focused tests/typecheck, and commit Task 4 files.
+- [ ] Remove context-created HAR configuration and report its unavailability honestly while retaining screenshots, timeline, classification, request guard, and sanitized failure diagnostics. Run focused tests/typecheck and commit Task 4 files.
 
 ### Task 5: Concurrent retention, reporting, and batch integration
 
