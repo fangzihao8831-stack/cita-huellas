@@ -14,10 +14,12 @@ import {
   type RegistryData,
 } from "./persistent-profile-registry-codec.js";
 
-export const REGISTRY_FILENAME = "registry.v1.json";
+/** Versioned metadata only; the old v1 physical registry is never consumed. */
+export const REGISTRY_FILENAME = "registry.v2.json";
 
 const REGISTRY_MAX_BYTES = 1_048_576;
 const RECOVERY_SCAN_BUDGET = 128;
+const REGISTRY_ARTIFACT = /^registry\.v2\.[0-9a-f-]{36}\.(?:tmp|backup)$/;
 
 export interface RegistryStorageStore {
   readonly root: string;
@@ -26,7 +28,7 @@ export interface RegistryStorageStore {
 
 export interface LoadedRegistry {
   readonly registry: RegistryData;
-  /** A candidate is only in memory and must be committed after reset downgrade. */
+  /** A candidate is in memory and must be committed before use. */
   readonly recoveryPending: boolean;
 }
 
@@ -39,23 +41,14 @@ interface ParsedRegistryCandidate extends RecoveryCandidate {
   readonly registry: RegistryData;
 }
 
-interface CandidateDiscovery {
-  readonly entries: readonly RecoveryCandidate[];
-  readonly sawRegistryArtifact: boolean;
-}
-
 export async function loadRegistry(
   store: RegistryStorageStore,
   installationSecret: Uint8Array,
   assertSafeForMutation: () => Promise<void>,
 ): Promise<LoadedRegistry> {
-  const candidates = await discoverCandidates(
-    store.root,
-    /^registry\.v1\.[0-9a-f-]{36}\.(?:tmp|backup)$/,
-    "registry.v1.",
-  );
+  const candidates = await discoverCandidates(store.root);
   const validCandidates = await parseValidRegistryCandidates(
-    candidates.entries,
+    candidates,
     installationSecret,
   );
   if (await pathExists(store.registryPath)) {
@@ -92,9 +85,8 @@ export async function loadRegistry(
   }
   const recovered = selectUniqueNewestRegistry(validCandidates);
   if (recovered) return { registry: recovered.registry, recoveryPending: true };
-  if (candidates.sawRegistryArtifact) {
-    throw new Error("PERSISTENT_PROFILE_REGISTRY_INVALID");
-  }
+  // `registry.v1.json` and its old artifacts are intentionally ignored. They
+  // may describe local browser directories and are not a migration source.
   return {
     registry: createSignedRegistry(0, `tx-${"0".repeat(64)}`, [], installationSecret),
     recoveryPending: false,
@@ -113,17 +105,18 @@ export async function writeRegistry(
     `tx-${randomBytes(32).toString("hex")}`,
     registry.profiles,
     installationSecret,
+    registry.unknownRemoteProfileIds,
   );
   const serialized = Buffer.from(`${JSON.stringify(next, null, 2)}\n`, "utf8");
   if (serialized.byteLength > REGISTRY_MAX_BYTES) {
     throw new Error("PERSISTENT_PROFILE_REGISTRY_TOO_LARGE");
   }
-  const temporaryPath = join(store.root, `registry.v1.${randomUUID()}.tmp`);
+  const temporaryPath = join(store.root, `registry.v2.${randomUUID()}.tmp`);
   await writeExclusiveFile(store, temporaryPath, serialized, assertSafeForMutation);
   let backupPath: string | undefined;
   try {
     if (await pathExists(store.registryPath)) {
-      backupPath = join(store.root, `registry.v1.${randomUUID()}.backup`);
+      backupPath = join(store.root, `registry.v2.${randomUUID()}.backup`);
       await assertSafeForMutation();
       await rename(store.registryPath, backupPath);
     }
@@ -132,20 +125,29 @@ export async function writeRegistry(
     await syncDirectory(store.root);
     registry.generation = next.generation;
     registry.transactionId = next.transactionId;
-    registry.profiles = next.profiles;
+    // Preserve object identity for the in-flight lease manager. The registry
+    // mutates records around remote calls, so replacing the array with the
+    // codec's sanitized copies would leave those closures holding stale
+    // `creating`/`starting` records.
+    const existingByLogicalId = new Map(registry.profiles.map((record) =>
+      [record.logicalProfileId, record] as const));
+    const currentProfiles = next.profiles.map((sanitized) => {
+      const current = existingByLogicalId.get(sanitized.logicalProfileId);
+      if (current === undefined) return sanitized;
+      Object.assign(current, sanitized);
+      return current;
+    });
+    registry.profiles.splice(0, registry.profiles.length, ...currentProfiles);
+    registry.unknownRemoteProfileIds = next.unknownRemoteProfileIds;
     registry.mac = next.mac;
     if (backupPath) {
       await assertSafeForMutation();
       await unlink(backupPath);
     }
-    const remaining = await discoverCandidates(
-      store.root,
-      /^registry\.v1\.[0-9a-f-]{36}\.(?:tmp|backup)$/,
-      "registry.v1.",
-    );
+    const remaining = await discoverCandidates(store.root);
     await cleanupCommittedRegistryCandidates(
       store,
-      await parseValidRegistryCandidates(remaining.entries, installationSecret),
+      await parseValidRegistryCandidates(remaining, installationSecret),
       registry.generation,
       assertSafeForMutation,
     );
@@ -175,7 +177,7 @@ async function parseValidRegistryCandidates(
         registry: await parseRegistryFile(candidate.path, installationSecret),
       });
     } catch {
-      // Invalid or unauthenticated metadata never participates in recovery.
+      // Invalid/unauthenticated metadata never participates in recovery.
     }
   }
   return parsed;
@@ -191,9 +193,7 @@ function selectUniqueNewestRegistry(
     candidate.registry.generation === newestGeneration);
   const identities = new Set(newest.map((candidate) =>
     `${candidate.registry.transactionId}\0${candidate.registry.mac}`));
-  if (identities.size !== 1) {
-    throw new Error("PERSISTENT_PROFILE_REGISTRY_AMBIGUOUS");
-  }
+  if (identities.size !== 1) throw new Error("PERSISTENT_PROFILE_REGISTRY_AMBIGUOUS");
   return newest.sort((left, right) =>
     right.modifiedAt - left.modifiedAt || right.path.localeCompare(left.path))[0]!;
 }
@@ -205,7 +205,7 @@ async function parseRegistryFile(
   let value: unknown;
   try {
     const file = await readBoundedRegularFile(path, REGISTRY_MAX_BYTES);
-    value = JSON.parse(file.bytes.toString("utf8"));
+    value = JSON.parse(file.bytes.toString("utf8")) as unknown;
   } catch (error) {
     if (error instanceof Error && error.message === "FILE_BUDGET_EXCEEDED") {
       throw new Error("PERSISTENT_PROFILE_REGISTRY_TOO_LARGE");
@@ -224,51 +224,25 @@ async function cleanupCommittedRegistryCandidates(
   for (const candidate of candidates) {
     if (candidate.registry.generation > committedGeneration ||
       !isDirectChild(store.root, candidate.path) ||
-      !/^registry\.v1\.[0-9a-f-]{36}\.(?:tmp|backup)$/.test(
-        candidate.path.slice(store.root.length + 1),
-      )) {
-      continue;
-    }
-    await unlinkRegistryMetadata(store, candidate.path, assertSafeForMutation);
+      !REGISTRY_ARTIFACT.test(candidate.path.slice(store.root.length + 1))) continue;
+    const info = await lstat(candidate.path, { bigint: true });
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error("UNSAFE_PROFILE_PATH");
+    await assertSafeForMutation();
+    await unlink(candidate.path);
   }
 }
 
-async function unlinkRegistryMetadata(
-  store: RegistryStorageStore,
-  path: string,
-  assertSafeForMutation: () => Promise<void>,
-): Promise<void> {
-  const filename = path.slice(store.root.length + 1);
-  if (!isDirectChild(store.root, path) ||
-    !/^registry\.v1\.[0-9a-f-]{36}\.(?:tmp|backup)$/.test(filename)) {
-    throw new Error("UNSAFE_PROFILE_PATH");
-  }
-  const info = await lstat(path, { bigint: true });
-  if (!info.isFile() || info.isSymbolicLink()) throw new Error("UNSAFE_PROFILE_PATH");
-  await assertSafeForMutation();
-  await unlink(path);
-}
-
-async function discoverCandidates(
-  root: string,
-  acceptedName: RegExp,
-  artifactPrefix?: string,
-): Promise<CandidateDiscovery> {
+async function discoverCandidates(root: string): Promise<RecoveryCandidate[]> {
   const directory = await opendir(root);
   const candidates: RecoveryCandidate[] = [];
   let visitedEntries = 0;
-  let sawRegistryArtifact = false;
   try {
     for await (const entry of directory) {
       visitedEntries += 1;
       if (visitedEntries > RECOVERY_SCAN_BUDGET) {
         throw new Error("PERSISTENT_PROFILE_RECOVERY_BUDGET_EXCEEDED");
       }
-      if (artifactPrefix && entry.name.startsWith(artifactPrefix) &&
-        entry.name !== REGISTRY_FILENAME) {
-        sawRegistryArtifact = true;
-      }
-      if (!acceptedName.test(entry.name)) continue;
+      if (!REGISTRY_ARTIFACT.test(entry.name)) continue;
       const path = join(root, entry.name);
       const info = await lstat(path);
       if (!info.isFile() || info.isSymbolicLink()) continue;
@@ -277,9 +251,9 @@ async function discoverCandidates(
   } finally {
     await directory.close().catch(() => undefined);
   }
-  candidates.sort((left, right) => right.modifiedAt - left.modifiedAt ||
-    right.path.localeCompare(left.path));
-  return { entries: candidates, sawRegistryArtifact };
+  candidates.sort((left, right) =>
+    right.modifiedAt - left.modifiedAt || right.path.localeCompare(left.path));
+  return candidates;
 }
 
 async function writeExclusiveFile(

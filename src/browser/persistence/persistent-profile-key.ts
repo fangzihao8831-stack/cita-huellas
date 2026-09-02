@@ -9,6 +9,9 @@ export interface PersistentProfileKeyInput {
 }
 
 export interface PersistentProfileKey {
+  /** Stable logical identity derived only from the verified public exit IP. */
+  readonly logicalProfileId: string;
+  /** Transitional alias retained for callers that have not renamed the field. */
   readonly profileId: string;
   readonly exitIpHash: string;
   readonly canonicalExitAddress: string;
@@ -28,8 +31,10 @@ export function createPersistentProfileKey(
     PROFILE_KEY_VERSION,
     canonicalExitAddress,
   ).slice("sha256:".length);
+  const logicalProfileId = `profile-${profileDigest}`;
   return Object.freeze({
-    profileId: `profile-${profileDigest}`,
+    logicalProfileId,
+    profileId: logicalProfileId,
     exitIpHash,
     canonicalExitAddress,
   });

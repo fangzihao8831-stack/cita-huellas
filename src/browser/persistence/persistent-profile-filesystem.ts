@@ -2,6 +2,7 @@ import { constants as fsConstants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 
+/** Generic bounded metadata-file helpers. No browser/profile directory lives here. */
 export interface BoundedFile {
   readonly bytes: Buffer;
   readonly mode: number;
@@ -14,9 +15,6 @@ export async function readBoundedRegularFile(
   await assertNoLinkedAncestors(dirname(path));
   const before = await lstat(path, { bigint: true });
   if (!before.isFile() || before.isSymbolicLink()) throw new Error("FILE_NOT_REGULAR");
-  if (process.platform === "win32" && before.ino === 0n) {
-    throw new Error("PERSISTENT_PROFILE_NO_SAFE_NOFOLLOW");
-  }
   const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
   const handle = await open(path, fsConstants.O_RDONLY | noFollow);
   try {
@@ -52,9 +50,7 @@ export async function assertNoLinkedAncestors(path: string): Promise<void> {
   while (true) {
     try {
       const info = await lstat(current);
-      if (info.isSymbolicLink() || !info.isDirectory()) {
-        throw new Error("UNSAFE_PROFILE_ROOT");
-      }
+      if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("UNSAFE_PROFILE_ROOT");
     } catch (error) {
       if (!isErrorCode(error, "ENOENT")) throw error;
     }
