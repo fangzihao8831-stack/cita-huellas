@@ -33,6 +33,19 @@ export type BatchAttemptOutcome =
 
 export interface BatchAttemptResult {
   readonly outcome: BatchAttemptOutcome;
+  /** A confirmed outside-window appointment leaves this applicant enabled. */
+  readonly continueAfterConfirmation?: boolean;
+  /** Preference facts recomputed from the authoritative confirmation. */
+  readonly authoritativePreference?: {
+    readonly date: string;
+    readonly time: string;
+    readonly preferenceTier: string;
+    readonly idealDate: boolean;
+    readonly idealTime: boolean;
+  };
+  readonly authoritativePreferenceTier?: string;
+  readonly authoritativeIdealDate?: boolean;
+  readonly authoritativeIdealTime?: boolean;
   readonly nextEligibleAt?: number;
   /** Stop this applicant without retrying when its identity cannot rotate safely. */
   readonly haltApplicant?: boolean;
@@ -56,6 +69,11 @@ export interface LiveBatchEvent {
   readonly applicantId?: string;
   readonly routeId?: string;
   readonly outcome?: BatchAttemptOutcome;
+  readonly continueAfterConfirmation?: boolean;
+  readonly authoritativePreference?: BatchAttemptResult["authoritativePreference"];
+  readonly authoritativePreferenceTier?: string;
+  readonly authoritativeIdealDate?: boolean;
+  readonly authoritativeIdealTime?: boolean;
   readonly shadowBanEvidence?: BatchAttemptResult["shadowBanEvidence"];
   readonly shadowBanRotationFailed?: boolean;
 }
@@ -275,6 +293,21 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         applicantId: state.applicant.id,
         routeId: routeLease.route.id,
         outcome: result.outcome,
+        ...(result.continueAfterConfirmation === undefined
+          ? {}
+          : { continueAfterConfirmation: result.continueAfterConfirmation }),
+        ...(result.authoritativePreference === undefined
+          ? {}
+          : { authoritativePreference: result.authoritativePreference }),
+        ...(result.authoritativePreferenceTier === undefined
+          ? {}
+          : { authoritativePreferenceTier: result.authoritativePreferenceTier }),
+        ...(result.authoritativeIdealDate === undefined
+          ? {}
+          : { authoritativeIdealDate: result.authoritativeIdealDate }),
+        ...(result.authoritativeIdealTime === undefined
+          ? {}
+          : { authoritativeIdealTime: result.authoritativeIdealTime }),
         ...(result.shadowBanEvidence === undefined
           ? {}
           : { shadowBanEvidence: result.shadowBanEvidence }),
@@ -289,11 +322,20 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
           state.paused = true;
         } else if (result.outcome === "CONFIRMED") {
           confirmed.add(state.applicant.id);
-          state.confirmationPending = true;
-          state.leased = false;
+          if (result.continueAfterConfirmation === true) {
+            state.confirmationPending = false;
+            this.#scheduleNextAttempt(state, result);
+          } else {
+            state.confirmationPending = true;
+            state.leased = false;
+          }
         } else if (result.outcome === "EXISTING_APPOINTMENT") {
-          state.leased = false;
-          state.paused = true;
+          if (result.continueAfterConfirmation === true) {
+            this.#scheduleNextAttempt(state, result);
+          } else {
+            state.leased = false;
+            state.paused = true;
+          }
         } else if (result.outcome === "STOPPED_AT_CHECKPOINT") {
           state.leased = false;
         } else {
@@ -312,6 +354,12 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
 
       if (result.outcome === "CONFIRMED") {
         confirmed.add(state.applicant.id);
+        if (result.continueAfterConfirmation === true) {
+          state.confirmationPending = false;
+          this.#scheduleNextAttempt(state, result);
+          await this.#saveCheckpoint(states);
+          continue;
+        }
         state.confirmationPending = true;
         await this.#saveCheckpoint(states);
         await this.#completeDisable(workerId, state, states);
@@ -320,6 +368,12 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
 
       if (result.outcome === "EXISTING_APPOINTMENT") {
         confirmed.add(state.applicant.id);
+        if (result.continueAfterConfirmation === true) {
+          state.confirmationPending = false;
+          this.#scheduleNextAttempt(state, result);
+          await this.#saveCheckpoint(states);
+          continue;
+        }
         state.confirmationPending = true;
         await this.#saveCheckpoint(states);
         await this.#completeDisable(workerId, state, states);

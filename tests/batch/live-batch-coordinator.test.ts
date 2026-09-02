@@ -284,6 +284,53 @@ describe("LiveBatchCoordinator", () => {
     });
   });
 
+  it("skips the generic confirmed-disable path only for explicit continuation", async () => {
+    const controller = new AbortController();
+    const disableApplicant = vi.fn(async () => undefined);
+    let attempts = 0;
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool: pool(1),
+      runAttempt: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            outcome: "CONFIRMED" as const,
+            continueAfterConfirmation: true,
+          };
+        }
+        controller.abort();
+        return { outcome: "STOPPED_AT_CHECKPOINT" as const };
+      },
+      disableApplicant,
+      idlePollMs: 1,
+    }).run([{ id: "A" }], controller.signal);
+
+    expect(disableApplicant).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      confirmedApplicantIds: ["A"],
+      remainingApplicantIds: ["A"],
+    });
+  });
+
+  it("keeps the legacy confirmed-disable path when continuation is explicitly false", async () => {
+    const disableApplicant = vi.fn(async () => undefined);
+    const result = await new LiveBatchCoordinator({
+      threads: 1,
+      cycleDelayMs: 0,
+      routePool: pool(1),
+      runAttempt: async () => ({
+        outcome: "CONFIRMED" as const,
+        continueAfterConfirmation: false,
+      }),
+      disableApplicant,
+    }).run([{ id: "A" }]);
+
+    expect(disableApplicant).toHaveBeenCalledOnce();
+    expect(result.remainingApplicantIds).toEqual([]);
+  });
+
 
   it("disables only the confirmed applicant and continues the remaining queue", async () => {
     const disabled: string[] = [];

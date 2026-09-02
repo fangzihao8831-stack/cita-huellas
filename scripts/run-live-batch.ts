@@ -4,7 +4,9 @@ import { fileURLToPath } from "node:url";
 
 import { parseRunUntilCheckpoint, type RunUntilCheckpoint } from "../src/adapters/run-until-policy.js";
 import {
+  classifyConfirmationContinuation,
   runApplicantAttempt,
+  type ConfirmationContinuationDecision,
   type ApplicantAttemptRouting,
   type RunApplicantAttemptOptions,
 } from "../src/app/applicant-attempt.js";
@@ -34,10 +36,14 @@ import { LiveNetworkRoutePool } from "../src/network/live-network-route-pool.js"
 import type { LiveNetworkSettings } from "../src/network/live-network-settings.js";
 import type { LiveNetworkRouteLease } from "../src/network/live-network-route-pool.js";
 import { ApplicantStatusStore } from "../src/security/applicant-status-store.js";
-import { ConfirmationSource } from "../src/domain/index.js";
+import { ConfirmationSource, appointmentDateIsIdeal } from "../src/domain/index.js";
+import type { AppointmentWindow } from "../src/domain/index.js";
 import {
   AppointmentStatusStore,
+  appointmentByLocator,
   createAppointmentStatusRecord,
+  latestAppointment,
+  normalizeAppointmentStatusRecord,
   withAppointmentConfirmation,
   withAppointmentResultUnknown,
   withAttemptOutcome,
@@ -246,31 +252,68 @@ export async function buildRestartSafeBatchWork(
       applicant.id,
       applicantFingerprint,
     );
-    if (appointmentStatus?.appointment.state === "CONFIRMED") {
-      const stored = appointmentStatus.appointment.confirmation!;
-      if (appointmentStatus.pdf.status === "SAVED" && !applicant.enabled) continue;
-      work.push({
-        id: applicant.id,
+    const history = appointmentStatus?.appointments ?? [];
+    if (appointmentStatus !== null && history.length > 0) {
+      // PDF recovery always runs before another CREATE_NEW attempt. Select the
+      // oldest incomplete entry so a later appointment cannot hide an earlier
+      // receipt that still needs persistence.
+      const pending = history.find(({ pdf }) => pdf.status !== "SAVED");
+      if (pending !== undefined) {
+        work.push(recoveryWork(
+          applicant,
+          applicantFingerprint,
+          appointmentStatus,
+          pending.confirmation.locator,
+          false,
+        ));
+        continue;
+      }
+
+      // A result-unknown latch still requires the authoritative lookup before
+      // any new submit, even when all previously saved appointments have PDFs.
+      if (appointmentStatus.appointmentState === "RESULT_UNKNOWN") {
+        work.push({
+          id: applicant.id,
+          applicant,
+          applicantFingerprint,
+          appointmentStatus,
+          documentNumber: applicant.documentNumber,
+          routing: { mode: "RECONCILE_UNKNOWN" },
+          confirmationPending: false,
+          targetIndex: appointmentStatus.latestAttempt.province === null
+            ? 0
+            : targetIndexForProvince(applicant, appointmentStatus.latestAttempt.province),
+        });
+        continue;
+      }
+
+      const hasIdealDate = history.some(({ confirmation }) =>
+        appointmentDateIsIdeal(confirmation.date, applicant.appointmentWindow)
+      );
+      if (applicant.enabled && applicant.condition_continuos === true && !hasIdealDate) {
+        work.push({
+          id: applicant.id,
+          applicant,
+          applicantFingerprint,
+          appointmentStatus,
+          documentNumber: applicant.documentNumber,
+          routing: { mode: "CREATE_NEW" },
+          confirmationPending: false,
+          targetIndex: 0,
+        });
+        continue;
+      }
+
+      const latest = latestAppointment(appointmentStatus);
+      if (latest === null) throw new Error("CONFIRMED_APPOINTMENT_HISTORY_MISSING");
+      if (!applicant.enabled) continue;
+      work.push(recoveryWork(
         applicant,
         applicantFingerprint,
         appointmentStatus,
-        documentNumber: stored.documentNumber,
-        routing: {
-          mode: "RECOVER_EXISTING",
-          locator: stored.locator,
-          confirmation: {
-            locator: stored.locator,
-            procedure: stored.procedure,
-            office: stored.office,
-            date: stored.date,
-            time: stored.time,
-            source: ConfirmationSource.RECOVERED_EXISTING,
-            confirmedAt: stored.confirmedAt,
-          },
-        },
-        confirmationPending: appointmentStatus.pdf.status === "SAVED",
-        targetIndex: targetIndexForProvince(applicant, stored.province),
-      });
+        latest.confirmation.locator,
+        true,
+      ));
       continue;
     }
     if (appointmentStatus?.appointment.state === "RESULT_UNKNOWN") {
@@ -301,6 +344,70 @@ export async function buildRestartSafeBatchWork(
     });
   }
   return work;
+}
+
+function recoveryWork(
+  applicant: LocalApplicant,
+  applicantFingerprint: string,
+  appointmentStatus: AppointmentStatusRecord,
+  locator: string,
+  confirmationPending: boolean,
+): RestartSafeBatchWork {
+  const stored = appointmentByLocator(appointmentStatus, locator)?.confirmation;
+  if (stored === null || stored === undefined) {
+    throw new Error("DURABLE_APPOINTMENT_NOT_FOUND");
+  }
+  return {
+    id: applicant.id,
+    applicant,
+    applicantFingerprint,
+    appointmentStatus,
+    documentNumber: stored.documentNumber,
+    routing: recoveredRouting(stored),
+    confirmationPending,
+    targetIndex: targetIndexForProvince(applicant, stored.province),
+  };
+}
+
+function recoveredRouting(stored: {
+  readonly locator: string;
+  readonly procedure: string;
+  readonly office: string;
+  readonly date: string;
+  readonly time: string;
+  readonly confirmedAt: string;
+}): ApplicantAttemptRouting {
+  return {
+    mode: "RECOVER_EXISTING",
+    locator: stored.locator,
+    confirmation: {
+      locator: stored.locator,
+      procedure: stored.procedure,
+      office: stored.office,
+      date: stored.date,
+      time: stored.time,
+      source: ConfirmationSource.RECOVERED_EXISTING,
+      confirmedAt: stored.confirmedAt,
+    },
+  };
+}
+
+function routeAfterUnknownClear(
+  applicant: BatchApplicantRecord,
+): ApplicantAttemptRouting {
+  const status = applicant.durableConfirmation.appointmentStatus;
+  if (status === null) return { mode: "CREATE_NEW" };
+  const pending = status.appointments.find(({ pdf }) => pdf.status !== "SAVED");
+  if (pending !== undefined) return recoveredRouting(pending.confirmation);
+  const ideal = status.appointments.find(({ confirmation }) =>
+    appointmentDateIsIdeal(confirmation.date, applicant.applicant.appointmentWindow)
+  );
+  if (ideal !== undefined) return recoveredRouting(ideal.confirmation);
+  if (applicant.applicant.condition_continuos === true && status.appointments.length > 0) {
+    return { mode: "CREATE_NEW" };
+  }
+  const latest = latestAppointment(status);
+  return latest === null ? { mode: "CREATE_NEW" } : recoveredRouting(latest.confirmation);
 }
 
 export function routeNextAttemptFailClosed(
@@ -552,6 +659,15 @@ async function runOne(
     route: routeLease.route.id,
     authoritativeEmptyMayCreate:
       applicant.activeDocument.current === applicant.applicant.documentNumber,
+    ...(applicant.applicant.condition_continuos === undefined
+      ? {}
+      : { condition_continuos: applicant.applicant.condition_continuos }),
+    ...(applicant.applicant.appointmentWindow === undefined
+      ? {}
+      : { appointmentWindow: applicant.applicant.appointmentWindow }),
+    ...(applicant.routing.mode === "RECOVER_EXISTING"
+      ? { locator: applicant.routing.locator }
+      : {}),
     state: applicant.durableConfirmation,
     statusStore: appointmentStatusStore,
     disableApplicant: () => disableApplicantAfterDurableConfirmation(
@@ -595,14 +711,81 @@ async function runOne(
         ...(runUntil === null ? {} : { runUntil }),
       },
     );
+    let normalizedAttempt = attempt;
+    if (
+      applicant.routing.mode === "RECOVER_EXISTING" &&
+      (attempt.outcome === "CONFIRMED" || attempt.outcome === "EXISTING_APPOINTMENT")
+    ) {
+      if (attempt.outcome === "CONFIRMED") {
+        await clearUnknownAfterRecoveredAppointment(
+          applicant,
+          routeLease.route.id,
+          appointmentStatusStore,
+        );
+      }
+      const classification = classifyConfirmationContinuation(
+        applicant.routing.confirmation,
+        {
+          ...(applicant.applicant.condition_continuos === undefined
+            ? {}
+            : { condition_continuos: applicant.applicant.condition_continuos }),
+          ...(applicant.applicant.appointmentWindow === undefined
+            ? {}
+            : { appointmentWindow: applicant.applicant.appointmentWindow }),
+        },
+      );
+      if ("kind" in classification) {
+        return { outcome: "ACTION_REQUIRED" };
+      }
+      normalizedAttempt = { ...attempt, ...classification };
+    }
+    if (applicant.durableConfirmation.persistenceFailed) {
+      throw new FatalBatchAttemptError("CONFIRMATION_STATUS_PERSIST_FAILED");
+    }
+    if (normalizedAttempt.continueAfterConfirmation === true) {
+      const hasIdealDateInHistory = applicant.durableConfirmation.appointmentStatus?.appointments
+        .some(({ confirmation }) =>
+          appointmentDateIsIdeal(confirmation.date, applicant.applicant.appointmentWindow)
+        ) ?? false;
+      if (hasIdealDateInHistory) {
+        normalizedAttempt = {
+          ...normalizedAttempt,
+          continueAfterConfirmation: false,
+        };
+      }
+    }
+    if (normalizedAttempt.continueAfterConfirmation === true) {
+      const currentAppointment = applicant.durableConfirmation.appointmentStatus === null
+        ? null
+        : applicant.routing.mode === "RECOVER_EXISTING"
+          ? appointmentByLocator(
+              applicant.durableConfirmation.appointmentStatus,
+              applicant.routing.locator,
+            )
+          : latestAppointment(applicant.durableConfirmation.appointmentStatus);
+      if (currentAppointment === null || currentAppointment.pdf.status !== "SAVED") {
+        if (currentAppointment === null) return { outcome: "ACTION_REQUIRED" };
+        const recovery = currentAppointment;
+        const stored = recovery.confirmation;
+        applicant.routing = recoveredRouting(stored);
+        return {
+          ...normalizedAttempt,
+          outcome: "ACTION_REQUIRED",
+        };
+      }
+      applicant.routing = { mode: "CREATE_NEW" };
+    }
     applicant.routing = routeNextAttemptFailClosed(
       applicant.durableConfirmation,
       applicant.routing,
     );
-    if (applicant.durableConfirmation.persistenceFailed) {
-      throw new FatalBatchAttemptError("CONFIRMATION_STATUS_PERSIST_FAILED");
+    if (
+      applicant.routing.mode === "RECONCILE_UNKNOWN" &&
+      applicant.durableConfirmation.appointmentStatus?.appointment.state !== "RESULT_UNKNOWN"
+    ) {
+      applicant.routing = routeAfterUnknownClear(applicant);
     }
-    return attempt;
+    return normalizedAttempt;
   } catch (error) {
     if (error instanceof FatalBatchAttemptError) throw error;
     return { outcome: "OTHER_FAILURE" };
@@ -629,8 +812,13 @@ export function createDurableConfirmationHandlers(input: {
   readonly route?: string;
   /** False when the final submit used a rotated document not present in source input. */
   readonly authoritativeEmptyMayCreate?: boolean;
+  /** Locator whose delivery state is being recovered, when restarting. */
+  readonly locator?: string;
+  readonly condition_continuos?: boolean;
+  readonly appointmentWindow?: AppointmentWindow;
   readonly state: DurableConfirmationRuntimeState;
-  readonly statusStore: Pick<AppointmentStatusStore, "save">;
+  readonly statusStore: Pick<AppointmentStatusStore, "save"> &
+    Partial<Pick<AppointmentStatusStore, "update">>;
   /** Invoked only after the website confirmation record was persisted. */
   readonly disableApplicant?: () => Promise<void>;
   readonly discord?: Pick<
@@ -640,6 +828,8 @@ export function createDurableConfirmationHandlers(input: {
   readonly clock?: () => Date;
 }): DurableConfirmationHandlers {
   const now = () => (input.clock ?? (() => new Date()))().toISOString();
+  let latestDecision: ConfirmationContinuationDecision | undefined;
+  let currentLocator = input.locator;
   const persist = async (record: AppointmentStatusRecord): Promise<void> => {
     try {
       await input.statusStore.save(record);
@@ -649,92 +839,147 @@ export function createDurableConfirmationHandlers(input: {
       throw error;
     }
   };
-  const current = (): AppointmentStatusRecord => {
-    if (input.state.appointmentStatus === null) {
-      throw new Error("CONFIRMATION_STATUS_NOT_INITIALIZED");
+  const updateRecord = async (
+    updater: (record: AppointmentStatusRecord | null) => AppointmentStatusRecord,
+  ): Promise<AppointmentStatusRecord> => {
+    if (input.statusStore.update === undefined) {
+      const updated = updater(input.state.appointmentStatus);
+      await persist(updated);
+      return updated;
     }
-    return input.state.appointmentStatus;
+    try {
+      const updated = await input.statusStore.update(
+        input.applicantId,
+        input.applicantFingerprint,
+        updater,
+      );
+      input.state.appointmentStatus = updated;
+      return updated;
+    } catch (error) {
+      input.state.persistenceFailed = true;
+      throw error;
+    }
   };
-
   return {
     onBeforeFinalSubmit: async () => {
       const updatedAt = now();
-      const base = input.state.appointmentStatus ?? createAppointmentStatusRecord({
-        applicantId: input.applicantId,
-        fingerprint: input.applicantFingerprint,
-        updatedAt,
-      });
-      const attempted = withAttemptOutcome(base, {
-        outcome: "SUBMIT_RESULT_UNKNOWN",
-        reason: input.authoritativeEmptyMayCreate === false
-          ? "ROTATED_DOCUMENT_RECONCILIATION_REQUIRED"
-          : "FINAL_SUBMIT_LATCHED",
-        province: input.province,
-        route: input.route ?? null,
-        updatedAt,
-      });
-      await persist(withAppointmentResultUnknown(attempted, updatedAt));
-    },
-    onAuthoritativeEmpty: async () => {
-      if (current().appointment.state !== "RESULT_UNKNOWN") {
-        throw new Error("AUTHORITATIVE_EMPTY_REQUIRES_RESULT_UNKNOWN");
-      }
-      if (current().latestAttempt.reason === "ROTATED_DOCUMENT_RECONCILIATION_REQUIRED") {
-        throw new Error("ROTATED_DOCUMENT_RECONCILIATION_REQUIRED");
-      }
-      const updatedAt = now();
-      await persist(createAppointmentStatusRecord({
-        applicantId: input.applicantId,
-        fingerprint: input.applicantFingerprint,
-        updatedAt,
-      }));
-    },
-    onWebsiteConfirmed: async (confirmation, documentNumber) => {
-      const confirmed = withAppointmentConfirmation(
-        input.state.appointmentStatus ?? createAppointmentStatusRecord({
+      await updateRecord((currentRecord) => {
+        const base = currentRecord ?? createAppointmentStatusRecord({
           applicantId: input.applicantId,
           fingerprint: input.applicantFingerprint,
-          updatedAt: confirmation.confirmedAt,
-        }),
-        {
-          locator: confirmation.locator,
-          date: confirmation.date,
-          time: confirmation.time,
-          office: confirmation.office,
-          procedure: confirmation.procedure,
+          updatedAt,
+        });
+        const attempted = withAttemptOutcome(base, {
+          outcome: "SUBMIT_RESULT_UNKNOWN",
+          reason: input.authoritativeEmptyMayCreate === false
+            ? "ROTATED_DOCUMENT_RECONCILIATION_REQUIRED"
+            : "FINAL_SUBMIT_LATCHED",
           province: input.province,
-          confirmedAt: confirmation.confirmedAt,
-          documentNumber,
-        },
-      );
-      await persist(confirmed);
-      await input.disableApplicant?.();
-      if (input.discord === undefined) return;
+          route: input.route ?? null,
+          updatedAt,
+        });
+        return withAppointmentResultUnknown(attempted, updatedAt);
+      });
+    },
+    onAuthoritativeEmpty: async () => {
+      const updatedAt = now();
+      await updateRecord((currentRecord) => {
+        if (currentRecord === null || currentRecord.appointment.state !== "RESULT_UNKNOWN") {
+          throw new Error("AUTHORITATIVE_EMPTY_REQUIRES_RESULT_UNKNOWN");
+        }
+        if (currentRecord.latestAttempt.reason === "ROTATED_DOCUMENT_RECONCILIATION_REQUIRED") {
+          throw new Error("ROTATED_DOCUMENT_RECONCILIATION_REQUIRED");
+        }
+        const updated = withAttemptOutcome(currentRecord, {
+          outcome: "AUTHORITATIVE_EMPTY",
+          reason: null,
+          province: input.province,
+          route: input.route ?? null,
+          updatedAt,
+        });
+        return clearAppointmentState(updated, updatedAt);
+      });
+    },
+    onWebsiteConfirmed: async (confirmation, documentNumber) => {
+      const decision = classifyConfirmationContinuation(confirmation, {
+        ...(input.condition_continuos === undefined
+          ? {}
+          : { condition_continuos: input.condition_continuos }),
+        ...(input.appointmentWindow === undefined
+          ? {}
+          : { appointmentWindow: input.appointmentWindow }),
+      });
+      if ("kind" in decision) {
+        throw new Error(decision.reason);
+      }
+      latestDecision = decision;
+      currentLocator = confirmation.locator;
+      await updateRecord((currentRecord) => {
+        const confirmed = withAppointmentConfirmation(
+          currentRecord ?? createAppointmentStatusRecord({
+            applicantId: input.applicantId,
+            fingerprint: input.applicantFingerprint,
+            updatedAt: confirmation.confirmedAt,
+          }),
+          {
+            locator: confirmation.locator,
+            date: confirmation.date,
+            time: confirmation.time,
+            office: confirmation.office,
+            procedure: confirmation.procedure,
+            province: input.province,
+            confirmedAt: confirmation.confirmedAt,
+            documentNumber,
+          },
+        );
+        return confirmed.appointmentState === "RESULT_UNKNOWN"
+          ? clearAppointmentState(confirmed, confirmation.confirmedAt)
+          : confirmed;
+      });
+      if (!decision.continueAfterConfirmation) {
+        await input.disableApplicant?.();
+      }
+      if (input.discord === undefined) return decision;
       try {
         await input.discord.markConfirmed(
           input.applicantId,
-          `网站已明确确认预约（${confirmation.date} ${confirmation.time}）。请勿重新预约；PDF 回执正在处理。`,
+          decision.continueAfterConfirmation
+            ? `网站已明确确认预约（${confirmation.date} ${confirmation.time}）。PDF 回执正在处理，保存完成后将继续寻找理想日期。`
+            : `网站已明确确认预约（${confirmation.date} ${confirmation.time}）。请勿重新预约；PDF 回执正在处理。`,
         );
-        await persist(withDiscordStatus(current(), {
-          status: "SENT",
-          failureReason: null,
-          updatedAt: now(),
-        }));
+        await updateRecord((currentRecord) => withDiscordStatus(
+          currentRecord!,
+          confirmation.locator,
+          {
+            status: "SENT",
+            failureReason: null,
+            updatedAt: now(),
+          },
+        ));
       } catch {
-        await persist(withDiscordStatus(current(), {
-          status: "FAILED",
-          failureReason: "DISCORD_CONFIRMATION_FAILED",
-          updatedAt: now(),
-        }));
+        await updateRecord((currentRecord) => withDiscordStatus(
+          currentRecord!,
+          confirmation.locator,
+          {
+            status: "FAILED",
+            failureReason: "DISCORD_CONFIRMATION_FAILED",
+            updatedAt: now(),
+          },
+        ));
       }
+      return decision;
     },
     onPdfPublished: async (published) => {
-      await persist(withPdfStatus(current(), {
-        status: "SAVED",
-        evidence: published,
-        failureReason: null,
-        updatedAt: now(),
-      }));
+      await updateRecord((currentRecord) => withPdfStatus(
+        currentRecord!,
+        currentLocator ?? latestAppointment(currentRecord!)?.confirmation.locator ?? "",
+        {
+          status: "SAVED",
+          evidence: published,
+          failureReason: null,
+          updatedAt: now(),
+        },
+      ));
       if (input.discord === undefined) return;
       if (!published.uri.startsWith("file:")) throw new Error("DISCORD_PDF_URI_INVALID");
       const filePath = fileURLToPath(published.uri);
@@ -747,18 +992,26 @@ export function createDurableConfirmationHandlers(input: {
     },
     onPostConfirmationFailure: async (failure) => {
       if (failure === "PDF_EXPORT_FAILED") {
-        await persist(withPdfStatus(current(), {
-          status: "FAILED",
-          evidence: null,
-          failureReason: failure,
-          updatedAt: now(),
-        }));
+        await updateRecord((currentRecord) => withPdfStatus(
+          currentRecord!,
+          currentLocator ?? latestAppointment(currentRecord!)?.confirmation.locator ?? "",
+          {
+            status: "FAILED",
+            evidence: null,
+            failureReason: failure,
+            updatedAt: now(),
+          },
+        ));
       } else {
-        await persist(withDiscordStatus(current(), {
-          status: "FAILED",
-          failureReason: failure,
-          updatedAt: now(),
-        }));
+        await updateRecord((currentRecord) => withDiscordStatus(
+          currentRecord!,
+          currentLocator ?? latestAppointment(currentRecord!)?.confirmation.locator ?? "",
+          {
+            status: "FAILED",
+            failureReason: failure,
+            updatedAt: now(),
+          },
+        ));
       }
       const pdfFailure = failure === "PDF_EXPORT_FAILED";
       await input.discord?.majorEvent(
@@ -773,8 +1026,59 @@ export function createDurableConfirmationHandlers(input: {
         },
       ).catch(() => undefined);
     },
-    canDisableApplicant: () => input.state.appointmentStatus?.appointment.state === "CONFIRMED",
+    canDisableApplicant: () =>
+      input.state.appointmentStatus?.appointment.state === "CONFIRMED" &&
+      latestDecision?.continueAfterConfirmation !== true,
   };
+}
+
+function clearAppointmentState(
+  record: AppointmentStatusRecord,
+  updatedAt: string,
+): AppointmentStatusRecord {
+  const {
+    appointmentState: _appointmentState,
+    appointment: _appointment,
+    pdf: _pdf,
+    discord: _discord,
+    ...core
+  } = record;
+  return normalizeAppointmentStatusRecord({
+    ...core,
+    updatedAt,
+  });
+}
+
+async function clearUnknownAfterRecoveredAppointment(
+  applicant: BatchApplicantRecord,
+  route: string,
+  statusStore: AppointmentStatusStore,
+): Promise<void> {
+  if (applicant.durableConfirmation.appointmentStatus?.appointment.state !== "RESULT_UNKNOWN") {
+    return;
+  }
+  const updatedAt = new Date().toISOString();
+  try {
+    const updated = await statusStore.update(
+      applicant.id,
+      applicant.applicantFingerprint,
+      (currentRecord) => {
+        if (currentRecord === null) throw new Error("CONFIRMATION_STATUS_NOT_INITIALIZED");
+        if (currentRecord.appointment.state !== "RESULT_UNKNOWN") return currentRecord;
+        return clearAppointmentState(withAttemptOutcome(currentRecord, {
+          outcome: "RECOVERED_EXISTING",
+          reason: null,
+          province: applicant.targets[applicant.targetIndex]?.province ?? null,
+          route,
+          updatedAt,
+        }), updatedAt);
+      },
+    );
+    applicant.durableConfirmation.appointmentStatus = updated;
+  } catch {
+    applicant.durableConfirmation.persistenceFailed = true;
+    throw new FatalBatchAttemptError("CONFIRMATION_STATUS_PERSIST_FAILED");
+  }
 }
 
 function createDiscordRemoteStatus(

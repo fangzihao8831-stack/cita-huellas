@@ -34,8 +34,13 @@ import {
   PageState,
   RunOutcome,
   appointmentWindowDates,
+  appointmentDateIsIdeal,
+  appointmentPreferenceTier,
+  appointmentTimeIsIdeal,
   createBookingCase,
   recordAppointmentConfirmation,
+  type AppointmentPreferenceTier,
+  type AppointmentWindow,
   type BookingCase,
 } from "../domain/index.js";
 import { resolveProcedureChoice } from "../config/procedure-options.js";
@@ -136,7 +141,7 @@ export interface ApplicantAttemptExecutionInput {
   readonly onWebsiteConfirmed?: (
     confirmation: DurableConfirmation,
     documentNumber: string,
-  ) => Promise<void>;
+  ) => Promise<ConfirmationContinuationDecision | void>;
   readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
   readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
 }
@@ -182,9 +187,82 @@ export interface RunApplicantAttemptOptions {
   readonly onWebsiteConfirmed?: (
     confirmation: DurableConfirmation,
     documentNumber: string,
-  ) => Promise<void>;
+  ) => Promise<ConfirmationContinuationDecision | void>;
   readonly onPostConfirmationFailure?: (failure: "PDF_EXPORT_FAILED" | "BOOKED_DISCORD_FAILED") => Promise<void>;
   readonly onPdfPublished?: (published: PublishedPdfEvidence) => Promise<void>;
+}
+
+export interface AuthoritativePreferenceClassification {
+  readonly date: string;
+  readonly time: string;
+  readonly preferenceTier: AppointmentPreferenceTier;
+  readonly idealDate: boolean;
+  readonly idealTime: boolean;
+}
+
+export interface ConfirmationContinuationDecision {
+  readonly continueAfterConfirmation: boolean;
+  readonly authoritativePreference: AuthoritativePreferenceClassification;
+  /** Flat aliases make the authoritative facts available to batch reporters. */
+  readonly authoritativePreferenceTier: AppointmentPreferenceTier;
+  readonly authoritativeIdealDate: boolean;
+  readonly authoritativeIdealTime: boolean;
+}
+
+export type ConfirmationClassification =
+  | ConfirmationContinuationDecision
+  | {
+      readonly kind: "ACTION_REQUIRED";
+      readonly reason:
+        | "CONFIRMATION_DATE_MISSING"
+        | "CONFIRMATION_DATE_INVALID"
+        | "CONFIRMATION_TIME_MISSING"
+        | "CONFIRMATION_TIME_INVALID";
+    };
+
+/** Classifies a confirmed appointment using only authoritative date/time facts. */
+export function classifyConfirmationContinuation(
+  confirmation: Pick<DurableConfirmation, "date" | "time"> | null | undefined,
+  options: {
+    readonly condition_continuos?: boolean;
+    readonly appointmentWindow?: AppointmentWindow;
+  } = {},
+): ConfirmationClassification {
+  const date = confirmation?.date;
+  if (typeof date !== "string" || date.trim() === "") {
+    return { kind: "ACTION_REQUIRED", reason: "CONFIRMATION_DATE_MISSING" };
+  }
+  const normalizedDate = date.trim();
+  if (!isStrictIsoDate(normalizedDate)) {
+    return { kind: "ACTION_REQUIRED", reason: "CONFIRMATION_DATE_INVALID" };
+  }
+  const time = confirmation?.time;
+  if (typeof time !== "string" || time.trim() === "") {
+    return { kind: "ACTION_REQUIRED", reason: "CONFIRMATION_TIME_MISSING" };
+  }
+  const normalizedTime = time.trim();
+  const preferenceTier = appointmentPreferenceTier(
+    { date: normalizedDate, time: normalizedTime },
+    options.appointmentWindow,
+  );
+  if (preferenceTier === null) {
+    return { kind: "ACTION_REQUIRED", reason: "CONFIRMATION_TIME_INVALID" };
+  }
+  const idealDate = appointmentDateIsIdeal(normalizedDate, options.appointmentWindow);
+  const idealTime = appointmentTimeIsIdeal(normalizedTime, options.appointmentWindow);
+  return {
+    continueAfterConfirmation: options.condition_continuos === true && !idealDate,
+    authoritativePreference: {
+      date: normalizedDate,
+      time: normalizedTime,
+      preferenceTier,
+      idealDate,
+      idealTime,
+    },
+    authoritativePreferenceTier: preferenceTier,
+    authoritativeIdealDate: idealDate,
+    authoritativeIdealTime: idealTime,
+  };
 }
 
 export interface PublishApplicantConfirmationInput {
@@ -412,6 +490,20 @@ async function executeLiveApplicantAttempt(
   let pageChangeObserver: JsonlPageChangeMonitor | null = null;
   let smsSession: BarcelonaSmsSession | null = null;
   let retainBrowserForManualIntervention = false;
+  let confirmationDecision: ConfirmationContinuationDecision | undefined;
+  const onWebsiteConfirmed = input.onWebsiteConfirmed === undefined
+    ? undefined
+    : async (
+        confirmation: DurableConfirmation,
+        documentNumber: string,
+      ): Promise<ConfirmationContinuationDecision | void> => {
+        const decision = await input.onWebsiteConfirmed!(confirmation, documentNumber);
+        const classified = readConfirmationContinuationDecision(decision);
+        if (classified !== null) {
+          confirmationDecision = classified;
+        }
+        return decision;
+      };
   try {
     await latestLiveBrowserRetention.close();
     const smsConfig = input.autoFicationsConfig === undefined
@@ -509,6 +601,24 @@ async function executeLiveApplicantAttempt(
           decision.reason,
         ));
       }
+      const classification = classifyConfirmationContinuation(
+        input.routing.confirmation,
+        {
+          ...(input.bookingCase.condition_continuos === undefined
+            ? {}
+            : { condition_continuos: input.bookingCase.condition_continuos }),
+          ...(input.bookingCase.appointmentWindow === undefined
+            ? {}
+            : { appointmentWindow: input.bookingCase.appointmentWindow }),
+        },
+      );
+      if ("kind" in classification) {
+        return await recordTimelineResult(pageChangeObserver, result(
+          RunOutcome.ACTION_REQUIRED,
+          decision.finalState,
+          classification.reason,
+        ));
+      }
       await publishApplicantConfirmationBestEffort({
         applicant: input.applicant,
         bookingCase: input.bookingCase,
@@ -524,6 +634,7 @@ async function executeLiveApplicantAttempt(
         transitions: 0,
         lastMarker: "stored-confirmation-recovered",
         reason: "STORED_CONFIRMATION_RECOVERED",
+        ...classification,
       });
     }
 
@@ -559,7 +670,7 @@ async function executeLiveApplicantAttempt(
           ));
         }
       } else {
-        if (input.onWebsiteConfirmed === undefined) {
+        if (onWebsiteConfirmed === undefined) {
           return await recordTimelineResult(pageChangeObserver, result(
             RunOutcome.ACTION_REQUIRED,
             decision.finalState,
@@ -569,7 +680,7 @@ async function executeLiveApplicantAttempt(
         const persisted = await persistConfirmationBeforePostProcessing({
           confirmation: decision.confirmation,
           documentNumber: input.bookingCase.documentNumber,
-          onWebsiteConfirmed: input.onWebsiteConfirmed,
+          onWebsiteConfirmed,
           ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
           postProcess: () => publishApplicantConfirmationBestEffort({
             applicant: input.applicant,
@@ -588,6 +699,7 @@ async function executeLiveApplicantAttempt(
               transitions: 0,
               lastMarker: "authoritative-existing-recovered",
               reason: "AUTHORITATIVE_EXISTING_RECOVERED",
+              ...confirmationDecision,
             }
           : result(
               RunOutcome.ACTION_REQUIRED,
@@ -704,9 +816,9 @@ async function executeLiveApplicantAttempt(
     const confirmationPersisted = await persistConfirmationBeforePostProcessing({
       confirmation,
       documentNumber: input.bookingCase.documentNumber,
-      ...(input.onWebsiteConfirmed === undefined
+      ...(onWebsiteConfirmed === undefined
         ? {}
-        : { onWebsiteConfirmed: input.onWebsiteConfirmed }),
+        : { onWebsiteConfirmed }),
       ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
       postProcess,
     });
@@ -717,7 +829,10 @@ async function executeLiveApplicantAttempt(
         "CONFIRMATION_STATUS_PERSIST_FAILED",
       ));
     }
-    return await recordTimelineResult(pageChangeObserver, adapterResult);
+    return await recordTimelineResult(pageChangeObserver, {
+      ...adapterResult,
+      ...confirmationDecision,
+    });
   } catch (error) {
     await recordTimelineFailureBestEffort(pageChangeObserver, error);
     return await recordTimelineResult(pageChangeObserver, executionFailure(error));
@@ -749,7 +864,7 @@ export async function persistConfirmationBeforePostProcessing(input: {
   readonly onWebsiteConfirmed?: (
     confirmation: DurableConfirmation,
     documentNumber: string,
-  ) => Promise<void>;
+  ) => Promise<ConfirmationContinuationDecision | void>;
   readonly postProcess: () => Promise<void>;
   readonly log?: (message: string) => void;
 }): Promise<boolean> {
@@ -1351,69 +1466,129 @@ function stoppedResult(): AdapterRunResult {
 }
 
 function batchResult(value: AdapterRunResult): BatchAttemptResult {
-  if (
-    value.outcome === RunOutcome.ACTION_REQUIRED &&
-    value.reason?.startsWith("RUN_UNTIL_")
-  ) return { outcome: "STOPPED_AT_CHECKPOINT" };
-  if (
-    value.outcome === RunOutcome.ACTION_REQUIRED &&
-    value.reason?.endsWith("_CONTROLS_UNRESOLVED")
-  ) return { outcome: "PAGE_REJECTED" };
-  if (
-    value.outcome === RunOutcome.ACTION_REQUIRED &&
-    value.reason?.startsWith("RUN_UNTIL_")
-  ) return { outcome: "STOPPED_AT_CHECKPOINT" };
-  if (
-    value.outcome === RunOutcome.ACTION_REQUIRED &&
-    value.reason === "EXISTING_APPOINTMENT_DETECTED"
-  ) return { outcome: "EXISTING_APPOINTMENT" };
-  switch (value.outcome) {
-    case RunOutcome.SHADOW_BAN:
-      return {
-        outcome: "SHADOW_BAN",
-        ...(value.shadowBanEvidence === undefined
-          ? {}
-          : { shadowBanEvidence: value.shadowBanEvidence }),
-      };
-    case RunOutcome.CONFIRMED:
-      return { outcome: "CONFIRMED" };
-    case RunOutcome.NO_AVAILABILITY:
-    case RunOutcome.SLOT_LOST:
-      return { outcome: "NO_SLOTS" };
-    case RunOutcome.BLOCKED:
-      return { outcome: "PAGE_REJECTED" };
-    case RunOutcome.RETRY_SCHEDULED:
-      return value.reason === "NO_SLOTS"
-        ? { outcome: "NO_SLOTS" }
-        : value.reason === ErrorKind.RATE_LIMITED || value.reason === "RATE_LIMITED"
-          ? { outcome: "RATE_LIMITED" }
-          : value.reason === ErrorKind.PROXY_TRANSPORT_ERROR ||
-              value.reason === "PROXY_NO_RESPONSE"
-            ? { outcome: "PROXY_NO_RESPONSE" }
+  const map = (): BatchAttemptResult => {
+    if (
+      value.outcome === RunOutcome.ACTION_REQUIRED &&
+      value.reason?.startsWith("RUN_UNTIL_")
+    ) return { outcome: "STOPPED_AT_CHECKPOINT" };
+    if (
+      value.outcome === RunOutcome.ACTION_REQUIRED &&
+      value.reason?.endsWith("_CONTROLS_UNRESOLVED")
+    ) return { outcome: "PAGE_REJECTED" };
+    if (
+      value.outcome === RunOutcome.ACTION_REQUIRED &&
+      value.reason?.startsWith("RUN_UNTIL_")
+    ) return { outcome: "STOPPED_AT_CHECKPOINT" };
+    if (
+      value.outcome === RunOutcome.ACTION_REQUIRED &&
+      value.reason === "EXISTING_APPOINTMENT_DETECTED"
+    ) return { outcome: "EXISTING_APPOINTMENT" };
+    switch (value.outcome) {
+      case RunOutcome.SHADOW_BAN:
+        return {
+          outcome: "SHADOW_BAN",
+          ...(value.shadowBanEvidence === undefined
+            ? {}
+            : { shadowBanEvidence: value.shadowBanEvidence }),
+        };
+      case RunOutcome.CONFIRMED:
+        return { outcome: "CONFIRMED" };
+      case RunOutcome.NO_AVAILABILITY:
+      case RunOutcome.SLOT_LOST:
+        return { outcome: "NO_SLOTS" };
+      case RunOutcome.BLOCKED:
+        return { outcome: "PAGE_REJECTED" };
+      case RunOutcome.RETRY_SCHEDULED:
+        return value.reason === "NO_SLOTS"
+          ? { outcome: "NO_SLOTS" }
+          : value.reason === ErrorKind.RATE_LIMITED || value.reason === "RATE_LIMITED"
+            ? { outcome: "RATE_LIMITED" }
+            : value.reason === ErrorKind.PROXY_TRANSPORT_ERROR ||
+                value.reason === "PROXY_NO_RESPONSE"
+              ? { outcome: "PROXY_NO_RESPONSE" }
+              : { outcome: "PAGE_REJECTED" };
+      case RunOutcome.FLOW_STALLED:
+        return value.reason === "PROXY_NO_RESPONSE" ||
+            value.reason === ErrorKind.PROXY_TRANSPORT_ERROR
+          ? { outcome: "PROXY_NO_RESPONSE" }
+          : value.reason === "TARGET_TIMEOUT" || value.reason === "DEADLINE_EXCEEDED"
+            ? { outcome: "TARGET_TIMEOUT" }
             : { outcome: "PAGE_REJECTED" };
-    case RunOutcome.FLOW_STALLED:
-      return value.reason === "PROXY_NO_RESPONSE" ||
-          value.reason === ErrorKind.PROXY_TRANSPORT_ERROR
-        ? { outcome: "PROXY_NO_RESPONSE" }
-        : value.reason === "TARGET_TIMEOUT" || value.reason === "DEADLINE_EXCEEDED"
-          ? { outcome: "TARGET_TIMEOUT" }
-          : { outcome: "PAGE_REJECTED" };
-    case RunOutcome.ACTION_REQUIRED:
-      if (value.reason === "PERSISTENT_PROFILE_IN_USE") {
-        return { outcome: "PROFILE_IN_USE" };
-      }
-      return { outcome: "ACTION_REQUIRED" };
-    case RunOutcome.VALIDATION_ERROR:
-    case RunOutcome.LIVE_INPUT_INVALID:
-    case RunOutcome.LIVE_INPUT_MISSING:
-    case RunOutcome.LIVE_INTERACTION_PROVIDER_MISSING:
-    case RunOutcome.UNKNOWN_COMMIT_RESULT:
-      return { outcome: "ACTION_REQUIRED" };
-    case RunOutcome.RECOVERED_EXISTING:
-      return { outcome: "EXISTING_APPOINTMENT" };
-    case RunOutcome.FAILED:
-      return { outcome: "OTHER_FAILURE" };
+      case RunOutcome.ACTION_REQUIRED:
+        if (value.reason === "PERSISTENT_PROFILE_IN_USE") {
+          return { outcome: "PROFILE_IN_USE" };
+        }
+        return { outcome: "ACTION_REQUIRED" };
+      case RunOutcome.VALIDATION_ERROR:
+      case RunOutcome.LIVE_INPUT_INVALID:
+      case RunOutcome.LIVE_INPUT_MISSING:
+      case RunOutcome.LIVE_INTERACTION_PROVIDER_MISSING:
+      case RunOutcome.UNKNOWN_COMMIT_RESULT:
+        return { outcome: "ACTION_REQUIRED" };
+      case RunOutcome.RECOVERED_EXISTING:
+        return { outcome: "EXISTING_APPOINTMENT" };
+      case RunOutcome.FAILED:
+        return { outcome: "OTHER_FAILURE" };
+    }
+  };
+  const mapped = map();
+  if (mapped.outcome !== "CONFIRMED" && mapped.outcome !== "EXISTING_APPOINTMENT") {
+    return mapped;
   }
+  const confirmationDecision = readConfirmationContinuationDecision(value);
+  if (confirmationDecision === null) return mapped;
+  return { ...mapped, ...confirmationDecision };
+}
+
+function readConfirmationContinuationDecision(
+  value: unknown,
+): ConfirmationContinuationDecision | null {
+  if (value === null || typeof value !== "object") return null;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.continueAfterConfirmation !== "boolean") return null;
+  if (
+    candidate.authoritativePreference === null ||
+    typeof candidate.authoritativePreference !== "object"
+  ) return null;
+  const preference = candidate.authoritativePreference as Record<string, unknown>;
+  if (
+    typeof preference.date !== "string" ||
+    typeof preference.time !== "string" ||
+    typeof preference.preferenceTier !== "string" ||
+    typeof preference.idealDate !== "boolean" ||
+    typeof preference.idealTime !== "boolean"
+  ) return null;
+  return {
+    continueAfterConfirmation: candidate.continueAfterConfirmation,
+    authoritativePreference: {
+      date: preference.date,
+      time: preference.time,
+      preferenceTier: preference.preferenceTier as AppointmentPreferenceTier,
+      idealDate: preference.idealDate,
+      idealTime: preference.idealTime,
+    },
+    authoritativePreferenceTier: typeof candidate.authoritativePreferenceTier === "string"
+      ? candidate.authoritativePreferenceTier as AppointmentPreferenceTier
+      : preference.preferenceTier as AppointmentPreferenceTier,
+    authoritativeIdealDate: typeof candidate.authoritativeIdealDate === "boolean"
+      ? candidate.authoritativeIdealDate
+      : preference.idealDate,
+    authoritativeIdealTime: typeof candidate.authoritativeIdealTime === "boolean"
+      ? candidate.authoritativeIdealTime
+      : preference.idealTime,
+  };
+}
+
+function isStrictIsoDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (match === null) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day;
 }
 
 function actionableErrorEvidence(evidence: ErrorEvidence): boolean {

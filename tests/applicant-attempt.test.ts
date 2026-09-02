@@ -574,6 +574,40 @@ describe("runApplicantAttempt", () => {
       },
     )).resolves.toEqual({ outcome: "PROFILE_IN_USE" });
   });
+
+  it("propagates authoritative confirmation continuation metadata into the batch result", async () => {
+    const result = await runApplicantAttempt(
+      applicant,
+      { province: "MADRID", acceptableOffices: [] },
+      route,
+      {
+        execute: async () => ({
+          outcome: RunOutcome.CONFIRMED,
+          finalState: PageState.RECEIPT,
+          transitions: 5,
+          lastMarker: "confirmed",
+          continueAfterConfirmation: true,
+          authoritativePreference: {
+            date: "2026-09-08",
+            time: "10:00",
+            preferenceTier: "OUTSIDE_DATE_IDEAL_TIME",
+            idealDate: false,
+            idealTime: true,
+          },
+        } as never),
+      },
+    );
+
+    expect(result).toMatchObject({
+      outcome: "CONFIRMED",
+      continueAfterConfirmation: true,
+      authoritativePreference: {
+        date: "2026-09-08",
+        preferenceTier: "OUTSIDE_DATE_IDEAL_TIME",
+        idealDate: false,
+      },
+    });
+  });
 });
 
 describe("InMemoryFinalSubmitDispatcher", () => {

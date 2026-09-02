@@ -186,6 +186,78 @@ describe("live batch active identity wiring", () => {
 });
 
 describe("durable confirmation handlers", () => {
+  it.each([
+    ["ordinary first confirmation", false, undefined, "2026-09-08", false],
+    ["continuous outside-date confirmation", true, {
+      dateFrom: "2026-09-01",
+      dateTo: "2026-09-03",
+      dailyTimeRanges: [{ start: "09:00", end: "13:00" }],
+    }, "2026-09-08", true],
+    ["continuous ideal-date confirmation", true, {
+      dateFrom: "2026-09-01",
+      dateTo: "2026-09-03",
+      dailyTimeRanges: [{ start: "09:00", end: "13:00" }],
+    }, "2026-09-02", false],
+    ["ideal date with non-ideal time still stops", true, {
+      dateFrom: "2026-09-01",
+      dateTo: "2026-09-03",
+      dailyTimeRanges: [{ start: "09:00", end: "13:00" }],
+    }, "2026-09-02", false],
+  ] as const)(
+    "%s",
+    async (_label, condition_continuos, appointmentWindow, date, shouldContinue) => {
+      const disable = vi.fn(async () => undefined);
+      const state = runtimeState();
+      const handlers = createDurableConfirmationHandlers({
+        applicantId: "applicant-a",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state,
+        statusStore: { save: vi.fn(async () => undefined) },
+        disableApplicant: disable,
+        condition_continuos,
+        appointmentWindow,
+        clock: () => new Date("2026-08-27T12:01:00.000Z"),
+      } as never);
+
+      const decision = await handlers.onWebsiteConfirmed({
+        ...confirmation,
+        date,
+        time: date === "2026-09-02" ? "18:00" : "10:30",
+      }, "Y1234567X");
+
+      expect(decision).toMatchObject({
+        continueAfterConfirmation: shouldContinue,
+        authoritativePreference: {
+          idealDate: appointmentWindow === undefined || date === "2026-09-02",
+        },
+      });
+      if (shouldContinue) expect(disable).not.toHaveBeenCalled();
+      else expect(disable).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("returns action required when the authoritative confirmation date is missing", async () => {
+    const handlers = createDurableConfirmationHandlers({
+      applicantId: "applicant-a",
+      applicantFingerprint: fingerprint,
+      province: "MADRID",
+      state: runtimeState(),
+      statusStore: { save: vi.fn(async () => undefined) },
+      condition_continuos: true,
+      appointmentWindow: {
+        dateFrom: "2026-09-01",
+        dateTo: "2026-09-03",
+        dailyTimeRanges: [],
+      },
+    } as never);
+
+    await expect(handlers.onWebsiteConfirmed({
+      ...confirmation,
+      date: undefined,
+    } as never, "Y1234567X")).rejects.toThrow("CONFIRMATION_DATE_MISSING");
+  });
+
   it("schedules PDF-pending and PDF-failed recovery from durable status even after the applicant is disabled", async () => {
     const directory = await mkdtemp(join(tmpdir(), "restart-safe-work-"));
     const store = new AppointmentStatusStore(directory);
@@ -339,6 +411,122 @@ describe("durable confirmation handlers", () => {
 
       await expect(store.load("applicant-a", fingerprint)).resolves.toMatchObject({
         appointment: { state: "NONE", confirmation: null },
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("clears only the current unknown latch while preserving appointment history", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "authoritative-empty-history-"));
+    const store = new AppointmentStatusStore(directory);
+    const applicant = localApplicant("history", "X1111111A", true);
+    const base = withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId: applicant.id,
+        fingerprint: applicantFingerprint(applicant),
+        updatedAt: "2026-08-27T12:00:00.000Z",
+      }),
+      storedConfirmation("LOC-HISTORY", "X1111111A"),
+    );
+    const initial = withAppointmentResultUnknown(base, "2026-08-27T12:01:00.000Z");
+    await store.save(initial);
+    const state: DurableConfirmationRuntimeState = {
+      appointmentStatus: await store.load(applicant.id, applicantFingerprint(applicant)),
+      persistenceFailed: false,
+    };
+    try {
+      const handlers = createDurableConfirmationHandlers({
+        applicantId: applicant.id,
+        applicantFingerprint: applicantFingerprint(applicant),
+        province: "MADRID",
+        state,
+        statusStore: store,
+        clock: () => new Date("2026-08-27T12:02:00.000Z"),
+      });
+
+      await handlers.onAuthoritativeEmpty();
+
+      await expect(store.load(applicant.id, applicantFingerprint(applicant))).resolves.toMatchObject({
+        appointment: { state: "CONFIRMED" },
+        appointments: [{ confirmation: { locator: "LOC-HISTORY" } }],
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("prioritizes pending PDF recovery over a continuous create-new restart", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "restart-pdf-priority-"));
+    const store = new AppointmentStatusStore(directory);
+    const applicant = {
+      ...localApplicant("pending", "X1111111A", true),
+      condition_continuos: true,
+      appointmentWindow: {
+        dateFrom: "2026-09-01",
+        dateTo: "2026-09-03",
+        dailyTimeRanges: [],
+      },
+    };
+    const fingerprintForApplicant = applicantFingerprint(applicant);
+    const pending = withAppointmentResultUnknown(withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId: applicant.id,
+        fingerprint: fingerprintForApplicant,
+        updatedAt: "2026-08-27T12:00:00.000Z",
+      }),
+      storedConfirmation("LOC-PENDING", "X1111111A"),
+    ), "2026-08-27T12:01:00.000Z");
+    await store.save(pending);
+    try {
+      const work = await buildRestartSafeBatchWork([applicant], store);
+      expect(work).toHaveLength(1);
+      expect(work[0]).toMatchObject({
+        routing: { mode: "RECOVER_EXISTING", locator: "LOC-PENDING" },
+        confirmationPending: false,
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("creates new work after a completed non-ideal continuous confirmation", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "restart-non-ideal-"));
+    const store = new AppointmentStatusStore(directory);
+    const applicant = {
+      ...localApplicant("non-ideal", "X1111111A", true),
+      condition_continuos: true,
+      appointmentWindow: {
+        dateFrom: "2026-09-01",
+        dateTo: "2026-09-03",
+        dailyTimeRanges: [],
+      },
+    };
+    const fingerprintForApplicant = applicantFingerprint(applicant);
+    const completed = withPdfStatus(withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId: applicant.id,
+        fingerprint: fingerprintForApplicant,
+        updatedAt: "2026-08-27T12:00:00.000Z",
+      }),
+      storedConfirmation("LOC-NON-IDEAL", "X1111111A"),
+    ), {
+      status: "SAVED",
+      evidence: {
+        uri: "file:///C:/receipts/non-ideal.pdf",
+        sha256: `sha256:${"a".repeat(64)}`,
+        byteLength: 123,
+      },
+      failureReason: null,
+      updatedAt: "2026-08-27T12:05:00.000Z",
+    });
+    await store.save(completed);
+    try {
+      const work = await buildRestartSafeBatchWork([applicant], store);
+      expect(work).toHaveLength(1);
+      expect(work[0]).toMatchObject({
+        routing: { mode: "CREATE_NEW" },
+        confirmationPending: false,
       });
     } finally {
       await rm(directory, { recursive: true, force: true });
