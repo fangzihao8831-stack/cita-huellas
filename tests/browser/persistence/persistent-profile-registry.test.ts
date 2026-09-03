@@ -1030,6 +1030,40 @@ describe("remote AdsPower profile registry", () => {
     expect(client.profiles.has(remoteId)).toBe(false);
   });
 
+  it("keeps a protected created candidate when discard is requested", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const originalCreate = client.createProfile.bind(client);
+    client.createProfile = async (input) => {
+      const created = await originalCreate(input);
+      const generated = client.profiles.get(created.profileId)!;
+      client.profiles.delete(created.profileId);
+      client.profiles.set("k1578wth", {
+        ...generated,
+        profileId: "k1578wth",
+        profileNo: "k1578wth",
+      });
+      return { profileId: "k1578wth", profileNo: "k1578wth" };
+    };
+    const created = await acquire(profileRoot, client);
+
+    await expect(created.discardIfUnused?.()).rejects.toThrow(
+      "ADSPOWER_PROFILE_DISCARD_PROTECTED",
+    );
+    expect(client.calls).not.toContain("stop");
+    expect(client.deleteCalls).toHaveLength(0);
+    expect(client.profiles.has("k1578wth")).toBe(true);
+
+    const secret = await readFile(join(profileRoot, "installation.secret"));
+    const registry = sanitizeRegistry(
+      JSON.parse(await readFile(join(profileRoot, "registry.v2.json"), "utf8")) as unknown,
+      secret,
+    );
+    expect(registry.profiles.some((record) =>
+      record.adsPowerProfileId === "k1578wth")).toBe(true);
+    await created.release();
+  });
+
   it("never deletes a created candidate when stopping it remains ambiguous", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();

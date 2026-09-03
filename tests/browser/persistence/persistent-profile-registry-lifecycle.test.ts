@@ -21,6 +21,16 @@ import type {
 import type { AdsPowerProfileClient } from "../../../src/browser/persistence/persistent-profile-registry-types.js";
 
 describe("AdsPower profile lease lifecycle", () => {
+  it("refuses to discard a protected created profile before any lifecycle mutation", async () => {
+    const harness = createImmediateHarness(new Set(["remote-immediate"]));
+
+    await expect(harness.lease.discardIfUnused?.()).rejects.toThrow(
+      "ADSPOWER_PROFILE_DISCARD_PROTECTED",
+    );
+    expect(harness.calls).toEqual([]);
+    expect(harness.lease.lifecycle).toBe("ready");
+  });
+
   it("serializes overlapping start then stop calls in invocation order", async () => {
     const logicalProfileId = `profile-${"a".repeat(64)}`;
     const record: ProfileRegistryRecord = {
@@ -102,6 +112,7 @@ describe("AdsPower profile lease lifecycle", () => {
       secret: Buffer.alloc(32),
       now: () => 0,
       profileAction: "CREATED",
+      protectedProfileIds: new Set(),
       withRegistryLock,
       updatePersistedState,
       readActiveState,
@@ -167,7 +178,7 @@ describe("AdsPower profile lease lifecycle", () => {
   });
 });
 
-function createImmediateHarness(): {
+function createImmediateHarness(protectedProfileIds: ReadonlySet<string> = new Set()): {
   readonly lease: ReturnType<typeof createPublicLease>;
   readonly calls: string[];
 } {
@@ -242,6 +253,7 @@ function createImmediateHarness(): {
     secret: Buffer.alloc(32),
     now: () => 0,
     profileAction: "CREATED",
+    protectedProfileIds,
     withRegistryLock: async <T>(task: () => Promise<T>): Promise<T> => task(),
     updatePersistedState,
     readActiveState,

@@ -31,6 +31,8 @@ export interface ProfileLifecycleContext {
   readonly secret: Uint8Array;
   readonly now: (() => number) | undefined;
   readonly profileAction: RegistryProfileAction;
+  /** The normalized protection list for this acquire operation. */
+  readonly protectedProfileIds: ReadonlySet<string>;
   readonly withRegistryLock: <T>(task: () => Promise<T>) => Promise<T>;
   readonly updatePersistedState: (
     logicalProfileId: string,
@@ -49,6 +51,7 @@ export interface ProfileLifecycleContext {
   readonly discardPersistedProfile?: (
     logicalProfileId: string,
     remoteProfileId: string,
+    protectedProfileIds: ReadonlySet<string>,
   ) => Promise<void>;
   readonly pending: (
     kind: RegistryOperationKind,
@@ -314,6 +317,12 @@ export function createPublicLease(
           if (context.profileAction !== "CREATED") {
             throw new Error("ADSPOWER_PROFILE_DISCARD_FORBIDDEN");
           }
+          if (context.protectedProfileIds.has(remoteId)) {
+            // Protection is checked before even writing a delete/stop journal.
+            // The profile may have been marked protected after it was created,
+            // so this guard must live on the lease as well as in the registry.
+            throw new Error("ADSPOWER_PROFILE_DISCARD_PROTECTED");
+          }
           if (context.discardPersistedProfile === undefined) {
             throw new Error("ADSPOWER_PROFILE_DISCARD_UNAVAILABLE");
           }
@@ -325,7 +334,11 @@ export function createPublicLease(
             context.pending("delete", context.now),
           );
           try {
-            await context.discardPersistedProfile(logicalId, remoteId);
+            await context.discardPersistedProfile(
+              logicalId,
+              remoteId,
+              context.protectedProfileIds,
+            );
           } catch (error) {
             lifecycle = "unknown";
             await context.updatePersistedState(

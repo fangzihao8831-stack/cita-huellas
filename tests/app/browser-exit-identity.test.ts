@@ -33,11 +33,15 @@ function lease(
   logicalProfileId: string,
   exitIpHash: string,
   rekeyResult?: unknown,
+  options: {
+    readonly adsPowerProfileId?: string;
+    readonly protectedDiscard?: boolean;
+  } = {},
 ) {
   const value = {
     logicalProfileId,
     profileId: logicalProfileId,
-    adsPowerProfileId: `ads-${logicalProfileId}`,
+    adsPowerProfileId: options.adsPowerProfileId ?? `ads-${logicalProfileId}`,
     exitIpHash,
     profileAction: action,
     phase: "ready" as const,
@@ -62,7 +66,11 @@ function lease(
       }
       return rekeyResult;
     }),
-    discardIfUnused: vi.fn(async () => undefined),
+    discardIfUnused: vi.fn(async () => {
+      if (options.protectedDiscard) {
+        throw new Error("ADSPOWER_PROFILE_DISCARD_PROTECTED");
+      }
+    }),
   };
   return value;
 }
@@ -243,6 +251,30 @@ describe("AdsPower browser exit identity gate", () => {
     expect(acquire).toHaveBeenCalledTimes(2);
     expect(existing.rekeyToExitAddress).not.toHaveBeenCalled();
     await opened.runtime.close();
+  });
+
+  it("does not stop or delete a protected created candidate on conflict", async () => {
+    const order: string[] = [];
+    const parts = runtimeParts(order);
+    const candidate = lease(
+      "CREATED",
+      "logical-protected",
+      "sha256:a",
+      { kind: "CONFLICT" },
+      { adsPowerProfileId: "k1578wth", protectedDiscard: true },
+    );
+    const prepared = transport(["2.2.2.2", "2.2.2.2", "2.2.2.2"], order);
+
+    await expect(openLiveBrowserRuntime(input(), {
+      prepareTransport: vi.fn(async () => prepared as never),
+      acquireReadyProfile: vi.fn(async () => candidate) as never,
+      launchAdsPowerSession: vi.fn(async () => ({ ...parts, page: {} as never })) as never,
+    })).rejects.toThrow("ADSPOWER_PROFILE_DISCARD_PROTECTED");
+
+    expect(candidate.discardIfUnused).toHaveBeenCalledOnce();
+    expect(candidate.stop).not.toHaveBeenCalled();
+    expect(candidate.release).toHaveBeenCalledOnce();
+    expect(prepared.close).toHaveBeenCalledOnce();
   });
 
   it("never rekeys a reused profile after an exit change", async () => {

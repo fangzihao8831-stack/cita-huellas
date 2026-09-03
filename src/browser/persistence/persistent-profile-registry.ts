@@ -225,6 +225,7 @@ export async function acquirePersistentProfile(
             installationSecret,
             options.now,
             "REUSED",
+            protectedIds,
           );
         } catch (error) {
           await profileLease.release().catch(() => undefined);
@@ -358,6 +359,7 @@ export async function acquirePersistentProfile(
         installationSecret,
         options.now,
         "CREATED",
+        protectedIds,
       );
     } catch (error) {
       await profileLease.release().catch(() => undefined);
@@ -599,6 +601,7 @@ function createPublicLease(
   secret: Uint8Array,
   now: (() => number) | undefined,
   profileAction: RegistryProfileAction,
+  protectedProfileIds: ReadonlySet<string>,
 ): ReadyPersistentProfileLease {
   return createAdsPowerLease({
     record,
@@ -607,6 +610,7 @@ function createPublicLease(
     secret,
     now,
     profileAction,
+    protectedProfileIds,
     withRegistryLock: (task) => withRegistryLock(store, secret, task),
     updatePersistedState: (logicalProfileId, state, operation) =>
       updatePersistedState(store, registry, logicalProfileId, state, operation, secret),
@@ -621,13 +625,14 @@ function createPublicLease(
         secret,
         now,
       ),
-    discardPersistedProfile: (logicalProfileId, remoteProfileId) =>
+    discardPersistedProfile: (logicalProfileId, remoteProfileId, protectedIds) =>
       discardPersistedProfile(
         store,
         logicalProfileId,
         remoteProfileId,
         client,
         secret,
+        protectedIds,
       ),
     pending: (kind, pendingNow) => pending(kind, pendingNow),
     isRetryableMutationError,
@@ -690,7 +695,14 @@ async function discardPersistedProfile(
   remoteProfileId: string,
   client: AdsPowerProfileClient,
   secret: Uint8Array,
+  protectedProfileIds: ReadonlySet<string>,
 ): Promise<void> {
+  // Keep this second guard at the destructive registry boundary. It must run
+  // before loading/journaling the record so a stale caller cannot stop or
+  // delete a profile protected by this acquire operation.
+  if (protectedProfileIds.has(remoteProfileId)) {
+    throw new Error("ADSPOWER_PROFILE_DISCARD_PROTECTED");
+  }
   const registry = (await loadRegistry(store, secret)).registry;
   const record = registry.profiles.find((candidate) =>
     candidate.logicalProfileId === logicalProfileId &&
