@@ -1013,6 +1013,39 @@ describe("remote AdsPower profile registry", () => {
     await replacement.release();
   });
 
+  it("retains an uncertain created deletion for reconciliation and retry", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const created = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    const remoteId = created.adsPowerProfileId;
+    client.deleteError = retryableError("delete");
+
+    await expect(created.discardIfUnused?.()).rejects.toThrow("ADSPOWER_API_TIMEOUT");
+    expect(created.lifecycle).toBe("unknown");
+    expect(client.profiles.has(remoteId)).toBe(true);
+    expect(client.deleteCalls).toEqual([remoteId]);
+
+    client.deleteError = undefined;
+    await expect(created.discardIfUnused?.()).resolves.toBeUndefined();
+    expect(client.profiles.has(remoteId)).toBe(false);
+  });
+
+  it("never deletes a created candidate when stopping it remains ambiguous", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const created = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    const remoteId = created.adsPowerProfileId;
+    await created.start();
+    client.stopError = retryableError("stop");
+
+    await expect(created.discardIfUnused?.()).rejects.toThrow("PERSISTENT_PROFILE");
+    expect(client.profiles.has(remoteId)).toBe(true);
+    expect(client.deleteCalls).toHaveLength(0);
+    client.stopError = undefined;
+    await created.stop();
+    await created.release();
+  });
+
   it("reconciles a stale active registry state from an inactive AdsPower profile", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();

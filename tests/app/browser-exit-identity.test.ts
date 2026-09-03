@@ -108,7 +108,7 @@ function transport(
     request: vi.fn(),
     requestInContext: vi.fn(),
     resolveExitIdentity: vi.fn(async () => ({ address: "1.1.1.1" })),
-    resolveExitIdentityInContext: vi.fn(async () => ({
+    resolveExitIdentityInContext: vi.fn(async (_context: unknown, _options: unknown) => ({
       address: samples[0]!,
       samples: [...samples],
       stable: new Set(samples).size === 1,
@@ -270,6 +270,75 @@ describe("AdsPower browser exit identity gate", () => {
     expect(old.release).toHaveBeenCalledOnce();
     expect(acquire).toHaveBeenCalledTimes(2);
     await opened.runtime.close();
+  });
+
+  it("fails closed at a bounded A-to-B-to-A identity loop", async () => {
+    const order: string[] = [];
+    const old = lease("REUSED", "logical-a", "sha256:a");
+    const next = lease("REUSED", "logical-b", "sha256:b");
+    const prepared = transport(["2.2.2.2", "2.2.2.2", "2.2.2.2"], order);
+    prepared.resolveExitIdentityInContext
+      .mockResolvedValueOnce({
+        address: "2.2.2.2",
+        samples: ["2.2.2.2", "2.2.2.2", "2.2.2.2"],
+        stable: true as const,
+      })
+      .mockResolvedValueOnce({
+        address: "1.1.1.1",
+        samples: ["1.1.1.1", "1.1.1.1", "1.1.1.1"],
+        stable: true as const,
+      });
+    let launchCount = 0;
+    const acquire = vi.fn(async () => launchCount === 0 ? old : next);
+    const launch = vi.fn(async () => ({
+      ...runtimeParts(order),
+      page: {} as never,
+      run: ++launchCount,
+    }));
+
+    await expect(openLiveBrowserRuntime(input(), {
+      prepareTransport: vi.fn(async () => prepared as never),
+      acquireReadyProfile: acquire as never,
+      launchAdsPowerSession: launch as never,
+    })).rejects.toThrow("ADSPOWER_BROWSER_EXIT_UNSTABLE");
+
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(old.stop).toHaveBeenCalledOnce();
+    expect(old.release).toHaveBeenCalledOnce();
+    expect(next.stop).toHaveBeenCalledOnce();
+    expect(next.release).toHaveBeenCalledOnce();
+    expect(prepared.close).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    {
+      label: "timeout",
+      resolve: async () => { throw new Error("EXIT_IP_REQUEST_TIMEOUT"); },
+    },
+    {
+      label: "non-public address",
+      resolve: async () => ({
+        address: "127.0.0.1",
+        samples: ["127.0.0.1", "127.0.0.1", "127.0.0.1"],
+        stable: true as const,
+      }),
+    },
+  ])("fails closed for a browser identity $label", async ({ resolve }) => {
+    const order: string[] = [];
+    const profile = lease("REUSED", "logical-a", "sha256:a");
+    const parts = runtimeParts(order);
+    const prepared = transport(["1.1.1.1", "1.1.1.1", "1.1.1.1"], order);
+    prepared.resolveExitIdentityInContext.mockImplementation(resolve as never);
+
+    await expect(openLiveBrowserRuntime(input(), {
+      prepareTransport: vi.fn(async () => prepared as never),
+      acquireReadyProfile: vi.fn(async () => profile) as never,
+      launchAdsPowerSession: vi.fn(async () => ({ ...parts, page: {} as never })) as never,
+    })).rejects.toThrow("ADSPOWER_BROWSER_EXIT_UNSTABLE");
+
+    expect(profile.stop).toHaveBeenCalledOnce();
+    expect(profile.release).toHaveBeenCalledOnce();
+    expect(prepared.close).toHaveBeenCalledOnce();
   });
 
   it("fails closed and cleans up when three browser samples are unstable", async () => {
