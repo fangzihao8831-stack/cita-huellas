@@ -1734,6 +1734,169 @@ describe("LiveAppointmentNavigator bounds and binding", { timeout: 15_000 }, () 
     }
   });
 
+  it("classifies NO_PROGRESS as proxy transport when a critical script reports SOCKS failure", async () => {
+    const server = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end(`<main>
+        <script src="/critical.js"></script>
+        <label for="province">Provincia</label>
+        <select id="province"><option value="ASTURIAS">ASTURIAS</option></select>
+        <button>Aceptar</button>
+      </main>`);
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-socks-script-no-progress");
+    const page = await session.page();
+    await page.route(`${server.origin}/critical.js`, async (route) => {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "script",
+        failure: () => ({ errorText: "net::ERR_SOCKS_CONNECTION_FAILED" }),
+      } as unknown as Request);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/javascript",
+        body: "",
+      });
+    });
+    try {
+      await expect(navigator(`${server.origin}/entry`, {
+        initialRequestUsesProxy: true,
+        deadlineMs: 2_000,
+        transitionDwellMs: 300,
+        pollIntervalMs: 20,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-socks-script-no-progress",
+      })).rejects.toMatchObject({ code: "PROXY_TRANSPORT_ERROR" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("keeps an ordinary NO_PROGRESS result when a proxy has no network failure evidence", async () => {
+    const server = await appointmentFlowServer({ result: "empty", stallAtProvince: true });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-proxy-no-progress-without-failure");
+    try {
+      await expect(navigator(`${server.origin}/icpplus/index.html`, {
+        initialRequestUsesProxy: true,
+        deadlineMs: 2_000,
+        transitionDwellMs: 300,
+        pollIntervalMs: 20,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-proxy-no-progress-without-failure",
+      })).rejects.toMatchObject({ code: "NO_PROGRESS" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("classifies a failed procedure navigation with a SOCKS document failure as proxy transport", async () => {
+    const server = await appointmentFlowServer({
+      result: "empty",
+      realAsturiasLayout: true,
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-socks-document-navigation-failure");
+    const page = await session.page();
+    vi.spyOn(page, "waitForNavigation").mockImplementationOnce(async () => {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "document",
+        failure: () => ({ errorText: "net::ERR_SOCKS_CONNECTION_FAILED" }),
+      } as unknown as Request);
+      throw new Error("page.waitForNavigation: net::ERR_FAILED");
+    });
+    try {
+      await expect(navigator(
+        `${server.origin}/pagina/index/directorio/icpplus`,
+        {
+          procedureEntryUrl: `${server.origin}/icpplus/index.html`,
+          initialRequestUsesProxy: true,
+        },
+      ).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-socks-document-navigation-failure",
+      })).rejects.toMatchObject({ code: "PROXY_TRANSPORT_ERROR" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("classifies an initial navigation failure with a SOCKS document failure as proxy transport", async () => {
+    const server = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<main>unused</main>");
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-socks-initial-navigation-failure");
+    const page = await session.page();
+    await page.route(`${server.origin}/entry`, async (route) => {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "document",
+        failure: () => ({ errorText: "net::ERR_SOCKS_CONNECTION_FAILED" }),
+      } as unknown as Request);
+      await route.abort("failed");
+    });
+    try {
+      await expect(navigator(`${server.origin}/entry`, {
+        initialRequestUsesProxy: true,
+        deadlineMs: 2_000,
+        transitionDwellMs: 300,
+        pollIntervalMs: 20,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-socks-initial-navigation-failure",
+      })).rejects.toMatchObject({ code: "PROXY_TRANSPORT_ERROR" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("classifies an initial navigation failure with an empty document response as proxy transport", async () => {
+    const server = await localServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<main>unused</main>");
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-empty-initial-navigation-failure");
+    const page = await session.page();
+    await page.route(`${server.origin}/entry`, async (route) => {
+      (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+        resourceType: () => "document",
+        failure: () => ({ errorText: "net::ERR_EMPTY_RESPONSE" }),
+      } as unknown as Request);
+      await route.abort("failed");
+    });
+    try {
+      await expect(navigator(`${server.origin}/entry`, {
+        initialRequestUsesProxy: true,
+        deadlineMs: 2_000,
+        transitionDwellMs: 300,
+        pollIntervalMs: 20,
+        maxNoProgressPolls: 2,
+      }).navigateToOptions({
+        session,
+        bookingCase: record,
+        runId: "run-empty-initial-navigation-failure",
+      })).rejects.toMatchObject({ code: "PROXY_TRANSPORT_ERROR" });
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
   it("records the final authoritative empty page in diagnostics", async () => {
     const server = await appointmentFlowServer({ result: "empty" });
     const record = bookingCase(AppointmentIntent.RECOVER_EXISTING);

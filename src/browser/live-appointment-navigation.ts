@@ -432,6 +432,8 @@ const SAFE_PROXY_ERROR_CODES = new Set([
   "ERR_PROXY_AUTH_UNSUPPORTED",
   "ERR_PROXY_CERTIFICATE_INVALID",
   "ERR_PROXY_CONNECTION_FAILED",
+  "ERR_EMPTY_RESPONSE",
+  "ERR_SOCKS_CONNECTION_FAILED",
   "ERR_TUNNEL_CONNECTION_FAILED",
   "PROXY_DNS_FAILED",
   "PROXY_HANDSHAKE_FAILED",
@@ -967,6 +969,9 @@ export class LiveAppointmentNavigator {
         navigationCode !== undefined &&
         SAFE_PROXY_ERROR_CODES.has(navigationCode)
       ) {
+        throw new LiveNavigationError("PROXY_TRANSPORT_ERROR");
+      }
+      if (this.#initialRequestUsesProxy && budget.proxyTransportFailure) {
         throw new LiveNavigationError("PROXY_TRANSPORT_ERROR");
       }
       if (

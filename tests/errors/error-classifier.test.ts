@@ -48,6 +48,9 @@ describe("ErrorClassifier", () => {
     expect(
       classifier.classify({ navigationError: "ERR_INVALID_AUTH_CREDENTIALS" }).kind,
     ).toBe(ErrorKind.PROXY_TRANSPORT_ERROR);
+    expect(
+      classifier.classify({ proxyErrorCode: "ERR_SOCKS_CONNECTION_FAILED" }).kind,
+    ).toBe(ErrorKind.PROXY_TRANSPORT_ERROR);
   });
 
   it("classifies session and validation evidence explicitly", () => {
