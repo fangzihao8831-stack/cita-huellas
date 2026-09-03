@@ -504,7 +504,7 @@ async function executeLiveApplicantAttempt(
     input.signal?.addEventListener("abort", abortBeforeSubmit, { once: true });
     if (input.signal?.aborted) return stoppedResult();
     const page = await session.page();
-    collector = new SanitizedErrorEvidenceCollector(page);
+    collector = new SanitizedErrorEvidenceCollector(page, input.route.kind === "PROXY");
     const actions = new BrowserActionSequence({
       delayMs: LIVE_BROWSER_ACTION_DELAY_MS,
       jitterMs: LIVE_BROWSER_ACTION_JITTER_MS,

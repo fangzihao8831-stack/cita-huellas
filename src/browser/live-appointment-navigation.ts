@@ -2452,14 +2452,16 @@ function safeBrowserCategory(value: unknown): string | undefined {
  */
 export class SanitizedErrorEvidenceCollector {
   readonly #page: Page | undefined;
+  readonly #initialRequestUsesProxy: boolean;
   #httpStatus: number | null | undefined;
   #navigationError: string | undefined;
   #proxyErrorCode: string | undefined;
   readonly #onResponse: (response: Response) => void;
   readonly #onRequestFailed: (request: Request) => void;
 
-  public constructor(page?: Page) {
+  public constructor(page?: Page, initialRequestUsesProxy = false) {
     this.#page = page;
+    this.#initialRequestUsesProxy = initialRequestUsesProxy;
     this.#onResponse = (response) => {
       if (
         response.request().resourceType() === "document" &&
@@ -2471,22 +2473,25 @@ export class SanitizedErrorEvidenceCollector {
       }
     };
     this.#onRequestFailed = (request) => {
-      if (
-        ["script", "stylesheet"].includes(request.resourceType()) &&
-        request.frame() === request.frame().page().mainFrame()
-      ) {
+      const resourceType = request.resourceType();
+      const isMainFrame = request.frame() === request.frame().page().mainFrame();
+      if (!isMainFrame) return;
+      if (resourceType === "script" && this.#initialRequestUsesProxy) {
         const proxyErrorCode = safeErrorCode(
           request.failure()?.errorText,
           SAFE_PROXY_ERROR_CODES,
         );
         if (proxyErrorCode !== undefined) this.#proxyErrorCode = proxyErrorCode;
       }
-      if (
-        request.resourceType() === "document" &&
-        request.frame() === request.frame().page().mainFrame()
-      ) {
+      if (resourceType === "document") {
         this.#httpStatus = undefined;
-        this.#navigationError = safeErrorCode(request.failure()?.errorText);
+        const navigationError = safeErrorCode(request.failure()?.errorText);
+        if (navigationError !== undefined && SAFE_PROXY_ERROR_CODES.has(navigationError)) {
+          if (this.#initialRequestUsesProxy) this.#proxyErrorCode = navigationError;
+          this.#navigationError = undefined;
+        } else {
+          this.#navigationError = navigationError;
+        }
       }
     };
     page?.on("response", this.#onResponse);

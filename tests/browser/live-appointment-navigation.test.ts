@@ -20,10 +20,12 @@ import {
   AppointmentIntent,
   BookingCaseStatus,
   ConfirmationSource,
+  ErrorKind,
   PageState,
   createBookingCase,
   type BookingCase,
 } from "../../src/domain/index.js";
+import { ErrorClassifier } from "../../src/errors/error-classifier.js";
 import {
   bindFreshRunContext,
   type RunBoundBrowserContext,
@@ -3087,7 +3089,7 @@ describe("SanitizedErrorEvidenceCollector", () => {
     const record = bookingCase(AppointmentIntent.CREATE_NEW);
     const session = await freshSession(record);
     const page = await session.page();
-    const collector = new SanitizedErrorEvidenceCollector(page);
+    const collector = new SanitizedErrorEvidenceCollector(page, true);
     try {
       (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
         resourceType: () => "script",
@@ -3111,6 +3113,112 @@ describe("SanitizedErrorEvidenceCollector", () => {
       await session.close();
     }
   });
+
+  it.each(["ERR_EMPTY_RESPONSE", "ERR_SOCKS_CONNECTION_FAILED"] as const)(
+    "does not promote direct script %s to proxy stall evidence",
+    async (code) => {
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      const session = await freshSession(record);
+      const page = await session.page();
+      const collector = new SanitizedErrorEvidenceCollector(page, false);
+      try {
+        (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+          resourceType: () => "script",
+          failure: () => ({ errorText: `net::${code}` }),
+          frame: () => page.mainFrame(),
+        } as unknown as Request);
+
+        const evidence = collector.captureStallErrorEvidence();
+        expect(evidence).toEqual({});
+        expect(new ErrorClassifier().classify(evidence).kind).toBe(ErrorKind.UNKNOWN_NETWORK);
+      } finally {
+        collector.dispose();
+        await session.close();
+      }
+    },
+  );
+
+  it.each(["ERR_EMPTY_RESPONSE", "ERR_SOCKS_CONNECTION_FAILED"] as const)(
+    "does not promote proxy stylesheet %s to proxy stall evidence",
+    async (code) => {
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      const session = await freshSession(record);
+      const page = await session.page();
+      const collector = new SanitizedErrorEvidenceCollector(page, true);
+      try {
+        (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+          resourceType: () => "stylesheet",
+          failure: () => ({ errorText: `net::${code}` }),
+          frame: () => page.mainFrame(),
+        } as unknown as Request);
+
+        const evidence = collector.captureStallErrorEvidence();
+        expect(evidence).toEqual({});
+        expect(new ErrorClassifier().classify(evidence).kind).toBe(ErrorKind.UNKNOWN_NETWORK);
+      } finally {
+        collector.dispose();
+        await session.close();
+      }
+    },
+  );
+
+  it.each(["ERR_EMPTY_RESPONSE", "ERR_SOCKS_CONNECTION_FAILED"] as const)(
+    "promotes proxy script %s through durability evidence to proxy transport",
+    async (code) => {
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      const session = await freshSession(record);
+      const page = await session.page();
+      const collector = new SanitizedErrorEvidenceCollector(page, true);
+      try {
+        (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+          resourceType: () => "script",
+          failure: () => ({ errorText: `net::${code}` }),
+          frame: () => page.mainFrame(),
+        } as unknown as Request);
+
+        const evidence = collector.captureStallErrorEvidence();
+        expect(evidence).toEqual({ proxyErrorCode: code });
+        expect(new ErrorClassifier().classify(evidence).kind).toBe(
+          ErrorKind.PROXY_TRANSPORT_ERROR,
+        );
+      } finally {
+        collector.dispose();
+        await session.close();
+      }
+    },
+  );
+
+  it.each(["ERR_EMPTY_RESPONSE", "ERR_SOCKS_CONNECTION_FAILED"] as const)(
+    "keeps document %s route-aware instead of globally classifying navigation evidence",
+    async (code) => {
+      const record = bookingCase(AppointmentIntent.CREATE_NEW);
+      const session = await freshSession(record);
+      const page = await session.page();
+      const directCollector = new SanitizedErrorEvidenceCollector(page, false);
+      const proxyCollector = new SanitizedErrorEvidenceCollector(page, true);
+      try {
+        (page as unknown as { emit(event: string, request: Request): void }).emit("requestfailed", {
+          resourceType: () => "document",
+          failure: () => ({ errorText: `net::${code}` }),
+          frame: () => page.mainFrame(),
+        } as unknown as Request);
+
+        const directEvidence = directCollector.capture();
+        expect(directEvidence).toEqual({});
+        expect(new ErrorClassifier().classify(directEvidence).kind).toBe(ErrorKind.UNKNOWN_NETWORK);
+        expect(proxyCollector.captureStallErrorEvidence()).toEqual({
+          proxyErrorCode: code,
+        });
+        expect(new ErrorClassifier().classify(
+          proxyCollector.captureStallErrorEvidence(),
+        ).kind).toBe(ErrorKind.PROXY_TRANSPORT_ERROR);
+      } finally {
+        directCollector.dispose();
+        proxyCollector.dispose();
+        await session.close();
+      }
+    },
+  );
 });
 
 it("exports a typed fail-closed navigation error", () => {
