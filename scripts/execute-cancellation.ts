@@ -169,6 +169,9 @@ async function main(): Promise<number> {
           profileSettings: {
             maxProfiles: settings.profiles.maxProfiles,
             protectedIds: settings.profiles.protectedIds,
+            ...(settings.profiles.browserSystems === undefined
+              ? {}
+              : { browserSystems: settings.profiles.browserSystems }),
             onExitIpChange: "switch-profile",
           },
           binding: { caseId: bookingCase.caseId, runId },
