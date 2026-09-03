@@ -475,4 +475,47 @@ describe("live browser runtime integration", () => {
     expect(opened.session).toBe(firstSession);
     await opened.runtime.close();
   });
+  it("passes configured desktop systems through to persistent profile acquisition", async () => {
+    const transport = {
+      route: { kind: "DIRECT" as const },
+      request: vi.fn(),
+      resolveExitIdentity: vi.fn(async () => ({ address: "80.24.1.2" })),
+      resolveSpanishExitIdentityInContext: vi.fn(),
+      close: vi.fn(async () => undefined),
+    };
+    const release = vi.fn(async () => undefined);
+    const acquire = vi.fn(async (input: { readonly browserSystems?: readonly string[] }) => {
+      expect(input.browserSystems).toEqual(["macos", "linux"]);
+      return {
+        phase: "ready" as const,
+        profileId: "profile",
+        requiresReset: false as const,
+        userDataDir: "C:\\profiles\\browser-systems",
+        release,
+      };
+    });
+    const session = { close: vi.fn(async () => undefined) };
+
+    const opened = await openLiveBrowserRuntime({
+      route: { ...route, kind: "DIRECT" },
+      environment: {},
+      profileSettings: {
+        persistentProfiles: true,
+        maxPersistentProfiles: 25,
+        onExitIpChange: "switch-profile",
+        browserSystems: ["macos", "linux"],
+      },
+      binding: { caseId: "case", runId: "run" },
+      identityKey: "identity",
+      contextOptions: {},
+    }, {
+      prepareTransport: vi.fn(async () => transport as never),
+      acquireReadyProfile: acquire as never,
+      launchPersistentSession: vi.fn(async () => session as never),
+    });
+
+    expect(acquire).toHaveBeenCalledOnce();
+    await opened.runtime.close();
+  });
+
 });
