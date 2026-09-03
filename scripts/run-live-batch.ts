@@ -686,6 +686,9 @@ async function runOne(
         profileSettings: {
           persistentProfiles: settings.persistentProfiles,
           maxPersistentProfiles: settings.maxPersistentProfiles,
+          ...(settings.browserSystems === undefined
+            ? {}
+            : { browserSystems: settings.browserSystems }),
           onExitIpChange: settings.onExitIpChange,
         },
         verificationLog: (line) => {
