@@ -40,6 +40,12 @@ describe("ErrorClassifier", () => {
       classifier.classify({ navigationError: "net::ERR_CONNECTION_RESET" }).kind,
     ).toBe(ErrorKind.UNKNOWN_NETWORK);
     expect(
+      classifier.classify({ navigationError: "ERR_EMPTY_RESPONSE" }).kind,
+    ).toBe(ErrorKind.UNKNOWN_NETWORK);
+    expect(
+      classifier.classify({ proxyErrorCode: "ERR_EMPTY_RESPONSE" }).kind,
+    ).toBe(ErrorKind.PROXY_TRANSPORT_ERROR);
+    expect(
       classifier.classify({ proxyErrorCode: "ERR_PROXY_AUTH_UNSUPPORTED" }).kind,
     ).toBe(ErrorKind.PROXY_TRANSPORT_ERROR);
     expect(

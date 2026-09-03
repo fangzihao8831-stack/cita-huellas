@@ -33,11 +33,15 @@ const EXPLICIT_PROXY_CODES = [
   "ERR_PROXY_CONNECTION_FAILED",
   "ERR_PROXY_AUTH_UNSUPPORTED",
   "ERR_PROXY_CERTIFICATE_INVALID",
-  "ERR_EMPTY_RESPONSE",
   "ERR_TUNNEL_CONNECTION_FAILED",
-  "ERR_SOCKS_CONNECTION_FAILED",
   "PROXY_DNS_FAILED",
   "PROXY_HANDSHAKE_FAILED",
+];
+
+const EXPLICIT_PROXY_ERROR_CODES = [
+  ...EXPLICIT_PROXY_CODES,
+  "ERR_EMPTY_RESPONSE",
+  "ERR_SOCKS_CONNECTION_FAILED",
 ];
 
 function retryAfterMs(value: string | null | undefined): number | undefined {
@@ -77,7 +81,7 @@ export class ErrorClassifier {
     }
     if (
       ((evidence.proxyErrorCode &&
-        EXPLICIT_PROXY_CODES.includes(evidence.proxyErrorCode.toUpperCase())) ||
+        EXPLICIT_PROXY_ERROR_CODES.includes(evidence.proxyErrorCode.toUpperCase())) ||
         (evidence.navigationError &&
           EXPLICIT_PROXY_CODES.includes(evidence.navigationError.toUpperCase())))
     ) {

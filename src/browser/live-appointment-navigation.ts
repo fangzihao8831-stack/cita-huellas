@@ -200,6 +200,7 @@ interface NavigationBudget {
   navigationSequence: number;
   criticalProxyFailure: boolean;
   proxyTransportFailure: boolean;
+  tunnelProxyErrorPage: boolean;
   actionRequestSequence: number;
   actionNavigationSequence: number;
 }
@@ -855,6 +856,7 @@ export class LiveAppointmentNavigator {
       navigationSequence: 0,
       criticalProxyFailure: false,
       proxyTransportFailure: false,
+      tunnelProxyErrorPage: false,
       actionRequestSequence: 0,
       actionNavigationSequence: 0,
     };
@@ -874,18 +876,24 @@ export class LiveAppointmentNavigator {
       if (/^https?:/i.test(frame.url())) {
         budget.criticalProxyFailure = false;
         budget.proxyTransportFailure = false;
+        budget.tunnelProxyErrorPage = false;
       }
     };
     const onRequestFailed = (request: import("playwright").Request): void => {
       if (!this.#initialRequestUsesProxy) return;
-      if (!["document", "script", "stylesheet"].includes(request.resourceType())) return;
+      const resourceType = request.resourceType();
+      if (!["document", "script", "stylesheet"].includes(resourceType)) return;
       const code = safeErrorCode(request.failure()?.errorText);
-      if (
-        code !== undefined &&
-        code !== "ERR_ABORTED" &&
-        SAFE_NAVIGATION_ERROR_CODES.has(code)
-      ) {
-        budget.criticalProxyFailure = true;
+      if (code !== undefined && code !== "ERR_ABORTED" && SAFE_NAVIGATION_ERROR_CODES.has(code)) {
+        if (
+          ["document", "script"].includes(resourceType) &&
+          (code === "ERR_SOCKS_CONNECTION_FAILED" || code === "ERR_EMPTY_RESPONSE")
+        ) {
+          budget.criticalProxyFailure = true;
+        }
+        if (resourceType === "document" && code === "ERR_TUNNEL_CONNECTION_FAILED") {
+          budget.tunnelProxyErrorPage = true;
+        }
         if (SAFE_PROXY_ERROR_CODES.has(code)) budget.proxyTransportFailure = true;
       }
     };
@@ -1025,6 +1033,9 @@ export class LiveAppointmentNavigator {
         await this.#executeState(page, bookingCase, observation, budget);
       } catch (error) {
         if (error instanceof LiveNavigationError) throw error;
+        if (this.#initialRequestUsesProxy && budget.criticalProxyFailure) {
+          throw new LiveNavigationError("PROXY_TRANSPORT_ERROR");
+        }
         if (remainingMs(budget) <= 1) {
           throw new LiveNavigationError("DEADLINE_EXCEEDED");
         }
@@ -1549,6 +1560,9 @@ export class LiveAppointmentNavigator {
     let observedLoadingDocument = false;
     while (true) {
       requireRemaining(budget);
+      if (budget.tunnelProxyErrorPage && page.url().startsWith("chrome-error://")) {
+        throw new LiveNavigationError("PROXY_TRANSPORT_ERROR");
+      }
       let observation: PageObservation;
       try {
         observation = await this.#observe(page);
