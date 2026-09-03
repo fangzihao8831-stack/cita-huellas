@@ -70,6 +70,20 @@ export async function reconcileRegistry(
         changed = true;
       }
     }
+    if (record.pendingOperation === undefined &&
+      record.state === "active" && record.adsPowerProfileId !== null) {
+      // `active` is only a journaled observation. AdsPower is authoritative on
+      // the next process start; repair a stale local active flag without ever
+      // stopping, deleting, or otherwise mutating the remote profile.
+      const status = await context.readActiveState(record.adsPowerProfileId);
+      if (status === "inactive") {
+        record.state = "ready";
+        changed = true;
+      } else if (status === "unknown") {
+        record.state = "unknown";
+        changed = true;
+      }
+    }
   }
   const beforeUnknown = context.registry.unknownRemoteProfileIds.length;
   context.registry.unknownRemoteProfileIds = context.registry.unknownRemoteProfileIds.filter((id) =>

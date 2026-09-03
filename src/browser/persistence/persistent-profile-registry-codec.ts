@@ -43,8 +43,9 @@ export interface PendingProfileOperation {
  * `adsPowerProfileId: null` is used for a create that is still ambiguous.
  */
 export interface ProfileRegistryRecord {
-  readonly logicalProfileId: string;
-  readonly exitIpHash: string;
+  /** Mutable only under the registry lock during a browser-verified rekey. */
+  logicalProfileId: string;
+  exitIpHash: string;
   adsPowerProfileId: string | null;
   readonly createdAt: number;
   lastUsedAt: number;

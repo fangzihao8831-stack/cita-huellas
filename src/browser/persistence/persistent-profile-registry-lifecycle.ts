@@ -20,6 +20,7 @@ import type {
   AdsPowerProfileClient,
   ObserveProfileState,
   PersistentProfileLease,
+  ProfileIdentityRekeyResult,
   ProfileState,
 } from "./persistent-profile-registry-types.js";
 
@@ -38,6 +39,17 @@ export interface ProfileLifecycleContext {
   ) => Promise<void>;
   readonly readActiveState: (profileId: string) => Promise<ProfileState>;
   readonly observeProfileState: (profileId: string) => ObserveProfileState;
+  /** Runs under the registry lock and changes the logical identity by remote ID. */
+  readonly rekeyPersistedIdentity?: (
+    logicalProfileId: string,
+    remoteProfileId: string,
+    exitAddress: string,
+  ) => Promise<ProfileIdentityRekeyResult>;
+  /** Runs under the registry lock and removes a proven-unused remote profile. */
+  readonly discardPersistedProfile?: (
+    logicalProfileId: string,
+    remoteProfileId: string,
+  ) => Promise<void>;
   readonly pending: (
     kind: RegistryOperationKind,
     now: (() => number) | undefined,
@@ -45,7 +57,7 @@ export interface ProfileLifecycleContext {
   readonly isRetryableMutationError: (error: unknown) => boolean;
 }
 
-type LifecycleMutationKind = "start" | "stop" | "release";
+type LifecycleMutationKind = "start" | "stop" | "release" | "rekey" | "discard";
 
 /**
  * Expose the single-owner AdsPower lease to the runtime boundary. The remote
@@ -57,7 +69,8 @@ export function createPublicLease(
   const record = context.record;
   if (record.adsPowerProfileId === null) throw new AdsPowerProfileUnknownStateError();
   const remoteId = record.adsPowerProfileId;
-  const logicalId = record.logicalProfileId;
+  let logicalId = record.logicalProfileId;
+  let exitIpHash = record.exitIpHash;
   let lifecycle: RegistryLifecycleState = "ready";
   let startResult: AdsPowerStartResult | undefined;
   let closed = false;
@@ -101,9 +114,9 @@ export function createPublicLease(
   }
 
   const lease = {
-    logicalProfileId: logicalId,
-    profileId: logicalId,
-    exitIpHash: record.exitIpHash,
+    get logicalProfileId(): string { return logicalId; },
+    get profileId(): string { return logicalId; },
+    get exitIpHash(): string { return exitIpHash; },
     adsPowerProfileId: remoteId,
     profileAction: context.profileAction,
     phase: "ready" as const,
@@ -262,6 +275,120 @@ export function createPublicLease(
           await context.profileLease.release();
           closed = true;
         });
+      }
+    },
+    rekeyToExitAddress: (exitAddress: string): Promise<ProfileIdentityRekeyResult> => {
+      return enqueueOrJoin("rekey", rekeyOwnedProfile);
+
+      async function rekeyOwnedProfile(): Promise<ProfileIdentityRekeyResult> {
+        return context.withRegistryLock(async () => {
+          if (closed) throw new AdsPowerProfileReleaseUnprovenError();
+          if (context.profileAction !== "CREATED") {
+            throw new Error("ADSPOWER_PROFILE_REKEY_FORBIDDEN");
+          }
+          if (lifecycle !== "active") {
+            throw new AdsPowerProfileUnknownStateError();
+          }
+          if (context.rekeyPersistedIdentity === undefined) {
+            throw new Error("ADSPOWER_PROFILE_REKEY_UNAVAILABLE");
+          }
+          const result = await context.rekeyPersistedIdentity(
+            logicalId,
+            remoteId,
+            exitAddress,
+          );
+          if (result.kind === "REKEYED") {
+            logicalId = result.logicalProfileId;
+            exitIpHash = result.exitIpHash;
+          }
+          return result;
+        });
+      }
+    },
+    discardIfUnused: (): Promise<void> => {
+      return enqueueOrJoin("discard", discardOwnedProfile);
+
+      async function discardOwnedProfile(): Promise<void> {
+        return context.withRegistryLock(async () => {
+          if (closed) return;
+          if (context.profileAction !== "CREATED") {
+            throw new Error("ADSPOWER_PROFILE_DISCARD_FORBIDDEN");
+          }
+          if (context.discardPersistedProfile === undefined) {
+            throw new Error("ADSPOWER_PROFILE_DISCARD_UNAVAILABLE");
+          }
+          await stopBeforeDiscard();
+          lifecycle = "deleting";
+          await context.updatePersistedState(
+            logicalId,
+            "deleting",
+            context.pending("delete", context.now),
+          );
+          try {
+            await context.discardPersistedProfile(logicalId, remoteId);
+          } catch (error) {
+            lifecycle = "unknown";
+            await context.updatePersistedState(
+              logicalId,
+              "unknown",
+              context.pending("delete", context.now),
+            ).catch(() => undefined);
+            throw error;
+          }
+          await context.profileLease.release();
+          closed = true;
+        });
+      }
+
+      async function stopBeforeDiscard(): Promise<void> {
+        if (lifecycle === "ready") {
+          const status = await context.readActiveState(remoteId);
+          if (status !== "inactive") {
+            lifecycle = status === "active" ? "active" : "unknown";
+            throw new AdsPowerProfileUnknownStateError();
+          }
+          return;
+        }
+        if (lifecycle !== "active" && lifecycle !== "starting" && lifecycle !== "unknown") {
+          throw new AdsPowerProfileUnknownStateError();
+        }
+        if (lifecycle === "unknown") {
+          const status = await context.readActiveState(remoteId);
+          if (status === "inactive") {
+            lifecycle = "ready";
+            startResult = undefined;
+          } else {
+            throw new AdsPowerProfileUnknownStateError();
+          }
+        }
+        lifecycle = "stopping";
+        await context.updatePersistedState(
+          logicalId,
+          "stopping",
+          context.pending("stop", context.now),
+        );
+        try {
+          await context.client.stopProfile(remoteId);
+        } catch (error) {
+          if (!context.isRetryableMutationError(error)) {
+            lifecycle = "active";
+            await context.updatePersistedState(logicalId, "active", undefined);
+            throw error;
+          }
+        }
+        const status = await context.readActiveState(remoteId);
+        if (status !== "inactive") {
+          lifecycle = "unknown";
+          await context.updatePersistedState(
+            logicalId,
+            "unknown",
+            context.pending("stop", context.now),
+          );
+          throw new AdsPowerProfileUnknownStateError();
+        }
+        lifecycle = "ready";
+        startResult = undefined;
+        await context.updatePersistedState(logicalId, "ready", undefined);
       }
     },
     close: (): Promise<void> => lease.release(),

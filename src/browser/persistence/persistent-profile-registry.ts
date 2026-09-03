@@ -48,6 +48,7 @@ import {
 import type {
   AdsPowerProfileClient,
   ProfileStore,
+  ProfileIdentityRekeyResult,
   ReadyPersistentProfileLease,
 } from "./persistent-profile-registry-types.js";
 
@@ -58,7 +59,11 @@ const DEFAULT_PROTECTED_IDS = ["k1578wth"] as const;
 const REGISTRY_LOCK_ATTEMPT_MS = 60_000;
 const REGISTRY_LOCK_RETRY_WINDOW_MS = 10 * 60_000;
 
-export type { AdsPowerProfileClient, ReadyPersistentProfileLease } from "./persistent-profile-registry-types.js";
+export type {
+  AdsPowerProfileClient,
+  ProfileIdentityRekeyResult,
+  ReadyPersistentProfileLease,
+} from "./persistent-profile-registry-types.js";
 export type { PersistentProfileLease } from "./persistent-profile-registry-types.js";
 
 export interface AcquirePersistentProfileOptions {
@@ -607,9 +612,121 @@ function createPublicLease(
       updatePersistedState(store, registry, logicalProfileId, state, operation, secret),
     readActiveState: (profileId) => readActiveState(client, profileId),
     observeProfileState: (profileId) => observeProfileState(client, profileId),
+    rekeyPersistedIdentity: (logicalProfileId, remoteProfileId, exitAddress) =>
+      rekeyPersistedIdentity(
+        store,
+        logicalProfileId,
+        remoteProfileId,
+        exitAddress,
+        secret,
+        now,
+      ),
+    discardPersistedProfile: (logicalProfileId, remoteProfileId) =>
+      discardPersistedProfile(
+        store,
+        logicalProfileId,
+        remoteProfileId,
+        client,
+        secret,
+      ),
     pending: (kind, pendingNow) => pending(kind, pendingNow),
     isRetryableMutationError,
   });
+}
+
+/**
+ * Rekey only the profile currently owned by the caller. The caller already
+ * holds the process-wide registry lock; the remote ID check prevents a stale
+ * lease from changing a different mapping after a concurrent recovery.
+ */
+async function rekeyPersistedIdentity(
+  store: ProfileStore,
+  logicalProfileId: string,
+  remoteProfileId: string,
+  exitAddress: string,
+  secret: Uint8Array,
+  now: (() => number) | undefined,
+): Promise<ProfileIdentityRekeyResult> {
+  const key = createPersistentProfileKey({ exitAddress }, secret);
+  const registry = (await loadRegistry(store, secret)).registry;
+  const current = registry.profiles.find((record) =>
+    record.logicalProfileId === logicalProfileId &&
+    record.adsPowerProfileId === remoteProfileId);
+  if (current === undefined) throw new AdsPowerProfileUnknownStateError();
+  const conflict = registry.profiles.find((record) =>
+    record.exitIpHash === key.exitIpHash && record !== current);
+  if (conflict !== undefined) {
+    return Object.freeze({
+      kind: "CONFLICT" as const,
+      existingLogicalProfileId: conflict.logicalProfileId,
+      ...(conflict.adsPowerProfileId === null
+        ? {}
+        : { existingAdsPowerProfileId: conflict.adsPowerProfileId }),
+    });
+  }
+  if (current.logicalProfileId !== key.logicalProfileId ||
+    current.exitIpHash !== key.exitIpHash) {
+    current.logicalProfileId = key.logicalProfileId;
+    current.exitIpHash = key.exitIpHash;
+    current.lastUsedAt = timestamp(now);
+    current.accessSequence = nextAccessSequence(registry);
+    await writeRegistry(store, registry, secret);
+  }
+  return Object.freeze({
+    kind: "REKEYED" as const,
+    logicalProfileId: key.logicalProfileId,
+    exitIpHash: key.exitIpHash,
+  });
+}
+
+/**
+ * Delete one empty CREATED candidate after its profile has been stopped. A
+ * complete catalog absence is the only proof accepted after a mutation error;
+ * otherwise the record remains recoverable and is never silently removed.
+ */
+async function discardPersistedProfile(
+  store: ProfileStore,
+  logicalProfileId: string,
+  remoteProfileId: string,
+  client: AdsPowerProfileClient,
+  secret: Uint8Array,
+): Promise<void> {
+  const registry = (await loadRegistry(store, secret)).registry;
+  const record = registry.profiles.find((candidate) =>
+    candidate.logicalProfileId === logicalProfileId &&
+    candidate.adsPowerProfileId === remoteProfileId);
+  if (record === undefined || record.profileAction !== "CREATED") {
+    throw new AdsPowerProfileUnknownStateError();
+  }
+  // Recheck immediately before the destructive call. The lifecycle helper
+  // already proved inactivity while stopping the browser, but AdsPower can
+  // also be manipulated outside this process between those two operations.
+  // Never turn that race into a delete of a profile that is active or whose
+  // status is unknown.
+  if (await readActiveState(client, remoteProfileId) !== "inactive") {
+    throw new AdsPowerProfileUnknownStateError();
+  }
+  let profiles: readonly AdsPowerProfile[];
+  try {
+    await client.deleteProfile(remoteProfileId);
+    profiles = await client.listAllProfiles();
+  } catch (error) {
+    try {
+      profiles = await client.listAllProfiles();
+    } catch (recoveryError) {
+      throw recoveryError;
+    }
+    if (profiles.some((profile) => profile.profileId === remoteProfileId)) {
+      throw error;
+    }
+  }
+  if (profiles.some((profile) => profile.profileId === remoteProfileId)) {
+    throw new AdsPowerProfileUnknownStateError();
+  }
+  removeRecord(registry, record);
+  registry.unknownRemoteProfileIds = registry.unknownRemoteProfileIds.filter((id) =>
+    id !== remoteProfileId);
+  await writeRegistry(store, registry, secret);
 }
 
 async function updatePersistedState(

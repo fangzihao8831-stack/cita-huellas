@@ -924,4 +924,132 @@ describe("remote AdsPower profile registry", () => {
     );
     expect(client.createCalls).toHaveLength(0);
   });
+
+  it("atomically rekeys a created active profile to the browser's verified exit", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const first = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    await first.start();
+
+    const result = await first.rekeyToExitAddress?.("1.1.1.1");
+
+    expect(result).toMatchObject({
+      kind: "REKEYED",
+      logicalProfileId: expect.stringMatching(/^profile-/),
+      exitIpHash: expect.stringMatching(/^sha256:/),
+    });
+    expect(first.logicalProfileId).not.toBe(createPersistentProfileKey(
+      { exitAddress: "8.8.8.8" },
+      SECRET,
+    ).logicalProfileId);
+    await first.stop();
+    await first.release();
+
+    const reused = await acquire(profileRoot, client, { exitAddress: "1.1.1.1" });
+    expect(reused.profileAction).toBe("REUSED");
+    expect(reused.adsPowerProfileId).toBe(first.adsPowerProfileId);
+    await reused.release();
+  });
+
+  it("reports a rekey conflict without changing either existing mapping", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const first = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    await first.release();
+    const second = await acquire(profileRoot, client, { exitAddress: "1.1.1.1" });
+    await second.release();
+
+    const candidate = await acquire(profileRoot, client, { exitAddress: "9.9.9.9" });
+    await candidate.start();
+    const result = await candidate.rekeyToExitAddress?.("1.1.1.1");
+
+    expect(result).toMatchObject({ kind: "CONFLICT" });
+    expect(candidate.logicalProfileId).not.toBe(first.logicalProfileId);
+    expect(candidate.adsPowerProfileId).not.toBe(first.adsPowerProfileId);
+    await candidate.stop();
+    await candidate.release();
+  });
+
+  it("allows only one concurrent created candidate to claim a browser exit identity", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const first = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    const second = await acquire(profileRoot, client, { exitAddress: "9.9.9.9" });
+    await Promise.all([first.start(), second.start()]);
+
+    const results = await Promise.all([
+      first.rekeyToExitAddress?.("1.1.1.1"),
+      second.rekeyToExitAddress?.("1.1.1.1"),
+    ]);
+    expect(results.filter((result) => result?.kind === "REKEYED")).toHaveLength(1);
+    expect(results.filter((result) => result?.kind === "CONFLICT")).toHaveLength(1);
+
+    const secret = await readFile(join(profileRoot, "installation.secret"));
+    const registry = sanitizeRegistry(
+      JSON.parse(await readFile(join(profileRoot, "registry.v2.json"), "utf8")) as unknown,
+      secret,
+    );
+    const browserKey = createPersistentProfileKey({ exitAddress: "1.1.1.1" }, secret);
+    expect(registry.profiles.filter((record) => record.exitIpHash === browserKey.exitIpHash))
+      .toHaveLength(1);
+
+    await Promise.all([
+      first.stop().then(() => first.release()),
+      second.stop().then(() => second.release()),
+    ]);
+  });
+
+  it("deletes an unused created profile only through its exclusive lease", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const created = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    const remoteId = created.adsPowerProfileId;
+
+    await created.discardIfUnused?.();
+
+    expect(client.profiles.has(remoteId)).toBe(false);
+    const replacement = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    expect(replacement.adsPowerProfileId).not.toBe(remoteId);
+    await replacement.release();
+  });
+
+  it("reconciles a stale active registry state from an inactive AdsPower profile", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const created = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    await created.release();
+    const secret = await readFile(join(profileRoot, "installation.secret"));
+    const key = createPersistentProfileKey({ exitAddress: "8.8.8.8" }, secret);
+    const current = sanitizeRegistry(
+      JSON.parse(await readFile(join(profileRoot, "registry.v2.json"), "utf8")) as unknown,
+      secret,
+    );
+    const record = current.profiles.find((item) => item.logicalProfileId === key.logicalProfileId)!;
+    record.state = "active";
+    await unlink(join(profileRoot, "registry.v2.json"));
+    await writeFile(
+      join(profileRoot, "registry.v2.json"),
+      `${JSON.stringify(createSignedRegistry(
+        current.generation + 1,
+        `tx-${"8".repeat(64)}`,
+        current.profiles,
+        secret,
+        current.unknownRemoteProfileIds,
+      ), null, 2)}\n`,
+    );
+
+    const probe = await acquire(profileRoot, client, { exitAddress: "1.1.1.1" });
+    await probe.release();
+    const repaired = sanitizeRegistry(
+      JSON.parse(await readFile(join(profileRoot, "registry.v2.json"), "utf8")) as unknown,
+      secret,
+    );
+    expect(repaired.profiles.find((item) => item.logicalProfileId === key.logicalProfileId)?.state)
+      .toBe("ready");
+
+    const reused = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    expect(reused.profileAction).toBe("REUSED");
+    expect(reused.adsPowerProfileId).toBe(created.adsPowerProfileId);
+    await reused.release();
+  });
 });

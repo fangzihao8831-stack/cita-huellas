@@ -54,7 +54,28 @@ export interface ReadyPersistentProfileLease {
   readonly release: () => Promise<void>;
   /** Alias useful to runtime owners. */
   readonly close: () => Promise<void>;
+  /**
+   * Atomically changes a newly-created profile's logical identity after the
+   * AdsPower browser proves its actual public exit address.
+   */
+  readonly rekeyToExitAddress?: (
+    exitAddress: string,
+  ) => Promise<ProfileIdentityRekeyResult>;
+  /** Deletes a newly-created profile that has not entered the business site. */
+  readonly discardIfUnused?: () => Promise<void>;
 }
+
+export type ProfileIdentityRekeyResult =
+  | Readonly<{
+      readonly kind: "REKEYED";
+      readonly logicalProfileId: string;
+      readonly exitIpHash: string;
+    }>
+  | Readonly<{
+      readonly kind: "CONFLICT";
+      readonly existingLogicalProfileId?: string;
+      readonly existingAdsPowerProfileId?: string;
+    }>;
 
 export type PersistentProfileLease = ReadyPersistentProfileLease;
 

@@ -10,6 +10,19 @@ export interface ExitIpResolutionOptions {
   readonly timeoutMilliseconds?: number;
 }
 
+export interface ExitIpSampleResolution {
+  /** The only address observed by every sample. */
+  readonly address: string;
+  /** Canonical public addresses, in the order they were observed. */
+  readonly samples: readonly string[];
+  readonly stable: true;
+}
+
+export interface ExitIpSamplingOptions extends ExitIpResolutionOptions {
+  /** Number of sequential observations; production uses the default of three. */
+  readonly sampleCount?: number;
+}
+
 export interface RoutedHttpsResponse {
   readonly status: number;
   readonly body: string;
@@ -62,6 +75,34 @@ export async function resolveExitIdentity<Route>(
     clearTimeout(timeout);
     options.signal?.removeEventListener("abort", abortFromCaller);
   }
+}
+
+/**
+ * Resolve an exit address repeatedly through one supplied transport.  The
+ * caller decides what "one transport" means (for example one AdsPower
+ * BrowserContext); this helper deliberately does not run samples in
+ * parallel, because parallel proxy connections may hide rotation.
+ */
+export async function resolveExitIdentitySamples<Route>(
+  route: Route,
+  observer: ExitAddressObserver<Route>,
+  options: ExitIpSamplingOptions = {},
+): Promise<ExitIpSampleResolution> {
+  const sampleCount = options.sampleCount ?? 3;
+  if (!Number.isSafeInteger(sampleCount) || sampleCount < 3 || sampleCount > 5) {
+    throw new Error("INVALID_EXIT_IP_SAMPLE_COUNT");
+  }
+  const samples: string[] = [];
+  for (let index = 0; index < sampleCount; index += 1) {
+    const { address } = await resolveExitIdentity(route, observer, options);
+    samples.push(address);
+  }
+  if (new Set(samples).size !== 1) throw new Error("EXIT_IP_UNSTABLE");
+  return Object.freeze({
+    address: samples[0]!,
+    samples: Object.freeze(samples),
+    stable: true as const,
+  });
 }
 
 export function createCloudflareExitIpObserver<Route>(
