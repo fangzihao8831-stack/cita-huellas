@@ -39,6 +39,9 @@ export type AdsPowerProxyInput =
   | null
   | undefined;
 
+/** Desktop operating systems supported by AdsPower's random UA selector. */
+export type AdsPowerBrowserSystem = "windows" | "macos" | "linux";
+
 export interface AdsPowerProfile {
   readonly profileId: string;
   readonly profileNo: string;
@@ -81,6 +84,8 @@ export interface AdsPowerProfileStatus {
 export interface AdsPowerCreateProfileInput {
   readonly proxy?: AdsPowerProxyInput;
   readonly fingerprintConfig?: Readonly<Record<string, unknown>>;
+  /** Desktop systems eligible for a newly-generated random fingerprint. */
+  readonly browserSystems?: readonly AdsPowerBrowserSystem[];
   /** Optional non-secret ownership marker. One is generated when omitted. */
   readonly marker?: string;
 }

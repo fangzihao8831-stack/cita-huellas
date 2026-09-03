@@ -226,7 +226,7 @@ describe("AdsPower Local API V2 client", () => {
     });
   });
 
-  it("defaults new profiles to random desktop Chrome systems only", async () => {
+  it("defaults new profiles to random Windows desktop Chrome systems only", async () => {
     const fake = fakeFetch([jsonResponse({
       code: 0,
       data: { profile_id: "desktop-profile", profile_no: "17" },
@@ -249,10 +249,6 @@ describe("AdsPower Local API V2 client", () => {
           ua_system_version: [
             "Windows 10",
             "Windows 11",
-            "Mac OS X 11",
-            "Mac OS X 12",
-            "Mac OS X 13",
-            "Linux",
           ],
         },
         browser_kernel_config: {
@@ -263,6 +259,50 @@ describe("AdsPower Local API V2 client", () => {
     });
     const fingerprintConfig = requestBody(fake.requests[0]!).fingerprint_config;
     expect(JSON.stringify(fingerprintConfig)).not.toMatch(/Android|iOS/);
+  });
+
+  it("expands selected desktop systems into the AdsPower random fingerprint list", async () => {
+    const fake = fakeFetch([jsonResponse({
+      code: 0,
+      data: { profile_id: "selected-desktop-profile", profile_no: "18" },
+    })]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      marker: () => "selected-desktop-profile-marker",
+      fetch: fake.fetch,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    await client.createProfile({ browserSystems: ["macos", "linux"] });
+
+    expect(requestBody(fake.requests[0]!)).toMatchObject({
+      fingerprint_config: {
+        automatic_timezone: "1",
+        random_ua: {
+          ua_browser: ["chrome"],
+          ua_system_version: ["Mac OS X 11", "Mac OS X 12", "Mac OS X 13", "Linux"],
+        },
+        browser_kernel_config: { type: "chrome", version: "ua_auto" },
+      },
+    });
+    expect(JSON.stringify(requestBody(fake.requests[0]!).fingerprint_config)).not.toMatch(/Android|iOS/);
+  });
+
+  it("rejects inherited or unknown browser system names", async () => {
+    const fake = fakeFetch([]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      marker: () => "invalid-desktop-profile-marker",
+      fetch: fake.fetch,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    await expect(client.createProfile({
+      browserSystems: ["toString"] as never,
+    })).rejects.toThrow("BROWSER_SYSTEMS_INVALID");
+    expect(fake.requests).toHaveLength(0);
   });
 
   it("generates a different non-secret marker for each default create", async () => {

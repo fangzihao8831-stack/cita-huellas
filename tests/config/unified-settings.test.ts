@@ -35,11 +35,13 @@ describe("unified settings schema v2", () => {
     expect(settings.profiles).toEqual({
       maxProfiles: 15,
       protectedIds: ["k1578wth"],
+      browserSystems: ["windows"],
     });
     expect(Object.isFrozen(settings)).toBe(true);
     expect(Object.isFrozen(settings.runtime)).toBe(true);
     expect(Object.isFrozen(settings.profiles)).toBe(true);
     expect(Object.isFrozen(settings.profiles.protectedIds)).toBe(true);
+    expect(Object.isFrozen(settings.profiles.browserSystems)).toBe(true);
 
     const document = JSON.parse(await readFile(join(root, "settings.local.json"), "utf8"));
     expect(document.schemaVersion).toBe(2);
@@ -50,6 +52,7 @@ describe("unified settings schema v2", () => {
     expect(document.network).not.toHaveProperty("proxyType");
     expect(document.profiles).not.toHaveProperty("enabled");
     expect(document.profiles.protectedIds.value).toEqual(["k1578wth"]);
+    expect(document.profiles.browserSystems.value).toEqual(["windows"]);
   });
 
   it("canonicalizes annotations during load and accepts caseLimit null", async () => {
@@ -115,6 +118,7 @@ describe("unified settings schema v2", () => {
     expect(migrated.network).not.toHaveProperty("proxyType");
     expect(migrated.profiles).not.toHaveProperty("enabled");
     expect(migrated.profiles.protectedIds.value).toEqual(["k1578wth"]);
+    expect(migrated.profiles.browserSystems.value).toEqual(["windows"]);
     expect(migrated.runtime.concurrentBrowsers.value).toBe(4);
     expect(migrated.network.routeCooldownSeconds.value).toBe(840);
     expect(migrated.autoVerification.apiKey.value).toBe("v1-key");
@@ -167,6 +171,59 @@ describe("unified settings schema v2", () => {
     });
   });
 
+  it("migrates a v2 settings file missing browserSystems and rewrites the new field", async () => {
+    const root = await workspace();
+    await loadUnifiedSettings(root);
+    const path = join(root, "settings.local.json");
+    const document = JSON.parse(await readFile(path, "utf8"));
+    delete document.profiles.browserSystems;
+    await writeFile(path, JSON.stringify(document));
+
+    const settings = await loadUnifiedSettings(root);
+
+    expect(settings.profiles.browserSystems).toEqual(["windows"]);
+    const rewritten = JSON.parse(await readFile(path, "utf8"));
+    expect(rewritten.profiles.browserSystems.value).toEqual(["windows"]);
+  });
+
+  it("accepts selected desktop systems in the unified settings snapshot", async () => {
+    const root = await workspace();
+    const defaults = await loadUnifiedSettings(root);
+
+    await writeUnifiedSettings(root, {
+      ...defaults,
+      profiles: {
+        ...defaults.profiles,
+        browserSystems: ["windows", "macos", "linux"],
+      },
+    });
+
+    await expect(loadUnifiedSettings(root)).resolves.toMatchObject({
+      profiles: { browserSystems: ["windows", "macos", "linux"] },
+    });
+  });
+
+  it.each([
+    ["empty", []],
+    ["null", null],
+    ["mobile", ["android"]],
+    ["mobile case", ["iOS"]],
+    ["unknown", ["chromeos"]],
+    ["duplicate", ["windows", "windows"]],
+    ["non-string", ["windows", 42]],
+  ])("rejects invalid browser systems: %s", async (_label, browserSystems) => {
+    const root = await workspace();
+    const defaults = await loadUnifiedSettings(root);
+
+    await expect(writeUnifiedSettings(root, {
+      ...defaults,
+      profiles: {
+        ...defaults.profiles,
+        browserSystems,
+      },
+    } as never)).rejects.toThrow("INVALID_UNIFIED_SETTINGS:profiles.browserSystems");
+  });
+
   it("keeps protected IDs out of the editable field catalog", () => {
     expect(UNIFIED_SETTINGS_DEFINITIONS.some(({ path }) => path === "profiles.protectedIds")).toBe(false);
   });
@@ -210,6 +267,7 @@ describe("unified settings schema v2", () => {
     expect(settings.profiles).toEqual({
       maxProfiles: 2,
       protectedIds: ["k1578wth", "custom-profile-2"],
+      browserSystems: ["windows"],
     });
   });
 
@@ -417,7 +475,11 @@ describe("unified settings schema v2", () => {
       attemptIntervalSeconds: 15,
     });
     expect(settings.network).toEqual({ mode: "direct-then-proxy", routeCooldownSeconds: 300 });
-    expect(settings.profiles).toEqual({ maxProfiles: 15, protectedIds: ["k1578wth"] });
+    expect(settings.profiles).toEqual({
+      maxProfiles: 15,
+      protectedIds: ["k1578wth"],
+      browserSystems: ["windows"],
+    });
     expect(settings.debug).toBe(true);
   });
 });

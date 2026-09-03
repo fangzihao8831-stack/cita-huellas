@@ -27,6 +27,7 @@ import {
   type LiveBrowserRuntimeOwner,
 } from "../browser/profile/persistent-live-context.js";
 import type { ReadyPersistentProfileLease } from "../browser/persistence/index.js";
+import type { AdsPowerBrowserSystem } from "../browser/adspower/adspower-types.js";
 import {
   createIsolatedLiveRunContext,
   type RunBoundBrowserContext,
@@ -51,7 +52,9 @@ export const LIVE_WEBRTC_IP_ISOLATION_ARGUMENT =
 export type LiveBrowserPersistentProfileSettings = Pick<
   LiveNetworkSettings,
   "persistentProfiles" | "maxPersistentProfiles" | "onExitIpChange"
->;
+> & {
+  readonly browserSystems?: readonly AdsPowerBrowserSystem[];
+};
 
 export interface OpenLiveBrowserRuntimeInput {
   readonly route: LiveNetworkRoute;
@@ -178,6 +181,9 @@ export async function openLiveBrowserRuntime(
       profileLease = await acquireReadyProfile({
           exitAddress: identity.address,
           maxPersistentProfiles: input.profileSettings.maxPersistentProfiles,
+          ...(input.profileSettings.browserSystems === undefined
+            ? {}
+            : { browserSystems: input.profileSettings.browserSystems }),
           onExitIpChange: input.profileSettings.onExitIpChange,
       }, {}, input.signal);
       throwIfOpenAborted(input.signal);

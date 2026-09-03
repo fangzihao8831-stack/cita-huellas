@@ -44,6 +44,11 @@ function parseValue(definition: typeof UNIFIED_SETTINGS_DEFINITIONS[number], sou
     if (source === "false") return false;
   }
   if (definition.kind === "enum" && definition.choices?.includes(source)) return source;
+  if (definition.kind === "enum-list") {
+    const values = source.split(",").map((item) => item.trim());
+    if (values.length > 0 && values.every((item) => definition.choices!.includes(item)) &&
+      new Set(values).size === values.length) return values;
+  }
   if (definition.kind === "nullable-integer" && source === "null") return null;
   if ((definition.kind === "integer" || definition.kind === "nullable-integer") && /^\d+$/.test(source)) {
     const value = Number(source);

@@ -17,6 +17,7 @@ import {
 } from "../../../src/browser/persistence/index.js";
 import type {
   AdsPowerCreatedProfile,
+  AdsPowerCreateProfileInput,
   AdsPowerProfile,
   AdsPowerProfileStatus,
   AdsPowerProxyInput,
@@ -61,7 +62,11 @@ class FakeAdsPower implements AdsPowerProfileClient {
   readonly calls: string[] = [];
   readonly deleteCalls: string[] = [];
   readonly updateCalls: Array<{ id: string; proxy: AdsPowerProxyInput }> = [];
-  readonly createCalls: Array<{ marker: string; proxy: AdsPowerProxyInput }> = [];
+  readonly createCalls: Array<{
+    marker: string;
+    proxy: AdsPowerProxyInput;
+    browserSystems?: readonly string[];
+  }> = [];
   createError: unknown;
   updateError: unknown;
   startError: unknown;
@@ -74,10 +79,15 @@ class FakeAdsPower implements AdsPowerProfileClient {
     return [...this.profiles.values()];
   }
 
-  async createProfile(input: { readonly proxy?: AdsPowerProxyInput; readonly marker?: string }): Promise<AdsPowerCreatedProfile> {
+  async createProfile(input: AdsPowerCreateProfileInput): Promise<AdsPowerCreatedProfile> {
     this.calls.push("create");
     const marker = input.marker ?? "marker-missing";
-    this.createCalls.push({ marker, proxy: input.proxy });
+    const browserSystems = input.browserSystems;
+    this.createCalls.push({
+      marker,
+      proxy: input.proxy,
+      ...(browserSystems === undefined ? {} : { browserSystems }),
+    });
     if (this.createError !== undefined) throw this.createError;
     const profileId = `remote-${this.nextId++}`;
     this.profiles.set(profileId, makeProfile(profileId, marker, input.proxy));
@@ -234,6 +244,38 @@ describe("remote AdsPower profile registry", () => {
     expect(second.adsPowerProfileId).toBe(first.adsPowerProfileId);
     expect(second.profileAction).toBe("REUSED");
     expect(client.createCalls).toHaveLength(1);
+    await second.release();
+  });
+
+  it("forwards selected desktop systems only when creating a new remote profile", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+
+    const lease = await acquire(profileRoot, client, {
+      browserSystems: ["macos", "linux"],
+    });
+
+    expect(client.createCalls).toHaveLength(1);
+    expect(client.createCalls[0]?.browserSystems).toEqual(["macos", "linux"]);
+    await lease.release();
+  });
+
+  it("does not change the fingerprint systems when reusing an existing profile", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+
+    const first = await acquire(profileRoot, client, {
+      browserSystems: ["windows"],
+    });
+    await first.release();
+
+    const second = await acquire(profileRoot, client, {
+      browserSystems: ["linux"],
+    });
+
+    expect(second.profileAction).toBe("REUSED");
+    expect(client.createCalls).toHaveLength(1);
+    expect(client.createCalls[0]?.browserSystems).toEqual(["windows"]);
     await second.release();
   });
 

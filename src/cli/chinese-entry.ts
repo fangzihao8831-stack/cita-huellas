@@ -162,6 +162,7 @@ function formatSettingValue(value: unknown, field: UnifiedSettingsFieldDefinitio
   if (value === null) return "全部（null）";
   if (value === undefined || value === "") return "未设置";
   if (typeof value === "boolean") return value ? "开启" : "关闭";
+  if (Array.isArray(value)) return value.length === 0 ? "未设置" : value.join(", ");
   return typeof value === "string" || typeof value === "number" ? String(value) : "未知";
 }
 
@@ -169,6 +170,7 @@ function valuePrompt(field: UnifiedSettingsFieldDefinition): string {
   if (field.kind === "nullable-integer") return `请输入 ${field.minimum}-${field.maximum} 的整数，或输入 null 表示全部（输入“取消”返回）：`;
   if (field.kind === "integer") return `请输入 ${field.minimum}-${field.maximum} 的整数：`;
   if (field.kind === "enum") return `请输入 ${field.choices!.join(" / ")}：`;
+  if (field.kind === "enum-list") return `请输入一个或多个系统（${field.choices!.join("、")}，用逗号分隔）：`;
   if (field.kind === "boolean") return "请输入 true（开启）或 false（关闭）：";
   return field.kind === "secret" ? "请输入新值；直接回车表示关闭（输入内容不会显示在摘要中）：" : "请输入新值；直接回车表示关闭：";
 }
@@ -177,6 +179,11 @@ function isValidMenuValue(field: UnifiedSettingsFieldDefinition, value: string):
   if (field.kind === "string" || field.kind === "secret") return !/[\0\r\n]/.test(value);
   if (field.kind === "boolean") return value === "true" || value === "false";
   if (field.kind === "enum") return field.choices!.includes(value);
+  if (field.kind === "enum-list") {
+    const values = value.split(",").map((item) => item.trim());
+    return values.length > 0 && values.every((item) => field.choices!.includes(item)) &&
+      new Set(values).size === values.length;
+  }
   if (field.kind === "nullable-integer" && value === "null") return true;
   if (!/^\d+$/.test(value)) return false;
   const number = Number(value);

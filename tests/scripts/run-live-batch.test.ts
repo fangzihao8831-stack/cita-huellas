@@ -186,6 +186,26 @@ describe("live batch active identity wiring", () => {
     });
     expect(active.forAttempt(applicant)).toEqual(applicant);
   });
+  it("maps configured desktop systems into the live profile settings", () => {
+    const settings = liveNetworkSettingsFromUnifiedSettings({
+      schemaVersion: 2,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
+      network: { mode: "proxy-only", routeCooldownSeconds: 300 },
+      profiles: {
+        maxProfiles: 15,
+        protectedIds: ["k1578wth"],
+        browserSystems: ["macos", "linux"],
+      },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    });
+
+    expect(settings).toMatchObject({
+      browserSystems: ["macos", "linux"],
+    });
+  });
+
 });
 
 describe("durable confirmation handlers", () => {

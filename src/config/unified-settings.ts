@@ -9,12 +9,18 @@ import {
 } from "./unified-settings-definitions.js";
 
 export type UnifiedNetworkMode = typeof C.networkModes[number];
+export type UnifiedBrowserSystem = typeof C.browserSystems[number];
 
 export interface UnifiedSettingsSnapshot {
   readonly schemaVersion: 2;
   readonly runtime: Readonly<{ concurrentBrowsers: number; caseLimit: number | null; attemptIntervalSeconds: number }>;
   readonly network: Readonly<{ mode: UnifiedNetworkMode; routeCooldownSeconds: number }>;
-  readonly profiles: Readonly<{ maxProfiles: number; protectedIds: readonly string[] }>;
+  readonly profiles: Readonly<{
+    maxProfiles: number;
+    protectedIds: readonly string[];
+    /** Systems used only when a new AdsPower profile is created. */
+    browserSystems?: readonly UnifiedBrowserSystem[];
+  }>;
   readonly autoVerification: Readonly<{ username: string; apiKey: string }>;
   readonly discordWebhook: string;
   readonly debug: boolean;
@@ -161,7 +167,12 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
   if (root.schemaVersion !== 2) invalid("schemaVersion");
   const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
   const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
-  const profiles = objectAt(root.profiles, "profiles", ["maxProfiles", "protectedIds"]);
+  const profiles = objectAt(
+    root.profiles,
+    "profiles",
+    ["maxProfiles", "protectedIds", "browserSystems"],
+    ["maxProfiles", "protectedIds"],
+  );
   const verification = objectAt(root.autoVerification, "autoVerification", ["username", "apiKey"]);
   return validateSnapshot({
     schemaVersion: 2,
@@ -177,6 +188,9 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
     profiles: {
       maxProfiles: leaf(profiles.maxProfiles, "profiles.maxProfiles"),
       protectedIds: leaf(profiles.protectedIds, "profiles.protectedIds"),
+      browserSystems: profiles.browserSystems === undefined
+        ? D.profiles.browserSystems
+        : leaf(profiles.browserSystems, "profiles.browserSystems"),
     },
     autoVerification: { username: leaf(verification.username, "autoVerification.username"), apiKey: leaf(verification.apiKey, "autoVerification.apiKey") },
     discordWebhook: leaf(root.discordWebhook, "discordWebhook"), debug: leaf(root.debug, "debug"),
@@ -202,6 +216,7 @@ function migrateV1Document(root: Record<string, unknown>): UnifiedSettingsSnapsh
     profiles: {
       maxProfiles: migratedMaxProfiles(leaf(profiles.maxProfiles, "profiles.maxProfiles")),
       protectedIds: D.profiles.protectedIds,
+      browserSystems: D.profiles.browserSystems,
     },
     autoVerification: {
       username: leaf(verification.username, "autoVerification.username"),
@@ -225,7 +240,12 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
   if (root.schemaVersion !== 2) invalid("schemaVersion");
   const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
   const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
-  const profiles = objectAt(root.profiles, "profiles", ["maxProfiles", "protectedIds"]);
+  const profiles = objectAt(
+    root.profiles,
+    "profiles",
+    ["maxProfiles", "protectedIds", "browserSystems"],
+    ["maxProfiles", "protectedIds"],
+  );
   const verification = objectAt(root.autoVerification, "autoVerification", ["username", "apiKey"]);
   const username = stringAt(verification.username, "autoVerification.username");
   const apiKey = stringAt(verification.apiKey, "autoVerification.apiKey");
@@ -246,6 +266,12 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
     profiles: {
       maxProfiles: integerAt(profiles.maxProfiles, "profiles.maxProfiles", C.maxProfiles.minimum, C.maxProfiles.maximum),
       protectedIds: protectedIdsAt(profiles.protectedIds, "profiles.protectedIds"),
+      browserSystems: browserSystemsAt(
+        profiles.browserSystems === undefined
+          ? D.profiles.browserSystems
+          : profiles.browserSystems,
+        "profiles.browserSystems",
+      ),
     },
     autoVerification: { username, apiKey }, discordWebhook, debug: booleanAt(root.debug, "debug"),
   });
@@ -256,7 +282,14 @@ function toDocument(s: UnifiedSettingsSnapshot): unknown {
   return { schemaVersion: 2,
     runtime: { concurrentBrowsers: annotated(s.runtime.concurrentBrowsers, A.runtime.concurrentBrowsers), caseLimit: annotated(s.runtime.caseLimit, A.runtime.caseLimit), attemptIntervalSeconds: annotated(s.runtime.attemptIntervalSeconds, A.runtime.attemptIntervalSeconds) },
     network: { mode: annotated(s.network.mode, A.network.mode), routeCooldownSeconds: annotated(s.network.routeCooldownSeconds, A.network.routeCooldownSeconds) },
-    profiles: { maxProfiles: annotated(s.profiles.maxProfiles, A.profiles.maxProfiles), protectedIds: annotated(s.profiles.protectedIds, A.profiles.protectedIds) },
+    profiles: {
+      maxProfiles: annotated(s.profiles.maxProfiles, A.profiles.maxProfiles),
+      protectedIds: annotated(s.profiles.protectedIds, A.profiles.protectedIds),
+      browserSystems: annotated(
+        s.profiles.browserSystems ?? D.profiles.browserSystems,
+        A.profiles.browserSystems,
+      ),
+    },
     autoVerification: { username: annotated(s.autoVerification.username, A.autoVerification.username), apiKey: annotated(s.autoVerification.apiKey, A.autoVerification.apiKey) },
     discordWebhook: annotated(s.discordWebhook, A.discordWebhook), debug: annotated(s.debug, A.debug) };
 }
@@ -278,7 +311,7 @@ async function optionalText(path: string): Promise<string> { try { return await 
 async function optionalJson(path: string): Promise<Record<string, unknown>> { const source = await optionalText(path); if (!source) return {}; try { const value = JSON.parse(source); return objectAt(value, path, Object.keys(value)); } catch { throw new Error(`INVALID_LEGACY_CONFIG:${path}`); } }
 function parseEnv(source: string): Record<string, string> { const out: Record<string, string> = {}; for (const line of source.split(/\r?\n/)) { const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line); if (!match) continue; let v = match[2] ?? ""; if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1); out[match[1]!] = v; } return out; }
 function leaf(value: unknown, path: string): unknown { const record = objectAt(value, path, ["value", "annotation"]); if (typeof record.annotation !== "string") invalid(`${path}.annotation`); return record.value; }
-function objectAt(value: unknown, path: string, keys: readonly string[]): Record<string, unknown> { if (typeof value !== "object" || value === null || Array.isArray(value)) invalid(path); const record = value as Record<string, unknown>; for (const key of Object.keys(record)) if (!keys.includes(key)) invalid(path === "settings" ? key : `${path}.${key}`); for (const key of keys) if (!(key in record)) invalid(path === "settings" ? key : `${path}.${key}`); return record; }
+function objectAt(value: unknown, path: string, keys: readonly string[], requiredKeys: readonly string[] = keys): Record<string, unknown> { if (typeof value !== "object" || value === null || Array.isArray(value)) invalid(path); const record = value as Record<string, unknown>; for (const key of Object.keys(record)) if (!keys.includes(key)) invalid(path === "settings" ? key : `${path}.${key}`); for (const key of requiredKeys) if (!(key in record)) invalid(path === "settings" ? key : `${path}.${key}`); return record; }
 function integerAt(value: unknown, path: string, min: number, max: number): number { if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) invalid(path); return value; }
 function stringAt(value: unknown, path: string): string { if (typeof value !== "string" || /[\0\r\n]/.test(value)) invalid(path); return value.trim(); }
 function booleanAt(value: unknown, path: string): boolean { if (typeof value !== "boolean") invalid(path); return value; }
@@ -288,6 +321,12 @@ function protectedIdsAt(value: unknown, path: string): readonly string[] {
     typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)
   ) || new Set(value).size !== value.length) invalid(path);
   return value.slice();
+}
+function browserSystemsAt(value: unknown, path: string): readonly UnifiedBrowserSystem[] {
+  if (!Array.isArray(value) || value.length === 0 || value.some((system) =>
+    typeof system !== "string" || !C.browserSystems.includes(system as UnifiedBrowserSystem)
+  ) || new Set(value).size !== value.length) invalid(path);
+  return value.slice() as UnifiedBrowserSystem[];
 }
 function validateWebhook(value: string): void { let url: URL; try { url = new URL(value); } catch { invalid("discordWebhook"); } const hosts = new Set(["discord.com", "canary.discord.com", "ptb.discord.com", "discordapp.com", "canary.discordapp.com", "ptb.discordapp.com"]); if (url.protocol !== "https:" || !hosts.has(url.hostname.toLowerCase()) || url.port || url.username || url.password || url.search || url.hash || !/^\/api(?:\/v\d+)?\/webhooks\/\d+\/[^/]+$/.test(url.pathname)) invalid("discordWebhook"); }
 function mask(value: string): string { return value === "" ? "" : "********"; }

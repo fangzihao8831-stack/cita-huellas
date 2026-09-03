@@ -25,6 +25,7 @@ import {
 } from "./adspower-response-parsers.js";
 import type {
   AdsPowerApiClientOptions,
+  AdsPowerBrowserSystem,
   AdsPowerCreatedProfile,
   AdsPowerCreateProfileInput,
   AdsPowerCreateProfileRequest,
@@ -56,24 +57,12 @@ const DEFAULT_MAX_RATE_LIMIT_RETRIES = 3;
 const DEFAULT_RETRY_DELAY_MS = 1_000;
 const DEFAULT_REQUEST_INTERVAL_MS = 500;
 const DEFAULT_LIST_INTERVAL_MS = 1_000;
-const DEFAULT_FINGERPRINT_CONFIG = Object.freeze({
-  automatic_timezone: "1",
-  random_ua: Object.freeze({
-    ua_browser: Object.freeze(["chrome"]),
-    ua_system_version: Object.freeze([
-      "Windows 10",
-      "Windows 11",
-      "Mac OS X 11",
-      "Mac OS X 12",
-      "Mac OS X 13",
-      "Linux",
-    ]),
-  }),
-  browser_kernel_config: Object.freeze({
-    type: "chrome",
-    version: "ua_auto",
-  }),
-}) satisfies Readonly<Record<string, unknown>>;
+const DEFAULT_BROWSER_SYSTEMS = Object.freeze(["windows"] as const);
+const DESKTOP_SYSTEM_UA_VERSIONS: Readonly<Record<AdsPowerBrowserSystem, readonly string[]>> = Object.freeze({
+  windows: Object.freeze(["Windows 10", "Windows 11"]),
+  macos: Object.freeze(["Mac OS X 11", "Mac OS X 12", "Mac OS X 13"]),
+  linux: Object.freeze(["Linux"]),
+});
 
 const API_PREFIX = "/api/v2/browser-profile";
 
@@ -225,7 +214,8 @@ export class AdsPowerApiClient {
     return this.#enqueue("create", async () => {
       const marker = input.marker ?? this.#marker();
       assertMarker(marker);
-      const fingerprintConfig = input.fingerprintConfig ?? DEFAULT_FINGERPRINT_CONFIG;
+      const fingerprintConfig = input.fingerprintConfig ??
+        fingerprintConfigForBrowserSystems(input.browserSystems);
       assertFingerprintConfig(fingerprintConfig);
       const request: AdsPowerCreateProfileRequest = {
         group_id: "0",
@@ -537,6 +527,34 @@ function assertProfileIds(values: readonly string[]): void {
 function assertMarker(value: string): void {
   if (typeof value !== "string" || value.trim() === "" || value.length > 100 ||
     /[\0\r\n]/.test(value)) throw new AdsPowerApiError("create", "MARKER_INVALID");
+}
+
+function fingerprintConfigForBrowserSystems(
+  systems: readonly AdsPowerBrowserSystem[] | undefined,
+): Readonly<Record<string, unknown>> {
+  const selected = systems ?? DEFAULT_BROWSER_SYSTEMS;
+  assertBrowserSystems(selected);
+  const uaSystemVersions = selected.flatMap((system) =>
+    DESKTOP_SYSTEM_UA_VERSIONS[system]);
+  return Object.freeze({
+    automatic_timezone: "1",
+    random_ua: Object.freeze({
+      ua_browser: Object.freeze(["chrome"]),
+      ua_system_version: Object.freeze(uaSystemVersions),
+    }),
+    browser_kernel_config: Object.freeze({
+      type: "chrome",
+      version: "ua_auto",
+    }),
+  });
+}
+
+function assertBrowserSystems(value: readonly AdsPowerBrowserSystem[]): void {
+  if (!Array.isArray(value) || value.length === 0 || value.some((system) =>
+    typeof system !== "string" || !Object.hasOwn(DESKTOP_SYSTEM_UA_VERSIONS, system)
+  ) || new Set(value).size !== value.length) {
+    throw new AdsPowerApiError("create", "BROWSER_SYSTEMS_INVALID");
+  }
 }
 
 function assertFingerprintConfig(value: Readonly<Record<string, unknown>>): void {
