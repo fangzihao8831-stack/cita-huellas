@@ -226,6 +226,45 @@ describe("AdsPower Local API V2 client", () => {
     });
   });
 
+  it("defaults new profiles to random desktop Chrome systems only", async () => {
+    const fake = fakeFetch([jsonResponse({
+      code: 0,
+      data: { profile_id: "desktop-profile", profile_no: "17" },
+    })]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      marker: () => "desktop-profile-marker",
+      fetch: fake.fetch,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    await client.createProfile();
+
+    expect(requestBody(fake.requests[0]!)).toMatchObject({
+      fingerprint_config: {
+        automatic_timezone: "1",
+        random_ua: {
+          ua_browser: ["chrome"],
+          ua_system_version: [
+            "Windows 10",
+            "Windows 11",
+            "Mac OS X 11",
+            "Mac OS X 12",
+            "Mac OS X 13",
+            "Linux",
+          ],
+        },
+        browser_kernel_config: {
+          type: "chrome",
+          version: "ua_auto",
+        },
+      },
+    });
+    const fingerprintConfig = requestBody(fake.requests[0]!).fingerprint_config;
+    expect(JSON.stringify(fingerprintConfig)).not.toMatch(/Android|iOS/);
+  });
+
   it("generates a different non-secret marker for each default create", async () => {
     const fake = fakeFetch([
       jsonResponse({ code: 0, data: { profile_id: "new-1", profile_no: "1" } }),

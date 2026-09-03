@@ -58,6 +58,21 @@ const DEFAULT_REQUEST_INTERVAL_MS = 500;
 const DEFAULT_LIST_INTERVAL_MS = 1_000;
 const DEFAULT_FINGERPRINT_CONFIG = Object.freeze({
   automatic_timezone: "1",
+  random_ua: Object.freeze({
+    ua_browser: Object.freeze(["chrome"]),
+    ua_system_version: Object.freeze([
+      "Windows 10",
+      "Windows 11",
+      "Mac OS X 11",
+      "Mac OS X 12",
+      "Mac OS X 13",
+      "Linux",
+    ]),
+  }),
+  browser_kernel_config: Object.freeze({
+    type: "chrome",
+    version: "ua_auto",
+  }),
 }) satisfies Readonly<Record<string, unknown>>;
 
 const API_PREFIX = "/api/v2/browser-profile";
