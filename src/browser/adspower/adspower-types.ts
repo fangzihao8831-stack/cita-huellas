@@ -1,3 +1,5 @@
+import type { AdsPowerApiOperation } from "./adspower-errors.js";
+
 /** The proxy values accepted by AdsPower's V2 user_proxy_config field. */
 export type AdsPowerProxyProtocol = "http" | "https" | "socks5";
 
@@ -115,6 +117,19 @@ export interface AdsPowerApiClientOptions {
   readonly marker?: () => string;
   /** Test injection for deterministic list-spacing assertions. */
   readonly now?: () => number;
+  /** Optional request scheduler; production defaults to the process scheduler. */
+  readonly scheduler?: AdsPowerRequestScheduler;
+}
+
+/** Coordinates Local API requests shared by production AdsPower consumers. */
+export interface AdsPowerRequestScheduler {
+  schedule<T>(
+    operation: AdsPowerApiOperation,
+    listIntervalMs: number,
+    now: () => number,
+    delay: (milliseconds: number) => Promise<void>,
+    task: () => Promise<T>,
+  ): Promise<T>;
 }
 
 export interface AdsPowerListProfilesRequest {

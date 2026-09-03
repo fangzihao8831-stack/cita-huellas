@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 
 import {
   AdsPowerApiError,
-  AdsPowerApiClient,
+  getDefaultAdsPowerApiClient,
   type AdsPowerCreatedProfile,
   type AdsPowerProfile,
   type AdsPowerProfileStatus,
@@ -99,7 +99,7 @@ export async function acquirePersistentProfile(
   const protectedIds = resolveProtectedIds(options.protectedIds);
   const store = await prepareStore(resolveProfileRoot(options));
   const installationSecret = await loadOrCreateInstallationSecret(store);
-  const client = options.client ?? options.adsPowerClient ?? new AdsPowerApiClient();
+  const client = options.client ?? options.adsPowerClient ?? getDefaultAdsPowerApiClient();
   const registryLease = await acquireRegistryLease(store, installationSecret);
 
   try {
@@ -804,7 +804,7 @@ function isAdsPowerUserProxyConfig(value: unknown): value is AdsPowerUserProxyCo
 }
 
 function isRetryableMutationError(error: unknown): boolean {
-  return error instanceof AdsPowerApiError && error.retryable;
+  return error instanceof AdsPowerApiError && error.retryable && error.ambiguous;
 }
 
 function isNodeError(error: unknown, code: string): boolean {

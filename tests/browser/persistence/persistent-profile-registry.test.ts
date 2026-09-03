@@ -34,7 +34,10 @@ const SECRET = Buffer.alloc(32, 0x33);
 const roots: string[] = [];
 
 function retryableError(operation: "create" | "update" | "start" | "stop" | "delete"): AdsPowerApiError {
-  return new AdsPowerApiError(operation, "TIMEOUT", { retryable: true });
+  return new AdsPowerApiError(operation, "TIMEOUT", {
+    retryable: true,
+    ambiguous: true,
+  });
 }
 
 function definitiveError(operation: "create" | "update" | "start" | "stop" | "delete"): AdsPowerApiError {

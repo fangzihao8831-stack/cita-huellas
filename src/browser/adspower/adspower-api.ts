@@ -34,6 +34,7 @@ import type {
   AdsPowerProfilePage,
   AdsPowerProfileStatus,
   AdsPowerProxyInput,
+  AdsPowerRequestScheduler,
   AdsPowerStartOptions,
   AdsPowerStartResult,
   AdsPowerStartProfileRequest,
@@ -61,6 +62,64 @@ const DEFAULT_FINGERPRINT_CONFIG = Object.freeze({
 
 const API_PREFIX = "/api/v2/browser-profile";
 
+/** One scheduler is shared by all production Local API consumers. */
+export class AdsPowerRateScheduler implements AdsPowerRequestScheduler {
+  #lastRequestStartedAt: number | undefined;
+  #lastListStartedAt: number | undefined;
+  #queue: Promise<void> = Promise.resolve();
+
+  schedule<T>(
+    operation: AdsPowerApiOperation,
+    listIntervalMs: number,
+    now: () => number,
+    delay: (milliseconds: number) => Promise<void>,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const run = this.#queue.then(
+      () => this.#runScheduled(operation, listIntervalMs, now, delay, task),
+      () => this.#runScheduled(operation, listIntervalMs, now, delay, task),
+    );
+    this.#queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async #runScheduled<T>(
+    operation: AdsPowerApiOperation,
+    listIntervalMs: number,
+    now: () => number,
+    delay: (milliseconds: number) => Promise<void>,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const current = now();
+    if (!Number.isFinite(current)) throw new AdsPowerApiError(operation, "CLOCK_INVALID");
+    let wait = 0;
+    if (this.#lastRequestStartedAt !== undefined) {
+      wait = Math.max(wait, DEFAULT_REQUEST_INTERVAL_MS -
+        (current - this.#lastRequestStartedAt));
+    }
+    if (operation === "list" && this.#lastListStartedAt !== undefined) {
+      wait = Math.max(wait, listIntervalMs - (current - this.#lastListStartedAt));
+    }
+    if (wait > 0) await delay(wait);
+    const startedAt = now();
+    if (!Number.isFinite(startedAt)) throw new AdsPowerApiError(operation, "CLOCK_INVALID");
+    this.#lastRequestStartedAt = startedAt;
+    if (operation === "list") this.#lastListStartedAt = startedAt;
+    return task();
+  }
+}
+
+const sharedAdsPowerRateScheduler = new AdsPowerRateScheduler();
+let defaultAdsPowerApiClient: AdsPowerApiClient | undefined;
+
+/** Return the process-level client used by production profile acquisition. */
+export function getDefaultAdsPowerApiClient(): AdsPowerApiClient {
+  defaultAdsPowerApiClient ??= new AdsPowerApiClient({
+    scheduler: sharedAdsPowerRateScheduler,
+  });
+  return defaultAdsPowerApiClient;
+}
+
 /**
  * Small, dependency-injected wrapper around AdsPower's Local API V2.
  *
@@ -79,11 +138,10 @@ export class AdsPowerApiClient {
   readonly #retryDelayMs: number;
   readonly #delay: (milliseconds: number) => Promise<void>;
   readonly #listIntervalMs: number;
+  readonly #scheduler: AdsPowerRequestScheduler;
   readonly #marker: () => string;
   readonly #now: () => number;
   #queue: Promise<void> = Promise.resolve();
-  #lastRequestStartedAt: number | undefined;
-  #lastListStartedAt: number | undefined;
 
   constructor(options: AdsPowerApiClientOptions = {}) {
     this.#endpoint = options.endpoint === undefined
@@ -113,6 +171,7 @@ export class AdsPowerApiClient {
       options.listIntervalMs ?? DEFAULT_LIST_INTERVAL_MS,
       "ADSPOWER_LIST_INTERVAL_INVALID",
     );
+    this.#scheduler = options.scheduler ?? new AdsPowerRateScheduler();
     this.#marker = options.marker ?? (() => `cita-huellas/${randomUUID()}`);
     this.#now = options.now ?? Date.now;
   }
@@ -160,7 +219,11 @@ export class AdsPowerApiClient {
         fingerprint_config: fingerprintConfig,
       };
       const data = await this.#request("create", "POST", `${API_PREFIX}/create`, request);
-      return parseAdsPowerCreatedProfile(data);
+      try {
+        return parseAdsPowerCreatedProfile(data);
+      } catch (error) {
+        throw classifyMutationError("create", error);
+      }
     });
   }
 
@@ -175,7 +238,11 @@ export class AdsPowerApiClient {
         user_proxy_config: toAdsPowerUserProxyConfig(proxy),
       };
       const data = await this.#request("update", "POST", `${API_PREFIX}/update`, request);
-      assertAdsPowerOptionalObjectData(data, "update");
+      try {
+        assertAdsPowerOptionalObjectData(data, "update");
+      } catch (error) {
+        throw classifyMutationError("update", error);
+      }
     });
   }
 
@@ -197,7 +264,11 @@ export class AdsPowerApiClient {
     };
     return this.#enqueue("start", async () => {
       const data = await this.#request("start", "POST", `${API_PREFIX}/start`, request);
-      return parseAdsPowerStartResult(profileId, data);
+      try {
+        return parseAdsPowerStartResult(profileId, data);
+      } catch (error) {
+        throw classifyMutationError("start", error);
+      }
     });
   }
 
@@ -223,7 +294,11 @@ export class AdsPowerApiClient {
       const data = await this.#request("stop", "POST", `${API_PREFIX}/stop`, {
         profile_id: profileId,
       });
-      assertAdsPowerOptionalObjectData(data, "stop");
+      try {
+        assertAdsPowerOptionalObjectData(data, "stop");
+      } catch (error) {
+        throw classifyMutationError("stop", error);
+      }
     });
   }
 
@@ -235,7 +310,11 @@ export class AdsPowerApiClient {
       const data = await this.#request("delete", "POST", `${API_PREFIX}/delete`, {
         profile_id: ids,
       });
-      assertAdsPowerOptionalObjectData(data, "delete");
+      try {
+        assertAdsPowerOptionalObjectData(data, "delete");
+      } catch (error) {
+        throw classifyMutationError("delete", error);
+      }
     });
   }
 
@@ -260,24 +339,6 @@ export class AdsPowerApiClient {
     });
   }
 
-  async #waitForRequestInterval(operation: AdsPowerApiOperation): Promise<void> {
-    const now = this.#now();
-    if (!Number.isFinite(now)) throw new AdsPowerApiError(operation, "CLOCK_INVALID");
-    let wait = 0;
-    if (this.#lastRequestStartedAt !== undefined) {
-      wait = Math.max(wait, DEFAULT_REQUEST_INTERVAL_MS -
-        (now - this.#lastRequestStartedAt));
-    }
-    if (operation === "list" && this.#lastListStartedAt !== undefined) {
-      wait = Math.max(wait, this.#listIntervalMs - (now - this.#lastListStartedAt));
-    }
-    if (wait > 0) await this.#delay(wait);
-    const startedAt = this.#now();
-    if (!Number.isFinite(startedAt)) throw new AdsPowerApiError(operation, "CLOCK_INVALID");
-    this.#lastRequestStartedAt = startedAt;
-    if (operation === "list") this.#lastListStartedAt = startedAt;
-  }
-
   async #request(
     operation: AdsPowerApiOperation,
     method: "GET" | "POST",
@@ -296,18 +357,30 @@ export class AdsPowerApiClient {
     endpoint: string,
   ): Promise<unknown> {
     for (let attempt = 0; ; attempt += 1) {
-      await this.#waitForRequestInterval(operation);
       try {
-        const response = await this.#fetchJson(operation, method, path, body, endpoint);
+        const response = await this.#scheduler.schedule(
+          operation,
+          this.#listIntervalMs,
+          this.#now,
+          this.#delay,
+          () => this.#fetchJson(operation, method, path, body, endpoint),
+        );
         return response.data;
       } catch (error: unknown) {
-        if (!isAdsPowerRateLimitSignal(error) || attempt >= this.#maxRateLimitRetries) {
-          if (isAdsPowerRateLimitSignal(error)) {
-            throw new AdsPowerApiError(operation, "RATE_LIMITED", { retryable: true });
+        if (isAdsPowerRateLimitSignal(error)) {
+          // Reads may be retried safely. A mutation must be reconciled from
+          // AdsPower state instead of being sent again and creating a
+          // duplicate profile after an uncertain response.
+          if (!isMutationOperation(operation) && attempt < this.#maxRateLimitRetries) {
+            await this.#delay(this.#retryDelayMs * (attempt + 1));
+            continue;
           }
-          throw error;
+          throw new AdsPowerApiError(operation, "RATE_LIMITED", {
+            retryable: true,
+            ambiguous: isMutationOperation(operation),
+          });
         }
-        await this.#delay(this.#retryDelayMs * (attempt + 1));
+        throw classifyMutationError(operation, error);
       }
     }
   }
@@ -463,4 +536,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 async function delay(milliseconds: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function isMutationOperation(operation: AdsPowerApiOperation): boolean {
+  return operation === "create" || operation === "update" || operation === "start" ||
+    operation === "stop" || operation === "delete";
+}
+
+/**
+ * Convert failures that can occur after a mutation was sent into an
+ * explicit, retryable-but-ambiguous result. Callers must reconcile by marker,
+ * catalog fingerprint, or status instead of sending the mutation again.
+ */
+function classifyMutationError(
+  operation: AdsPowerApiOperation,
+  error: unknown,
+): unknown {
+  if (!isMutationOperation(operation)) return error;
+  if (!(error instanceof AdsPowerApiError)) {
+    return new AdsPowerApiError(operation, "UNAVAILABLE", {
+      retryable: true,
+      ambiguous: true,
+    });
+  }
+  if (error.ambiguous) return error;
+  const uncertainHttp = error.kind === "HTTP_ERROR" && error.httpStatus !== undefined &&
+    (error.httpStatus === 408 || error.httpStatus === 425 || error.httpStatus >= 500);
+  const uncertainBody = error.kind === "RESPONSE_INVALID" ||
+    error.kind === "RESPONSE_TOO_LARGE" || error.kind === "TIMEOUT" ||
+    error.kind === "UNAVAILABLE" || error.kind === "CDP_URL_INVALID" ||
+    error.kind === "STATUS_INVALID";
+  if (!uncertainHttp && !uncertainBody && !error.retryable) return error;
+  return new AdsPowerApiError(operation, error.kind, {
+    ...(error.code === undefined ? {} : { code: error.code }),
+    ...(error.httpStatus === undefined ? {} : { httpStatus: error.httpStatus }),
+    retryable: true,
+    ambiguous: true,
+  });
 }

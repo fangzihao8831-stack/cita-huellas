@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AdsPowerApiClient,
   AdsPowerApiError,
+  AdsPowerRateScheduler,
+  getDefaultAdsPowerApiClient,
   parseAdsPowerProxyUrl,
   toAdsPowerUserProxyConfig,
 } from "../../../src/browser/adspower/adspower-api.js";
@@ -398,6 +400,206 @@ describe("AdsPower Local API V2 client", () => {
     expect(requestBody(fake.requests[1]!)).toEqual({
       profile_id: ["profile-1", "profile-2"],
     });
+  });
+
+  it.each([
+    ["create", (client: AdsPowerApiClient) => client.createProfile()],
+    ["update", (client: AdsPowerApiClient) => client.updateProfile("profile-1")],
+    ["start", (client: AdsPowerApiClient) => client.startProfile("profile-1")],
+    ["stop", (client: AdsPowerApiClient) => client.stopProfile("profile-1")],
+    ["delete", (client: AdsPowerApiClient) => client.deleteProfile("profile-1")],
+  ] as const)("classifies an HTTP 500 %s mutation as ambiguous without retrying", async (_operation, invoke) => {
+    const fake = fakeFetch([new Response("temporary failure", { status: 500 })]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      maxRateLimitRetries: 3,
+      retryDelayMs: 0,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    const error = await invoke(client).catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(AdsPowerApiError);
+    expect(error).toMatchObject({
+      httpStatus: 500,
+      retryable: true,
+      ambiguous: true,
+    });
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it.each([408, 425, 500, 502])(
+    "classifies HTTP %s as an uncertain create result",
+    async (status) => {
+      const fake = fakeFetch([new Response("temporary failure", { status })]);
+      const client = new AdsPowerApiClient({
+        endpoint: "http://ads-power.test:61234",
+        fetch: fake.fetch,
+        maxRateLimitRetries: 3,
+        retryDelayMs: 0,
+        listIntervalMs: 0,
+        delay: async () => undefined,
+      });
+
+      const error = await client.createProfile().catch((value: unknown) => value);
+      expect(error).toBeInstanceOf(AdsPowerApiError);
+      expect(error).toMatchObject({
+        httpStatus: status,
+        retryable: true,
+        ambiguous: true,
+      });
+      expect(fake.requests).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ["create", (client: AdsPowerApiClient) => client.createProfile(), { code: 0, data: {} }],
+    ["update", (client: AdsPowerApiClient) => client.updateProfile("profile-1"), { code: 0, data: [] }],
+    ["start", (client: AdsPowerApiClient) => client.startProfile("profile-1"), { code: 0, data: { ws: {} } }],
+    ["stop", (client: AdsPowerApiClient) => client.stopProfile("profile-1"), { code: 0, data: [] }],
+    ["delete", (client: AdsPowerApiClient) => client.deleteProfile("profile-1"), { code: 0, data: [] }],
+  ] as const)("classifies a malformed HTTP-200 %s response as ambiguous", async (_operation, invoke, body) => {
+    const fake = fakeFetch([jsonResponse(body)]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    const error = await invoke(client).catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(AdsPowerApiError);
+    expect(error).toMatchObject({ retryable: true, ambiguous: true });
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it.each([
+    ["create", (client: AdsPowerApiClient) => client.createProfile()],
+    ["update", (client: AdsPowerApiClient) => client.updateProfile("profile-1")],
+    ["start", (client: AdsPowerApiClient) => client.startProfile("profile-1")],
+    ["stop", (client: AdsPowerApiClient) => client.stopProfile("profile-1")],
+    ["delete", (client: AdsPowerApiClient) => client.deleteProfile("profile-1")],
+  ] as const)("classifies an oversized %s response as ambiguous", async (_operation, invoke) => {
+    const fake = fakeFetch([new Response("0123456789", { status: 200 })]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      maxResponseBytes: 2,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    const error = await invoke(client).catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(AdsPowerApiError);
+    expect(error).toMatchObject({
+      retryable: true,
+      ambiguous: true,
+    });
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it.each([
+    ["create", (client: AdsPowerApiClient) => client.createProfile()],
+    ["update", (client: AdsPowerApiClient) => client.updateProfile("profile-1")],
+    ["start", (client: AdsPowerApiClient) => client.startProfile("profile-1")],
+    ["stop", (client: AdsPowerApiClient) => client.stopProfile("profile-1")],
+    ["delete", (client: AdsPowerApiClient) => client.deleteProfile("profile-1")],
+  ] as const)("does not retry a rate-limited %s mutation", async (_operation, invoke) => {
+    const fake = fakeFetch([new Response("too many requests", { status: 429 })]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      maxRateLimitRetries: 3,
+      retryDelayMs: 0,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    const error = await invoke(client).catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(AdsPowerApiError);
+    expect(error).toMatchObject({
+      code: undefined,
+      retryable: true,
+      ambiguous: true,
+    });
+    expect(error).toHaveProperty("message", "ADSPOWER_API_RATE_LIMITED");
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it("keeps an explicitly rejected mutation definitive", async () => {
+    const fake = fakeFetch([new Response("bad request", { status: 400 })]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      maxRateLimitRetries: 3,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    const error = await client.updateProfile("profile-1").catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(AdsPowerApiError);
+    expect(error).toMatchObject({
+      httpStatus: 400,
+      retryable: false,
+      ambiguous: false,
+    });
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it("does not retry an HTTP-200 rate-limit envelope for create", async () => {
+    const fake = fakeFetch([jsonResponse({
+      code: -1,
+      msg: "Too many requests",
+      data: {},
+    })]);
+    const client = new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      maxRateLimitRetries: 3,
+      retryDelayMs: 0,
+      listIntervalMs: 0,
+      delay: async () => undefined,
+    });
+
+    const error = await client.createProfile().catch((value: unknown) => value);
+    expect(error).toMatchObject({
+      retryable: true,
+      ambiguous: true,
+    });
+    expect(error).toHaveProperty("message", "ADSPOWER_API_RATE_LIMITED");
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it("returns one process-level client to default consumers", () => {
+    expect(getDefaultAdsPowerApiClient()).toBe(getDefaultAdsPowerApiClient());
+  });
+
+  it("serializes three clients sharing one scheduler so list calls stay one second apart", async () => {
+    let now = 0;
+    const starts: number[] = [];
+    const scheduler = new AdsPowerRateScheduler();
+    const fake = fakeFetch(() => {
+      starts.push(now);
+      return jsonResponse({ code: 0, data: { list: [], page: 1, limit: 100 } });
+    });
+    const makeClient = () => new AdsPowerApiClient({
+      endpoint: "http://ads-power.test:61234",
+      fetch: fake.fetch,
+      scheduler,
+      delay: async (milliseconds) => {
+        now += milliseconds;
+      },
+      now: () => now,
+    });
+
+    await Promise.all([
+      makeClient().listProfiles(),
+      makeClient().listProfiles(),
+      makeClient().listProfiles(),
+    ]);
+
+    expect(starts).toEqual([0, 1_000, 2_000]);
   });
 
   it("retries an HTTP-200 too-many-requests response through the shared queue", async () => {
