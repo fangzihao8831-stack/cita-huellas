@@ -3,6 +3,7 @@ import {
   parseLiveNetworkMode,
   type LiveNetworkMode,
 } from "./live-network-route.js";
+import type { AdsPowerBrowserSystem } from "../browser/adspower/adspower-types.js";
 
 export interface LiveNetworkSettings {
   readonly networkMode: LiveNetworkMode;
@@ -12,6 +13,8 @@ export interface LiveNetworkSettings {
   readonly cycleDelaySeconds: number;
   /** Protection IDs supplied by the v2 unified-settings adapter. */
   readonly protectedIds?: readonly string[];
+  /** Desktop systems supplied by the v2 unified-settings adapter. */
+  readonly browserSystems?: readonly AdsPowerBrowserSystem[];
   /** Transitional fields consumed by the pre-AdsPower browser API. */
   readonly persistentProfiles: boolean;
   readonly maxPersistentProfiles: number;

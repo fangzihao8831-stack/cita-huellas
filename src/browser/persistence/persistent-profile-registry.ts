@@ -6,6 +6,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import {
   AdsPowerApiError,
   getDefaultAdsPowerApiClient,
+  type AdsPowerBrowserSystem,
   type AdsPowerCreatedProfile,
   type AdsPowerProfile,
   type AdsPowerProfileStatus,
@@ -73,6 +74,8 @@ export interface AcquirePersistentProfileOptions {
   /** Transitional input alias removed when the local Chromium runtime is gone. */
   readonly maxPersistentProfiles?: number;
   readonly protectedIds?: readonly string[];
+  /** Desktop systems eligible when AdsPower creates a new profile. */
+  readonly browserSystems?: readonly AdsPowerBrowserSystem[];
   readonly proxy?: AdsPowerProxyInput;
   readonly client?: AdsPowerProfileClient;
   readonly adsPowerClient?: AdsPowerProfileClient;
@@ -277,6 +280,9 @@ export async function acquirePersistentProfile(
     try {
       created = await client.createProfile({
         marker,
+        ...(options.browserSystems === undefined
+          ? {}
+          : { browserSystems: options.browserSystems }),
         ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
       });
     } catch (error) {
