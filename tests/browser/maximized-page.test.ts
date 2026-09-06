@@ -5,9 +5,19 @@ import {
   createMaximizedPage,
   installMaximizedPageWindows,
   maximizeExistingBrowserPages,
+  markHeadlessContext,
 } from "../../src/browser/profile/maximized-page.js";
 
 describe("maximized page failure handling", () => {
+  it("skips window commands for new and reused headless pages", async () => {
+    const newCDPSession = vi.fn(async () => { throw new Error("no visible window"); });
+    const context = { newCDPSession, newPage: async () => page } as unknown as BrowserContext;
+    const page = { context: () => context } as Page;
+    markHeadlessContext(context);
+    expect(await createMaximizedPage(context)).toBe(page);
+    expect(await createMaximizedPage(context)).toBe(page);
+    expect(newCDPSession).not.toHaveBeenCalled();
+  });
   it("closes a newly created page when maximization fails", async () => {
     const close = vi.fn(async () => undefined);
     const browser = {

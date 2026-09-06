@@ -159,6 +159,32 @@ describe("AdsPower browser exit identity gate", () => {
     await opened.runtime.close();
   });
 
+  it("keeps the stable route profile when browser exit observation differs", async () => {
+    const order: string[] = [];
+    const parts = runtimeParts(order);
+    const profile = lease("REUSED", "logical-stable", "sha256:stable");
+    const selected = vi.fn();
+    const prepared = transport(["2.2.2.2", "2.2.2.2", "2.2.2.2"], order);
+    const acquire = vi.fn(async () => profile);
+
+    const opened = await openLiveBrowserRuntime(input(selected), {
+      prepareTransport: vi.fn(async () => prepared as never),
+      acquireReadyProfile: acquire as never,
+      launchAdsPowerSession: vi.fn(async () => ({ ...parts, page: {} as never })) as never,
+    });
+
+    expect(acquire).toHaveBeenCalledOnce();
+    expect(profile.rekeyToExitAddress).not.toHaveBeenCalled();
+    expect(profile.stop).not.toHaveBeenCalled();
+    expect(profile.release).not.toHaveBeenCalled();
+    expect(selected).toHaveBeenCalledWith(expect.objectContaining({
+      logicalProfileId: "logical-stable",
+      exitIp: "2.2.2.2",
+      exitIpHash: "sha256:stable",
+    }));
+    await opened.runtime.close();
+  });
+
   it("rechecks browser identity on every new AdsPower start", async () => {
     const order: string[] = [];
     const prepared = transport(["1.1.1.1", "1.1.1.1", "1.1.1.1"], order);
@@ -196,7 +222,7 @@ describe("AdsPower browser exit identity gate", () => {
     await second.runtime.close();
   });
 
-  it("rekeys a newly created candidate when the browser exit differs from preflight", async () => {
+  it("does not rekey a newly created candidate when the browser exit differs from preflight", async () => {
     const order: string[] = [];
     const parts = runtimeParts(order);
     const profile = lease("CREATED", "logical-a", "sha256:a", {
@@ -213,47 +239,38 @@ describe("AdsPower browser exit identity gate", () => {
       launchAdsPowerSession: vi.fn(async () => ({ ...parts, page: {} as never })) as never,
     });
 
-    expect(profile.rekeyToExitAddress).toHaveBeenCalledWith("2.2.2.2");
+    expect(profile.rekeyToExitAddress).not.toHaveBeenCalled();
     expect(profile.discardIfUnused).not.toHaveBeenCalled();
     expect(selected).toHaveBeenCalledWith(expect.objectContaining({
       exitIp: "2.2.2.2",
-      logicalProfileId: "logical-b",
-      exitIpHash: "sha256:b",
+      logicalProfileId: "logical-a",
+      exitIpHash: "sha256:a",
     }));
     await opened.runtime.close();
   });
 
-  it("deletes a conflicting created candidate and switches once to the existing identity", async () => {
+  it("keeps a conflicting created candidate because exit is not profile identity", async () => {
     const order: string[] = [];
     const first = runtimeParts(order);
-    const second = runtimeParts(order);
     const candidate = lease("CREATED", "logical-a", "sha256:a", {
       kind: "CONFLICT",
     });
-    const existing = lease("REUSED", "logical-b", "sha256:b");
     const prepared = transport(["2.2.2.2", "2.2.2.2", "2.2.2.2"], order);
-    let launchCount = 0;
-    const launch = vi.fn(async () => {
-      launchCount += 1;
-      const partsForRun = launchCount === 1 ? first : second;
-      return { ...partsForRun, page: {} as never };
-    });
-    const acquire = vi.fn(async () => launchCount === 0 ? candidate : existing);
+    const acquire = vi.fn(async () => candidate);
 
     const opened = await openLiveBrowserRuntime(input(vi.fn() as never), {
       prepareTransport: vi.fn(async () => prepared as never),
       acquireReadyProfile: acquire as never,
-      launchAdsPowerSession: launch as never,
+      launchAdsPowerSession: vi.fn(async () => ({ ...first, page: {} as never })) as never,
     });
 
-    expect(candidate.discardIfUnused).toHaveBeenCalledOnce();
-    expect(candidate.rekeyToExitAddress).toHaveBeenCalledWith("2.2.2.2");
-    expect(acquire).toHaveBeenCalledTimes(2);
-    expect(existing.rekeyToExitAddress).not.toHaveBeenCalled();
+    expect(candidate.discardIfUnused).not.toHaveBeenCalled();
+    expect(candidate.rekeyToExitAddress).not.toHaveBeenCalled();
+    expect(acquire).toHaveBeenCalledOnce();
     await opened.runtime.close();
   });
 
-  it("does not stop or delete a protected created candidate on conflict", async () => {
+  it("does not stop or delete a protected created candidate when exit differs", async () => {
     const order: string[] = [];
     const parts = runtimeParts(order);
     const candidate = lease(
@@ -265,31 +282,29 @@ describe("AdsPower browser exit identity gate", () => {
     );
     const prepared = transport(["2.2.2.2", "2.2.2.2", "2.2.2.2"], order);
 
-    await expect(openLiveBrowserRuntime(input(), {
+    const opened = await openLiveBrowserRuntime(input(), {
       prepareTransport: vi.fn(async () => prepared as never),
       acquireReadyProfile: vi.fn(async () => candidate) as never,
       launchAdsPowerSession: vi.fn(async () => ({ ...parts, page: {} as never })) as never,
-    })).rejects.toThrow("ADSPOWER_PROFILE_DISCARD_PROTECTED");
+    });
 
-    expect(candidate.discardIfUnused).toHaveBeenCalledOnce();
+    expect(candidate.discardIfUnused).not.toHaveBeenCalled();
     expect(candidate.stop).not.toHaveBeenCalled();
-    expect(candidate.release).toHaveBeenCalledOnce();
+    expect(candidate.release).not.toHaveBeenCalled();
+    await opened.runtime.close();
     expect(prepared.close).toHaveBeenCalledOnce();
   });
 
-  it("never rekeys a reused profile after an exit change", async () => {
+  it("never closes or replaces a reused profile after an exit change", async () => {
     const order: string[] = [];
     const first = runtimeParts(order);
-    const second = runtimeParts(order);
     const old = lease("REUSED", "logical-a", "sha256:a");
-    const next = lease("REUSED", "logical-b", "sha256:b");
     const prepared = transport(["2.2.2.2", "2.2.2.2", "2.2.2.2"], order);
-    let launchCount = 0;
     const launch = vi.fn(async () => ({
-      ...(launchCount++ === 0 ? first : second),
+      ...first,
       page: {} as never,
     }));
-    const acquire = vi.fn(async () => launchCount === 0 ? old : next);
+    const acquire = vi.fn(async () => old);
 
     const opened = await openLiveBrowserRuntime(input(vi.fn() as never), {
       prepareTransport: vi.fn(async () => prepared as never),
@@ -298,13 +313,13 @@ describe("AdsPower browser exit identity gate", () => {
     });
 
     expect(old.rekeyToExitAddress).not.toHaveBeenCalled();
-    expect(old.stop).toHaveBeenCalledOnce();
-    expect(old.release).toHaveBeenCalledOnce();
-    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(old.stop).not.toHaveBeenCalled();
+    expect(old.release).not.toHaveBeenCalled();
+    expect(acquire).toHaveBeenCalledOnce();
     await opened.runtime.close();
   });
 
-  it("fails closed at a bounded A-to-B-to-A identity loop", async () => {
+  it("does not switch profiles when later exit observations differ", async () => {
     const order: string[] = [];
     const old = lease("REUSED", "logical-a", "sha256:a");
     const next = lease("REUSED", "logical-b", "sha256:b");
@@ -328,17 +343,18 @@ describe("AdsPower browser exit identity gate", () => {
       run: ++launchCount,
     }));
 
-    await expect(openLiveBrowserRuntime(input(), {
+    const opened = await openLiveBrowserRuntime(input(), {
       prepareTransport: vi.fn(async () => prepared as never),
       acquireReadyProfile: acquire as never,
       launchAdsPowerSession: launch as never,
-    })).rejects.toThrow("ADSPOWER_BROWSER_EXIT_UNSTABLE");
+    });
 
-    expect(acquire).toHaveBeenCalledTimes(2);
-    expect(old.stop).toHaveBeenCalledOnce();
-    expect(old.release).toHaveBeenCalledOnce();
-    expect(next.stop).toHaveBeenCalledOnce();
-    expect(next.release).toHaveBeenCalledOnce();
+    expect(acquire).toHaveBeenCalledOnce();
+    expect(old.stop).not.toHaveBeenCalled();
+    expect(old.release).not.toHaveBeenCalled();
+    expect(next.stop).not.toHaveBeenCalled();
+    expect(next.release).not.toHaveBeenCalled();
+    await opened.runtime.close();
     expect(prepared.close).toHaveBeenCalledOnce();
   });
 

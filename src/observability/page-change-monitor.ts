@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, open, readdir, unlink } from "node:fs/promises";
+import { appendFile, chmod, mkdir, open, readdir, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import type {
@@ -163,13 +163,24 @@ async function reserveScreenshotPath(
     const name = `${String(sequence).padStart(6, "0")}-${label}.png`;
     const path = resolve(directory, name);
     try {
-      const reservation = await open(path, "wx");
+      const reservation = await open(path, "wx", 0o600);
       await reservation.close();
       return { name, path, sequence };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
   }
+}
+
+async function ensurePrivateDirectory(directory: string): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  // mkdir's mode is ignored when the directory already exists. chmod is a
+  // best-effort hardening step on Windows, where ACLs are authoritative.
+  await chmod(directory, 0o700).catch(() => undefined);
+}
+
+async function ensurePrivateFile(path: string): Promise<void> {
+  await chmod(path, 0o600).catch(() => undefined);
 }
 
 async function captureStructure(
@@ -429,7 +440,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       );
       let screenshot: string | null = null;
       if (!screenshotDeferredUntilFilled) {
-        await mkdir(this.#screenshotsDirectory, { recursive: true });
+        await ensurePrivateDirectory(this.#screenshotsDirectory);
         const reservedScreenshot = await this.#reserveScreenshot(
           `page-state-${input.phase.toLowerCase()}`,
         );
@@ -440,6 +451,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
             fullPage: true,
             animations: "disabled",
           });
+          await ensurePrivateFile(reservedScreenshot.path);
         } catch (error) {
           await unlink(reservedScreenshot.path).catch(() => undefined);
           throw error;
@@ -480,7 +492,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
   ): Promise<void> {
     if (!this.#persist) return;
     try {
-      await mkdir(this.#screenshotsDirectory, { recursive: true });
+      await ensurePrivateDirectory(this.#screenshotsDirectory);
       const reserved = await this.#reserveScreenshot(label);
       const screenshot = `${this.#screenshotReference}/${reserved.name}`;
       try {
@@ -489,6 +501,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
           fullPage: true,
           animations: "disabled",
         });
+        await ensurePrivateFile(reserved.path);
       } catch (error) {
         await unlink(reserved.path).catch(() => undefined);
         throw error;
@@ -556,7 +569,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       finalUrl = safeRequestTarget(this.#page.url()).path;
       let reservedPath: string | null = null;
       try {
-        await mkdir(this.#screenshotsDirectory, { recursive: true });
+        await ensurePrivateDirectory(this.#screenshotsDirectory);
         const reserved = await this.#reserveScreenshot("failure");
         reservedPath = reserved.path;
         screenshot = `${this.#screenshotReference}/${reserved.name}`;
@@ -565,6 +578,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
           fullPage: true,
           animations: "disabled",
         });
+        await ensurePrivateFile(reserved.path);
       } catch {
         if (reservedPath !== null) {
           await unlink(reservedPath).catch(() => undefined);
@@ -617,7 +631,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       ...record,
     };
     this.#write = this.#write.then(async () => {
-      await mkdir(resolve(this.#outputPath, ".."), { recursive: true });
+      await ensurePrivateDirectory(resolve(this.#outputPath, ".."));
       await appendFile(this.#outputPath, `${JSON.stringify(envelope)}\n`, "utf8");
     }).catch((error: unknown) => {
       this.#observerErrors += 1;

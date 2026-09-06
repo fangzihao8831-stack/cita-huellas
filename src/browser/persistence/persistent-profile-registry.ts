@@ -20,7 +20,6 @@ import {
   readBoundedRegularFile,
 } from "./persistent-profile-filesystem.js";
 import {
-  isAssignedRegistryRecord,
   type PendingProfileOperation,
   type ProfileRegistryRecord,
   type RegistryData,
@@ -111,7 +110,11 @@ export async function acquirePersistentProfile(
   const registryLease = await acquireRegistryLease(store, installationSecret);
 
   try {
-    const key = createPersistentProfileKey(options, installationSecret);
+    const requestedProxyFingerprint = proxyFingerprint(options.proxy, installationSecret);
+    const key = createPersistentProfileKey({
+      exitAddress: options.exitAddress,
+      identityKey: requestedProxyFingerprint,
+    }, installationSecret);
     const loaded = await loadRegistry(store, installationSecret);
     const registry = loaded.registry;
     let remoteProfiles = [...await client.listAllProfiles()];
@@ -126,11 +129,37 @@ export async function acquirePersistentProfile(
     changed ||= reconciliationChanged;
     if (changed) await writeRegistry(store, registry, installationSecret);
 
+    // Locate a stable route/proxy mapping before capacity accounting. Older
+    // registry records used the observed exit IP as their logical key; adopt a
+    // matching proxy fingerprint (or a remote catalog's proxy config) in
+    // place, so a rotating exit does not create a second remote profile.
+    let existing = registry.profiles.find((record) =>
+      record.logicalProfileId === key.logicalProfileId);
+    if (existing === undefined) {
+      existing = registry.profiles.find((record) => {
+        if (record.proxyFingerprint === requestedProxyFingerprint) return true;
+        if (record.adsPowerProfileId === null) return false;
+        const remote = remoteProfiles.find((profile) =>
+          profile.profileId === record.adsPowerProfileId);
+        return remote !== undefined &&
+          proxyFingerprintFromCatalog(remote, installationSecret) === requestedProxyFingerprint;
+      });
+      if (existing !== undefined) {
+        const conflicting = registry.profiles.find((record) =>
+          record !== existing && record.logicalProfileId === key.logicalProfileId);
+        if (conflicting !== undefined) {
+          throw new AdsPowerProfileUnknownStateError();
+        }
+        existing.logicalProfileId = key.logicalProfileId;
+        existing.exitIpHash = key.exitIpHash;
+        existing.proxyFingerprint = requestedProxyFingerprint;
+        await writeRegistry(store, registry, installationSecret);
+      }
+    }
+
     // Even a reuse must bring an over-capacity remote catalog back under the
     // configured limit. Preserve the requested mapping while evicting extras;
     // a create below capacity is handled by the second pass below.
-    const mappedForCapacity = registry.profiles.find((record) =>
-      record.logicalProfileId === key.logicalProfileId);
     remoteProfiles = await ensureCapacity(
       store,
       registry,
@@ -141,21 +170,10 @@ export async function acquirePersistentProfile(
       installationSecret,
       options.now,
       false,
-      mappedForCapacity?.adsPowerProfileId === null || mappedForCapacity === undefined
+      existing?.adsPowerProfileId === null || existing === undefined
         ? new Set<string>()
-        : new Set([mappedForCapacity.adsPowerProfileId]),
+        : new Set([existing.adsPowerProfileId]),
     );
-
-    const latestProfile = registry.profiles
-      .filter(isAssignedRegistryRecord)
-      .sort(compareMostRecent)[0];
-    if (options.onExitIpChange === "stop" && latestProfile &&
-      latestProfile.exitIpHash !== key.exitIpHash) {
-      throw new Error("EXIT_IP_CHANGED");
-    }
-
-    const existing = registry.profiles.find((record) =>
-      record.logicalProfileId === key.logicalProfileId);
     if (existing) {
       if (existing.state === "unknown" || existing.adsPowerProfileId === null) {
         throw new AdsPowerProfileUnknownStateError();
@@ -213,8 +231,8 @@ export async function acquirePersistentProfile(
             installationSecret,
             options.now,
           );
-          existing.lastUsedAt = timestamp(options.now);
-          existing.accessSequence = nextAccessSequence(registry);
+          existing.exitIpHash = key.exitIpHash;
+          existing.proxyFingerprint = requestedProxyFingerprint;
           existing.profileAction = "REUSED";
           existing.state = "ready";
           delete existing.pendingOperation;
@@ -253,15 +271,10 @@ export async function acquirePersistentProfile(
     );
 
     const marker = makeMarker(options);
-    const createdAt = timestamp(options.now);
-    const requestedProxyFingerprint = proxyFingerprint(options.proxy, installationSecret);
     const creating: ProfileRegistryRecord = {
       logicalProfileId: key.logicalProfileId,
       exitIpHash: key.exitIpHash,
       adsPowerProfileId: null,
-      createdAt,
-      lastUsedAt: createdAt,
-      accessSequence: nextAccessSequence(registry),
       profileAction: "CREATED",
       state: "creating",
       marker,
@@ -482,11 +495,10 @@ async function reconcileRegistry(
     registry,
     remoteProfiles,
     secret,
-    options: { proxy: options.proxy, now: options.now },
+    options: { proxy: options.proxy },
     removeRecord: (recordToRemove) => removeRecord(registry, recordToRemove),
     proxyFingerprint,
     proxyFingerprintFromCatalog,
-    pending: (kind, now) => pending(kind, now),
     readActiveState: (profileId) => readActiveState(client, profileId),
     observeProfileState: (profileId) => observeProfileState(client, profileId),
   });
@@ -578,13 +590,11 @@ async function ensureCapacity(
   preserveRemoteIds: ReadonlySet<string> = new Set(),
 ): Promise<AdsPowerProfile[]> {
   return ensureRemoteCapacity({
-    store,
     registry,
     initialProfiles,
     maxProfiles,
     protectedIds,
     client,
-    secret,
     now,
     requireFreeSlot,
     preserveRemoteIds,
@@ -631,7 +641,13 @@ function createPublicLease(
         secret,
         now,
       ),
-    discardPersistedProfile: (logicalProfileId, remoteProfileId, protectedIds) =>
+    discardPersistedProfile: (
+      logicalProfileId,
+      remoteProfileId,
+      protectedIds,
+      requireCreated,
+      profileLease,
+    ) =>
       discardPersistedProfile(
         store,
         logicalProfileId,
@@ -639,6 +655,8 @@ function createPublicLease(
         client,
         secret,
         protectedIds,
+        requireCreated,
+        profileLease,
       ),
     pending: (kind, pendingNow) => pending(kind, pendingNow),
     isRetryableMutationError,
@@ -658,14 +676,17 @@ async function rekeyPersistedIdentity(
   secret: Uint8Array,
   now: (() => number) | undefined,
 ): Promise<ProfileIdentityRekeyResult> {
-  const key = createPersistentProfileKey({ exitAddress }, secret);
   const registry = (await loadRegistry(store, secret)).registry;
   const current = registry.profiles.find((record) =>
     record.logicalProfileId === logicalProfileId &&
     record.adsPowerProfileId === remoteProfileId);
   if (current === undefined) throw new AdsPowerProfileUnknownStateError();
+  const key = createPersistentProfileKey({
+    exitAddress,
+    identityKey: current.proxyFingerprint ?? "DIRECT",
+  }, secret);
   const conflict = registry.profiles.find((record) =>
-    record.exitIpHash === key.exitIpHash && record !== current);
+    record.logicalProfileId === key.logicalProfileId && record !== current);
   if (conflict !== undefined) {
     return Object.freeze({
       kind: "CONFLICT" as const,
@@ -679,8 +700,6 @@ async function rekeyPersistedIdentity(
     current.exitIpHash !== key.exitIpHash) {
     current.logicalProfileId = key.logicalProfileId;
     current.exitIpHash = key.exitIpHash;
-    current.lastUsedAt = timestamp(now);
-    current.accessSequence = nextAccessSequence(registry);
     await writeRegistry(store, registry, secret);
   }
   return Object.freeze({
@@ -702,6 +721,8 @@ async function discardPersistedProfile(
   client: AdsPowerProfileClient,
   secret: Uint8Array,
   protectedProfileIds: ReadonlySet<string>,
+  requireCreated: boolean,
+  profileLease: FileLease,
 ): Promise<void> {
   // Keep this second guard at the destructive registry boundary. It must run
   // before loading/journaling the record so a stale caller cannot stop or
@@ -713,7 +734,7 @@ async function discardPersistedProfile(
   const record = registry.profiles.find((candidate) =>
     candidate.logicalProfileId === logicalProfileId &&
     candidate.adsPowerProfileId === remoteProfileId);
-  if (record === undefined || record.profileAction !== "CREATED") {
+  if (record === undefined || (requireCreated && record.profileAction !== "CREATED")) {
     throw new AdsPowerProfileUnknownStateError();
   }
   // Recheck immediately before the destructive call. The lifecycle helper
@@ -725,6 +746,9 @@ async function discardPersistedProfile(
     throw new AdsPowerProfileUnknownStateError();
   }
   let profiles: readonly AdsPowerProfile[];
+  if (profileLease.isActuallyHeld !== true) {
+    throw new Error("PERSISTENT_PROFILE_LEASE_OWNERSHIP_UNPROVEN");
+  }
   try {
     await client.deleteProfile(remoteProfileId);
     profiles = await client.listAllProfiles();
@@ -845,17 +869,6 @@ function addUnknownRemoteProfile(registry: RegistryData, profileId: string): voi
   if (!registry.unknownRemoteProfileIds.includes(profileId)) {
     registry.unknownRemoteProfileIds.push(profileId);
   }
-}
-
-function compareMostRecent(left: ProfileRegistryRecord, right: ProfileRegistryRecord): number {
-  return right.accessSequence - left.accessSequence ||
-    right.lastUsedAt - left.lastUsedAt ||
-    right.logicalProfileId.localeCompare(left.logicalProfileId);
-}
-
-function nextAccessSequence(registry: RegistryData): number {
-  const max = registry.profiles.reduce((value, record) => Math.max(value, record.accessSequence), 0);
-  return max + 1;
 }
 
 function timestamp(now: (() => number) | undefined): number {

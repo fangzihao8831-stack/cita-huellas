@@ -5,20 +5,19 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import {
   cloneAppointmentState,
+  httpStatus,
   flushApplicantPdf,
   flushAppointmentNotifications,
-  httpStatus,
   markAppointmentConfirmed,
   queueAppointmentPdf,
   requireLocator,
   requireOptionalLocator,
-  safeEventKeyPart,
   trustedPdfReference,
   validateAppointmentNotifications,
   validatePendingPdf,
   type ApplicantIdentity,
   type DiscordStatusTransport,
-  type DiscordApplicantStatus,
+  type AppointmentDeliveryApplicant,
   type PendingPdfReference,
 } from "./discord-appointment-delivery.js";
 
@@ -26,7 +25,6 @@ export type { DiscordStatusTransport } from "./discord-appointment-delivery.js";
 
 const persistenceOperations = new Map<string, Promise<void>>();
 const MAX_PENDING_EVENTS = 10_000;
-const RESERVED_PENDING_OVERFLOW_SLOT = 1;
 const MAX_ACTIVE_BATCH_SENT_KEYS = 100_000;
 
 export type RemoteAttemptOutcome =
@@ -35,10 +33,11 @@ export type RemoteAttemptOutcome =
   | "RATE_LIMITED" | "TARGET_TIMEOUT" | "ACTION_REQUIRED" | "OTHER_FAILURE"
   | "PROFILE_IN_USE" | "EXISTING_APPOINTMENT" | "STOPPED_AT_CHECKPOINT";
 
-type ApplicantStatus = DiscordApplicantStatus;
+type ApplicantStatus = AppointmentDeliveryApplicant & { legacyConfirmed?: boolean; legacyConfirmationSent?: boolean; confirmed?: boolean };
 
 interface PendingEvent {
   key: string;
+  type?: string;
   applicantId: string | null;
   booked: boolean;
   payload: Record<string, unknown>;
@@ -54,28 +53,12 @@ interface PersistedState {
   sentKeys: string[];
 }
 
-const STEP_LABELS: Record<string, { label: string; rank: number }> = {
-  STARTING: { label: "准备浏览器", rank: 0 },
-  PROVINCE: { label: "选择省份", rank: 1 },
-  OFFICE: { label: "选择办公室和手续", rank: 2 },
-  ACCESS_BRANCH: { label: "选择访问方式", rank: 3 },
-  IDENTITY: { label: "填写身份资料", rank: 4 },
-  OPTIONS: { label: "检查可预约时段", rank: 5 },
-  SLOT: { label: "选择日期和时间", rank: 6 },
-  OCR: { label: "自动识别验证码", rank: 7 },
-  SMS: { label: "自动等待短信 API", rank: 8 },
-  REVIEW: { label: "核对预约资料", rank: 9 },
-  SUBMIT: { label: "提交预约", rank: 10 },
-  CONFIRMED: { label: "网站已确认", rank: 11 },
-};
-
 export class DiscordRemoteStatus {
   readonly #webhookUrl: string;
   readonly #statePath: string;
   readonly #pdfRoot: string;
   readonly #transport: DiscordStatusTransport;
   readonly #clock: () => Date;
-  readonly #identityRotationCounts = new Map<string, number>();
   #state: PersistedState | null = null;
   #operation: Promise<void> = Promise.resolve();
 
@@ -97,71 +80,31 @@ export class DiscordRemoteStatus {
     return this.#serialize(async () => {
       const now = this.#now();
       const prior = await this.#read();
-      const resume = prior?.active === true;
-      const statuses: Record<string, ApplicantStatus> = {};
+      const statuses: Record<string, ApplicantStatus> = Object.create(null);
       for (const identity of applicants) {
         const previous = prior?.applicants[identity.id];
-        statuses[identity.id] = resume && previous !== undefined ? {
-          ...previous,
+        statuses[identity.id] = {
           ...identity,
-          ...cloneAppointmentState(previous.appointments),
-        } : {
-          ...identity,
+          ...((previous?.legacyConfirmed === true || previous?.confirmed === true) ? { legacyConfirmed: true } : {}),
+          ...(previous?.legacyConfirmationSent === true ? { legacyConfirmationSent: true } : {}),
+          latestResult: previous?.latestResult ?? "网站已确认预约",
           ...(previous?.messageId === undefined ? {} : { messageId: previous.messageId }),
           ...(previous?.pdfAttached === undefined ? {} : { pdfAttached: previous.pdfAttached }),
-          ...(previous?.pendingPdf === undefined
-            ? {}
-            : { pendingPdf: structuredClone(previous.pendingPdf) }),
+          ...(previous?.pendingPdf === undefined ? {} : { pendingPdf: previous.pendingPdf }),
           ...cloneAppointmentState(previous?.appointments),
-          status: "正常运行",
-          currentStep: "准备浏览器",
-          furthestStep: "准备浏览器",
-          startedAt: now,
-          lastHeartbeat: now,
-          lastProgressAt: now,
-          nextAttemptAt: null,
-          attempts: 0,
-          noSlots: 0,
-          temporaryFailures: 0,
-          pageFailures: 0,
-          rejections: 0,
-          recent: [],
-          latestResult: "尚未开始",
-          needsAction: false,
-          confirmed: false,
-          anomalyStreak: 0,
-          anomalyAlerted: false,
         };
       }
       this.#state = {
-        version: 1,
-        active: true,
-        batchStartedAt: resume ? prior!.batchStartedAt : now,
-        ...(prior?.batchMessageId === undefined ? {} : { batchMessageId: prior.batchMessageId }),
-        applicants: statuses,
-        pending: prior?.pending ?? [],
-        sentKeys: resume ? prior?.sentKeys ?? [] : [],
+        version: 1, active: true, batchStartedAt: now, applicants: statuses,
+        pending: (prior?.pending ?? []).filter(isImportantPending),
+        sentKeys: [],
       };
       await this.#persist();
     });
   }
 
-  finishBatch(message: string): Promise<void> {
-    return this.#serialize(async () => {
-      if (this.#state === null) return;
-      const key = `batch-end:${this.#state.batchStartedAt}`;
-      if (!this.#state.sentKeys.includes(key) && !this.#state.pending.some((item) => item.key === key)) {
-        this.#state.pending.push({
-          key,
-          applicantId: null,
-          booked: false,
-          payload: safeEventPayload("BATCH_COMPLETE", undefined, message, "无需操作"),
-        });
-      }
-      this.#state.active = false;
-      await this.#persist();
-      void this.#backgroundFlush();
-    });
+  finishBatch(_message: string): Promise<void> {
+    return this.heartbeat();
   }
 
   enqueueMajorEvent(
@@ -171,131 +114,29 @@ export class DiscordRemoteStatus {
     options: { needsAction?: boolean; booked?: boolean; dedupeKey?: string } = {},
   ): Promise<void> {
     return this.#serialize(async () => {
-      await this.#enqueue(applicantId, type, message, options);
+      if (!await this.#enqueue(applicantId, type, message, options)) return;
       await this.#persist();
       void this.#backgroundFlush();
     });
   }
 
-  attemptStarted(applicantId: string): Promise<void> {
-    return this.#update(applicantId, (item) => {
-      item.status = "正常运行";
-      item.currentStep = "准备浏览器";
-      item.attempts += 1;
-      item.lastHeartbeat = this.#now();
-      item.needsAction = false;
-    });
-  }
+  attemptStarted(_applicantId: string): Promise<void> { return Promise.resolve(); }
 
   attemptFinished(
-    applicantId: string,
-    outcome: RemoteAttemptOutcome,
-    retryAfterMs?: number,
-    shadowBanEvidence?: { readonly operationCode: string; readonly occurredAt: string },
+    applicantId: string, outcome: RemoteAttemptOutcome, _retryAfterMs?: number,
+    _shadowBanEvidence?: { readonly operationCode: string; readonly occurredAt: string },
     shadowBanRotationFailed = false,
   ): Promise<void> {
-    let alert = false;
-    let recovered = false;
-    return this.#update(applicantId, (item) => {
-      item.latestResult = outcomeLabel(outcome);
-      item.recent = [...item.recent, outcome].slice(-20);
-      item.lastHeartbeat = this.#now();
-      item.nextAttemptAt = retryAfterMs === undefined
-        ? null
-        : new Date(this.#clock().getTime() + retryAfterMs).toISOString();
-      if (outcome === "NO_SLOTS") item.noSlots += 1;
-      else if (outcome === "SHADOW_BAN") {
-        item.pageFailures += 1;
-        if (shadowBanRotationFailed) {
-          item.status = "需要人工处理";
-          item.currentStep = "身份轮换失败，已停止重试";
-          item.needsAction = true;
-          item.nextAttemptAt = null;
-          if (shadowBanEvidence !== undefined) {
-            item.latestResult = boundedLatestResult(`Shadow Ban｜Cod. Oper. ${shadowBanEvidence.operationCode}｜身份轮换失败`);
-          }
-        } else {
-          this.#identityRotationCounts.set(
-            applicantId,
-            (this.#identityRotationCounts.get(applicantId) ?? 0) + 1,
-          );
-          item.status = "自动恢复中";
-          item.currentStep = "身份已自动轮换，等待下一次尝试";
-          item.needsAction = false;
-          if (shadowBanEvidence !== undefined) {
-            item.latestResult = boundedLatestResult(`Shadow Ban｜Cod. Oper. ${shadowBanEvidence.operationCode}｜${shadowBanEvidence.occurredAt}`);
-          }
-        }
-      }
-      else if (["PROXY_NO_RESPONSE", "RATE_LIMITED", "TARGET_TIMEOUT", "PROFILE_IN_USE"].includes(outcome)) {
-        item.temporaryFailures += 1;
-        item.status = "自动恢复中";
-      } else if (outcome === "PAGE_REJECTED") {
-        item.rejections += 1;
-        item.status = "自动恢复中";
-      } else if (["ACTION_REQUIRED", "OTHER_FAILURE"].includes(outcome)) {
-        item.pageFailures += 1;
-        item.status = outcome === "ACTION_REQUIRED" ? "需要处理" : "自动恢复中";
-        item.needsAction = outcome === "ACTION_REQUIRED";
-      } else if (outcome === "CONFIRMED" || outcome === "EXISTING_APPOINTMENT") {
-        item.confirmed = true;
-        item.status = "已确认";
-        item.currentStep = "网站已确认";
-        item.furthestStep = "网站已确认";
-      } else item.status = "正常运行";
-      const anomaly = ["PROXY_NO_RESPONSE", "RATE_LIMITED", "TARGET_TIMEOUT", "PAGE_REJECTED", "ACTION_REQUIRED", "OTHER_FAILURE"].includes(outcome);
-      if (outcome === "SHADOW_BAN" && shadowBanRotationFailed) {
-        item.anomalyStreak = 0;
-        item.anomalyAlerted = false;
-      } else if (anomaly) {
-        item.anomalyStreak = (item.anomalyStreak ?? 0) + 1;
-        if (item.anomalyStreak >= 3 && !item.anomalyAlerted) {
-          item.anomalyAlerted = true;
-          alert = true;
-        }
-      } else {
-        recovered = item.anomalyAlerted === true;
-        item.anomalyStreak = 0;
-        item.anomalyAlerted = false;
-      }
-    }, (item) => {
-      this.#queueAttemptOutcome(item, outcome, shadowBanEvidence, shadowBanRotationFailed);
-      return Promise.resolve();
-    }).then(async () => {
-      await this.#flushPending();
-      if (alert) {
-        await this.majorEvent(applicantId, "CONSECUTIVE_ANOMALY", "连续异常达到3次，程序仍会自动恢复并继续尝试。", {
-          needsAction: false,
-          dedupeKey: `anomaly:${applicantId}:${this.#now()}`,
-        });
-      } else if (recovered) {
-        await this.majorEvent(applicantId, "AUTOMATIC_RECOVERY", "程序已自动恢复并继续正常尝试。", {
-          needsAction: false,
-          dedupeKey: `recovered:${applicantId}:${this.#now()}`,
-        });
-      }
-    });
+    if (outcome !== "ACTION_REQUIRED" && outcome !== "OTHER_FAILURE" && !shadowBanRotationFailed) return Promise.resolve();
+    return this.majorEvent(applicantId, outcome,
+      shadowBanRotationFailed ? "身份轮换失败，已停止重试，需要人工处理。" : "预约流程发生重要错误，需要检查。",
+      { needsAction: true, dedupeKey: outcome + ":" + applicantId });
   }
 
-  observeStep(applicantId: string, step: string, _unsafeDetail?: string): Promise<void> {
-    return this.#update(applicantId, (item) => {
-      const observed = STEP_LABELS[step] ?? { label: "预约页面处理中", rank: 0 };
-      item.currentStep = observed.label;
-      const oldRank = Object.values(STEP_LABELS).find(({ label }) => label === item.furthestStep)?.rank ?? 0;
-      if (observed.rank > oldRank) {
-        item.furthestStep = observed.label;
-        item.lastProgressAt = this.#now();
-      }
-      item.lastHeartbeat = this.#now();
-    });
-  }
+  observeStep(_applicantId: string, _step: string, _unsafeDetail?: string): Promise<void> { return Promise.resolve(); }
 
   heartbeat(): Promise<void> {
     return this.#serialize(async () => {
-      if (this.#state === null) return;
-      const now = this.#now();
-      for (const item of Object.values(this.#state.applicants)) item.lastHeartbeat = now;
-      await this.#persist();
       await this.#flushCards();
       await this.#flushPending();
     });
@@ -334,13 +175,8 @@ export class DiscordRemoteStatus {
       const item = this.#state?.applicants[applicantId];
       if (item === undefined) throw new Error("DISCORD_APPLICANT_STATUS_MISSING");
       if (locator !== undefined) markAppointmentConfirmed(item, locator, message);
-      item.confirmed = true;
-      item.needsAction = false;
-      item.status = "网站已确认";
-      item.currentStep = "网站已确认";
-      item.furthestStep = "网站已确认";
-      item.latestResult = boundedLatestResult(message);
-      item.lastProgressAt = this.#now();
+      else { item.legacyConfirmed = true; item.legacyConfirmationSent = false; }
+      item.latestResult = message.slice(0, 2_048);
       await this.#persist();
       void this.#backgroundFlush();
     });
@@ -421,7 +257,7 @@ export class DiscordRemoteStatus {
     options: { needsAction?: boolean; booked?: boolean; dedupeKey?: string } = {},
   ): Promise<void> {
     return this.#serialize(async () => {
-      await this.#enqueue(applicantId, type, message, options);
+      if (!await this.#enqueue(applicantId, type, message, options)) return;
       await this.#persist();
       await this.#flushCards();
       await this.#flushPending();
@@ -433,84 +269,22 @@ export class DiscordRemoteStatus {
     type: string,
     message: string,
     options: { needsAction?: boolean; booked?: boolean; dedupeKey?: string },
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (this.#state === null) throw new Error("DISCORD_STATUS_NOT_INITIALIZED");
-    const key = options.dedupeKey ?? `${type}:${applicantId ?? "batch"}:${this.#now()}`;
-    if (this.#state.sentKeys.includes(key) || this.#state.pending.some((item) => item.key === key)) return;
+    if (options.needsAction !== true && options.booked !== true && type !== "CONFIRMED" && !/ERROR|FAIL|ANOMALY|CRASH/.test(type)) return false;
+    const key = options.dedupeKey ?? type + ":" + (applicantId ?? "batch");
+    if (this.#state.sentKeys.includes(key) || this.#state.pending.some(item => item.key === key)) return false;
+    if (this.#state.pending.length >= MAX_PENDING_EVENTS) throw new Error("DISCORD_PENDING_CAPACITY");
     const applicant = applicantId === null ? undefined : this.#state.applicants[applicantId];
-    if (applicant !== undefined) {
-      applicant.dedupeKeys ??= [];
-      if (applicant.dedupeKeys.includes(key)) return;
-      if (applicant.dedupeKeys.length >= MAX_ACTIVE_BATCH_SENT_KEYS) {
-        this.#markDedupeCapacity(applicant);
-        return;
-      }
-      applicant.latestResult = message.slice(0, 1_024);
-      applicant.lastHeartbeat = this.#now();
-      if (options.needsAction === true) {
-        applicant.needsAction = true;
-        applicant.status = "需要处理";
-      }
-      applicant.dedupeKeys = [...applicant.dedupeKeys, key];
-      return;
-    }
     const action = options.needsAction === true ? "需要操作" : "无需操作";
     this.#state.pending.push({
       key,
+      type,
       applicantId,
       booked: options.booked === true,
       payload: safeEventPayload(type, applicant, message, action, key),
     });
-  }
-
-  #queueAttemptOutcome(
-    applicant: ApplicantStatus,
-    outcome: RemoteAttemptOutcome,
-    shadowBanEvidence: { readonly operationCode: string; readonly occurredAt: string } | undefined,
-    shadowBanRotationFailed: boolean,
-  ): void {
-    if (this.#state === null) return;
-    const evidenceKey = outcome === "SHADOW_BAN" && shadowBanEvidence !== undefined
-      ? `:${safeEventKeyPart(shadowBanEvidence.operationCode)}`
-      : "";
-    const key = `attempt:${outcome}:${applicant.id}${evidenceKey}`;
-    if (this.#state.sentKeys.includes(key) || this.#state.pending.some((item) => item.key === key)) return;
-    if (this.#state.sentKeys.length >= MAX_ACTIVE_BATCH_SENT_KEYS) {
-      this.#markDedupeCapacity(applicant);
-      return;
-    }
-    const details = attemptOutcomeMessage(outcome, shadowBanEvidence, shadowBanRotationFailed);
-    const needsAction = outcome === "ACTION_REQUIRED" || shadowBanRotationFailed;
-    if (this.#state.pending.length >= MAX_PENDING_EVENTS - RESERVED_PENDING_OVERFLOW_SLOT) {
-      const overflowKey = `attempt-overflow:${this.#state.batchStartedAt}:${applicant.id}`;
-      const existing = this.#state.pending.find((item) => item.key === overflowKey);
-      const count = (applicant.deliveryOverflow ?? 0) + 1;
-      applicant.deliveryOverflow = count;
-      applicant.latestResult = boundedLatestResult(`${applicant.latestResult}｜Discord 通知队列已满，${count} 条结果已合并`);
-      const overflowPayload = safeEventPayload(
-        "ATTEMPT_DELIVERY_OVERFLOW",
-        applicant,
-        `${count} 项尝试结果已合并到状态卡；请检查状态卡中的最近结果和累计分布。`,
-        "需要操作",
-        overflowKey,
-      );
-      if (existing !== undefined) existing.payload = overflowPayload;
-      else if (this.#state.pending.length < MAX_PENDING_EVENTS) {
-        this.#state.pending.push({
-          key: overflowKey,
-          applicantId: applicant.id,
-          booked: false,
-          payload: overflowPayload,
-        });
-      }
-      return;
-    }
-    this.#state.pending.push({
-      key,
-      applicantId: applicant.id,
-      booked: false,
-      payload: safeEventPayload("ATTEMPT_FINISHED", applicant, details, needsAction ? "需要操作" : "无需操作", key),
-    });
+    return true;
   }
 
   async #backgroundFlush(): Promise<void> {
@@ -520,44 +294,24 @@ export class DiscordRemoteStatus {
     }).catch(() => undefined);
   }
 
-  async #update(
-    applicantId: string,
-    change: (item: ApplicantStatus) => void,
-    beforeTransport?: (item: ApplicantStatus) => Promise<void>,
-  ): Promise<void> {
-    return this.#serialize(async () => {
-      const item = this.#state?.applicants[applicantId];
-      if (item === undefined) return;
-      change(item);
-      await beforeTransport?.(item);
-      await this.#persist();
-      await this.#upsertApplicant(item);
-      await this.#upsertBatch();
-    });
-  }
-
   async #flushCards(): Promise<void> {
     if (this.#state === null) return;
-    await this.#upsertBatch();
     for (const item of Object.values(this.#state.applicants)) await this.#upsertApplicant(item);
-    await this.#persist();
   }
 
   async #upsertApplicant(item: ApplicantStatus): Promise<void> {
-    const payload = applicantPayload(
-      item,
-      this.#clock(),
-      this.#identityRotationCounts.get(item.id) ?? 0,
-    );
-    if (item.messageId === undefined) {
-      try { item.messageId = (await this.#transport.createJson(this.#webhookUrl, payload)).id; } catch { return; }
-    } else {
+    if ((item.legacyConfirmed === true && item.legacyConfirmationSent !== true) || (item.pendingPdf !== undefined && item.messageId === undefined)) {
       try {
-        await this.#transport.editJson(this.#webhookUrl, item.messageId, payload);
-      } catch (error) {
-        if (httpStatus(error) !== 404) return;
-        try { item.messageId = (await this.#transport.createJson(this.#webhookUrl, payload)).id; } catch { /* retry later */ }
-      }
+        if (item.messageId !== undefined) {
+          try { await this.#transport.editJson(this.#webhookUrl, item.messageId, applicantPayload(item)); }
+          catch (error) {
+            if (httpStatus(error) !== 404) return;
+            item.messageId = (await this.#transport.createJson(this.#webhookUrl, applicantPayload(item))).id;
+          }
+        } else item.messageId = (await this.#transport.createJson(this.#webhookUrl, applicantPayload(item))).id;
+        item.legacyConfirmationSent = true;
+        await this.#persist();
+      } catch { return; }
     }
     const now = this.#clock();
     const delivery = {
@@ -566,7 +320,7 @@ export class DiscordRemoteStatus {
       pdfRoot: this.#pdfRoot,
       transport: this.#transport,
       now,
-      identityRotationCount: this.#identityRotationCounts.get(item.id) ?? 0,
+      identityRotationCount: 0,
       buildApplicantPayload: applicantPayload,
       persist: () => this.#persist(),
     };
@@ -574,45 +328,16 @@ export class DiscordRemoteStatus {
     await flushAppointmentNotifications(delivery);
   }
 
-  async #upsertBatch(): Promise<void> {
-    if (this.#state === null) return;
-    const payload = batchPayload(this.#state, this.#clock());
-    if (this.#state.batchMessageId === undefined) {
-      try { this.#state.batchMessageId = (await this.#transport.createJson(this.#webhookUrl, payload)).id; } catch { return; }
-      return;
-    }
-    try {
-      await this.#transport.editJson(this.#webhookUrl, this.#state.batchMessageId, payload);
-    } catch (error) {
-      if (httpStatus(error) !== 404) return;
-      try { this.#state.batchMessageId = (await this.#transport.createJson(this.#webhookUrl, payload)).id; } catch { /* retry later */ }
-    }
-  }
-
   async #flushPending(): Promise<void> {
     if (this.#state === null) return;
     for (const item of [...this.#state.pending]) {
-      if (this.#state.sentKeys.length >= MAX_ACTIVE_BATCH_SENT_KEYS) {
-        const applicant = item.applicantId === null
-          ? undefined
-          : this.#state.applicants[item.applicantId];
-        if (applicant !== undefined) this.#markDedupeCapacity(applicant);
-        await this.#persist();
-        return;
-      }
       try {
         await this.#transport.postJson(this.#webhookUrl, item.payload);
       } catch { return; }
       this.#state.pending = this.#state.pending.filter(({ key }) => key !== item.key);
-      this.#state.sentKeys = [...this.#state.sentKeys, item.key];
+      this.#state.sentKeys = [...this.#state.sentKeys, item.key].slice(-1_000);
       await this.#persist();
     }
-  }
-
-  #markDedupeCapacity(applicant: ApplicantStatus): void {
-    applicant.needsAction = true;
-    applicant.status = "需要人工处理";
-    applicant.latestResult = "Discord 去重记录已达到本批次上限，需要人工检查通知状态";
   }
 
   #serialize(operation: () => Promise<void>): Promise<void> {
@@ -639,7 +364,7 @@ export class DiscordRemoteStatus {
 
   async #persist(): Promise<void> {
     if (this.#state === null) return;
-    await persistState(this.#statePath, JSON.stringify(this.#state));
+    await persistState(this.#statePath, JSON.stringify({ ...this.#state, sentKeys: [] }));
   }
 
   #now(): string { return this.#clock().toISOString(); }
@@ -680,77 +405,21 @@ async function renameWithWindowsRetry(source: string, destination: string): Prom
   }
 }
 
-function applicantPayload(
-  item: ApplicantStatus,
-  now: Date,
-  identityRotationCount: number,
-): Record<string, unknown> {
-  const recentCounts = counts(item.recent);
-  return { embeds: [{ title: `${item.fullName} · ${item.documentNumber}`, color: item.needsAction ? 0xe74c3c : item.confirmed ? 0x2ecc71 : 0x3498db, fields: [
-    field("状态", item.status, true), field("是否需要操作", item.needsAction ? "是" : "否", true),
-    field("当前步骤", item.currentStep, true), field("最远步骤", item.furthestStep, true),
-    field("开始时间 / 运行时长", `${time(item.startedAt)} / ${duration(new Date(item.startedAt), now)}`, false),
-    field("最后心跳", time(item.lastHeartbeat), true), field("下次尝试", item.nextAttemptAt === null ? "等待调度" : time(item.nextAttemptAt), true),
-    field("总尝试", String(item.attempts), true),
-    ...(identityRotationCount === 0 ? [] : [field("身份轮换次数", String(identityRotationCount), true)]),
-    ...(item.deliveryOverflow === undefined ? [] : [field("Discord 通知合并", `${item.deliveryOverflow} 项`, true)]),
-    field("累计分布", `无号 ${item.noSlots}｜临时失败 ${item.temporaryFailures}｜页面异常 ${item.pageFailures}｜明确拒绝 ${item.rejections}`, false),
-    field("最近20次", recentCounts, false), field("最近结果", item.latestResult, true),
-    field("最近推进", time(item.lastProgressAt), true),
-  ] }], allowed_mentions: { parse: [] } };
+function isImportantPending(item: PendingEvent): boolean {
+  if (item.booked || /ERROR|FAIL|ANOMALY|CRASH|ACTION_REQUIRED|CONFIRMED/i.test(item.type ?? item.key)) return true;
+  const embeds = item.payload.embeds;
+  return Array.isArray(embeds) && embeds.some(embed => record(embed) && Array.isArray(embed.fields) &&
+    embed.fields.some(field => record(field) && field.name === "是否需要操作" && field.value === "需要操作"));
 }
 
-function batchPayload(state: PersistedState, now: Date): Record<string, unknown> {
-  const all = Object.values(state.applicants);
-  return { embeds: [{ title: "预约程序总状态", color: 0x5865f2, fields: [
-    field("启动时间 / 运行时长", `${time(state.batchStartedAt)} / ${duration(new Date(state.batchStartedAt), now)}`, false),
-    field("最后心跳", time(now.toISOString()), true), field("申请人数", String(all.length), true),
-    field("状态", `正常 ${all.filter((x) => x.status === "正常运行").length}｜自动恢复 ${all.filter((x) => x.status === "自动恢复中").length}｜需要处理 ${all.filter((x) => x.needsAction).length}｜已确认 ${all.filter((x) => x.confirmed).length}`, false),
-    field("总尝试和分类", `总计 ${all.reduce((n, x) => n + x.attempts, 0)}｜无号 ${all.reduce((n, x) => n + x.noSlots, 0)}｜临时失败 ${all.reduce((n, x) => n + x.temporaryFailures, 0)}｜页面异常 ${all.reduce((n, x) => n + x.pageFailures, 0)}｜明确拒绝 ${all.reduce((n, x) => n + x.rejections, 0)}`, false),
-  ] }], allowed_mentions: { parse: [] } };
+function applicantPayload(item: ApplicantStatus): Record<string, unknown> {
+  return { content: "✅ 网站已确认预约", embeds: [{ title: item.fullName, description: item.latestResult }], allowed_mentions: { parse: [] } };
 }
 
 function safeEventPayload(type: string, applicant: ApplicantStatus | undefined, message: string, action: string, eventKey?: string): Record<string, unknown> {
-  return { content: type === "CONFIRMED" ? "✅ 网站已明确确认预约" : "⚠️ 预约程序重要状态", embeds: [{ title: applicant === undefined ? "程序状态" : `${applicant.fullName} · ${applicant.documentNumber}`, description: message.slice(0, 1_500), fields: [field("是否需要操作", action, false)], footer: { text: `event:${(eventKey ?? type).slice(0, 128)}` } }], allowed_mentions: { parse: [] } };
+  return { content: type === "CONFIRMED" ? "✅ 网站已明确确认预约" : "⚠️ 预约程序重要状态", embeds: [{ title: applicant === undefined ? "程序状态" : `${applicant.fullName} · ${applicant.documentNumber}`, description: message.slice(0, 1_500), fields: [{ name: "是否需要操作", value: action, inline: false }], footer: { text: `event:${(eventKey ?? type).slice(0, 128)}` } }], allowed_mentions: { parse: [] } };
 }
 
-function attemptOutcomeMessage(
-  outcome: RemoteAttemptOutcome,
-  shadowBanEvidence: { readonly operationCode: string; readonly occurredAt: string } | undefined,
-  shadowBanRotationFailed: boolean,
-): string {
-  if (outcome === "NO_SLOTS") return "本次尝试未发现可预约时段，程序会按调度继续检查。";
-  if (outcome === "SHADOW_BAN") {
-    const evidence = shadowBanEvidence === undefined
-      ? "检测到 Shadow Ban。"
-      : `检测到 Shadow Ban｜Cod. Oper. ${shadowBanEvidence.operationCode}｜${shadowBanEvidence.occurredAt}。`;
-    return shadowBanRotationFailed
-      ? `${evidence} 身份轮换失败，需要人工处理。`
-      : `${evidence} 身份已自动轮换，程序将继续尝试。`;
-  }
-  return ({
-    PROXY_NO_RESPONSE: "代理连接失败，关键网页资源未加载，程序将切换路线后重试。",
-    PAGE_REJECTED: "网站明确拒绝了本次请求，程序将按调度继续尝试。",
-    RATE_LIMITED: "网站触发限流，程序将等待后继续尝试。",
-    TARGET_TIMEOUT: "目标页面响应超时，程序将按调度继续尝试。",
-    ACTION_REQUIRED: "本次运行需要人工处理，请检查状态卡。",
-    OTHER_FAILURE: "本次运行发生页面异常，程序将按调度继续尝试。",
-    PROFILE_IN_USE: "浏览器档案正在使用中，程序将等待后继续尝试。",
-    STOPPED_AT_CHECKPOINT: "已按设置停止在检查点。",
-    CONFIRMED: "网站已确认预约。",
-    EXISTING_APPOINTMENT: "网站显示已有预约，请勿重复提交。",
-  } as Partial<Record<RemoteAttemptOutcome, string>>)[outcome] ?? "本次运行状态已更新。";
-}
-
-function boundedLatestResult(value: string): string {
-  return value.length <= 2_048 ? value : value.slice(0, 2_047) + "…";
-}
-
-function field(name: string, value: string, inline: boolean): Record<string, unknown> { return { name, value: value || "—", inline }; }
-function time(value: string): string { const ms = Date.parse(value); return Number.isFinite(ms) ? `<t:${Math.floor(ms / 1000)}:F>` : "—"; }
-function duration(start: Date, end: Date): string { const minutes = Math.max(0, Math.floor((end.getTime() - start.getTime()) / 60_000)); return `${Math.floor(minutes / 60)}小时${minutes % 60}分`; }
-function counts(values: readonly string[]): string { if (values.length === 0) return "暂无"; const map = new Map<string, number>(); for (const value of values) map.set(outcomeLabel(value), (map.get(outcomeLabel(value)) ?? 0) + 1); return [...map].map(([key, value]) => `${key} ${value}`).join("｜"); }
-function outcomeLabel(value: string): string { return ({ NO_SLOTS: "无号", SHADOW_BAN: "Shadow Ban", PROXY_NO_RESPONSE: "代理临时失败", PAGE_REJECTED: "明确拒绝", RATE_LIMITED: "限流", TARGET_TIMEOUT: "页面超时", ACTION_REQUIRED: "需要处理", OTHER_FAILURE: "页面异常", CONFIRMED: "已确认", EXISTING_APPOINTMENT: "已有预约", STOPPED_AT_CHECKPOINT: "按设置停止", PROFILE_IN_USE: "档案使用中" } as Record<string, string>)[value] ?? "运行中"; }
 function validatePersistedState(value: unknown): asserts value is PersistedState {
   if (!record(value) || value.version !== 1 || typeof value.active !== "boolean") throw new Error();
   validDate(value.batchStartedAt);
@@ -758,18 +427,10 @@ function validatePersistedState(value: unknown): asserts value is PersistedState
   if (!record(value.applicants) || Array.isArray(value.applicants)) throw new Error();
   for (const [id, candidate] of Object.entries(value.applicants)) {
     if (!safeText(id, 256) || !record(candidate)) throw new Error();
-    for (const field of ["id", "fullName", "documentNumber", "status", "currentStep", "furthestStep", "latestResult"] as const) {
-      if (!safeText(candidate[field], field === "latestResult" ? 2_048 : 1_024)) throw new Error();
+    for (const field of ["id", "fullName", "documentNumber", "latestResult"] as const) {
+      if (!safeText(candidate[field], 2_048)) throw new Error();
     }
     if (candidate.id !== id) throw new Error();
-    for (const field of ["startedAt", "lastHeartbeat", "lastProgressAt"] as const) validDate(candidate[field]);
-    if (candidate.nextAttemptAt !== null) validDate(candidate.nextAttemptAt);
-    for (const field of ["attempts", "noSlots", "temporaryFailures", "pageFailures", "rejections", "anomalyStreak"] as const) {
-      if (!nonNegative(candidate[field])) throw new Error();
-    }
-    for (const field of ["needsAction", "confirmed", "anomalyAlerted"] as const) if (typeof candidate[field] !== "boolean") throw new Error();
-    if (candidate.deliveryOverflow !== undefined && !nonNegative(candidate.deliveryOverflow)) throw new Error();
-    if (!Array.isArray(candidate.recent) || candidate.recent.length > 20 || candidate.recent.some((item) => !safeText(item, 128))) throw new Error();
     if (candidate.messageId !== undefined) validMessageId(candidate.messageId);
     if (candidate.pdfAttached !== undefined && typeof candidate.pdfAttached !== "boolean") throw new Error();
     if (candidate.pendingPdf !== undefined) validatePendingPdf(candidate.pendingPdf);

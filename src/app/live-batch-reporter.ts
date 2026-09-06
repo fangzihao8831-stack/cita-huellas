@@ -20,9 +20,27 @@ export interface LiveBatchCompletion {
 export interface LiveBatchReporter {
   readonly format: LiveOutputFormat;
   batchEvent(event: LiveBatchEvent): void;
+  profileSelected(event: LiveBatchProfileSelectedEvent): void;
+  profileSelectionLogFailed(): void;
   structuredLine(line: string): void;
   complete(value: LiveBatchCompletion): void;
   failed(reason: string): void;
+}
+
+export interface LiveBatchProfileSelectedEvent {
+  readonly workerId: number;
+  readonly applicantId: string;
+  readonly routeId: string;
+  readonly proxyPort: number | null;
+  readonly exitIp: string;
+  readonly exitIpHash: string;
+  readonly logicalProfileId: string;
+  readonly adsPowerProfileId: string;
+  readonly profileAction: "CREATED" | "REUSED";
+  readonly preflightExitIpHash: string;
+  readonly browserExitSamples: readonly string[];
+  readonly browserExitStable: true;
+  readonly mappingIdentitySource: "browser";
 }
 
 export function createLiveBatchReporter(options: {
@@ -53,10 +71,55 @@ export function createLiveBatchReporter(options: {
             : { applicant: shortFingerprint(event.applicantId) }),
           ...(event.routeId === undefined ? {} : { route: event.routeId }),
           ...(event.outcome === undefined ? {} : { outcome: event.outcome }),
+          ...(event.cleanupUncertain === true ? { cleanupUncertain: true } : {}),
+          ...(event.cleanupFailure === undefined
+            ? {}
+            : { cleanupFailure: safeCleanupFailure(event.cleanupFailure) }),
         });
         return;
       }
       options.writeOutput(humanBatchEvent(event));
+    },
+    profileSelected: (event) => {
+      if (format === "json") {
+        writeJson(options.writeOutput, {
+          schemaVersion: 1,
+          phase: "BATCH_RUN",
+          event: "PROFILE_SELECTED",
+          worker: event.workerId,
+          applicant: shortFingerprint(event.applicantId),
+          route: event.routeId,
+          proxyPort: event.proxyPort,
+          exitIp: event.exitIp,
+          exitIpHash: event.exitIpHash,
+          logicalProfileId: event.logicalProfileId,
+          adsPowerProfileId: event.adsPowerProfileId,
+          profileAction: event.profileAction,
+          preflightExitIpHash: event.preflightExitIpHash,
+          browserExitSamples: event.browserExitSamples,
+          browserExitStable: event.browserExitStable,
+          mappingIdentitySource: event.mappingIdentitySource,
+        });
+        return;
+      }
+      const route = event.proxyPort === null
+        ? event.routeId
+        : `${event.routeId}（端口 ${event.proxyPort}）`;
+      const action = event.profileAction === "CREATED" ? "新建" : "复用";
+      options.writeOutput(
+        `出口 IP ${event.exitIp}；IP Hash ${event.exitIpHash}；浏览器身份已连续确认 ${event.browserExitSamples.length} 次；预检 Hash ${event.preflightExitIpHash}；路线 ${route}；逻辑 Profile ${event.logicalProfileId}；AdsPower Profile ${event.adsPowerProfileId}；profileAction ${event.profileAction}（${action}）。`,
+      );
+    },
+    profileSelectionLogFailed: () => {
+      if (format === "json") {
+        writeJson(options.writeError, {
+          schemaVersion: 1,
+          phase: "BATCH_RUN",
+          event: "PROFILE_SELECTION_LOG_FAILED",
+        });
+        return;
+      }
+      options.writeError("Profile 选择日志输出失败，预约流程已继续。");
     },
     structuredLine: (line) => {
       if (format === "json") {
@@ -105,8 +168,8 @@ function humanBatchEvent(event: LiveBatchEvent): string {
   switch (event.type) {
     case "ATTEMPT_STARTED":
       return "正在尝试预约。";
-    case "ATTEMPT_FINISHED":
-      return event.outcome === "CONFIRMED"
+    case "ATTEMPT_FINISHED": {
+      const message = event.outcome === "CONFIRMED"
         ? "预约已确认。"
         : event.outcome === "STOPPED_AT_CHECKPOINT"
         ? "已在选择的步骤停止。"
@@ -117,15 +180,29 @@ function humanBatchEvent(event: LiveBatchEvent): string {
         : event.outcome === "PROXY_NO_RESPONSE"
         ? "代理连接失败，关键网页资源未加载，已切换下一条路线。"
         : "本次尝试未完成，稍后会继续。";
+      return event.cleanupUncertain === true
+        ? `${message}清理待确认。`
+        : event.cleanupFailure === undefined
+          ? message
+          : `${message}清理重试已恢复。`;
+    }
     case "APPLICANT_DISABLED":
       return "已完成一项预约。";
     case "APPLICANT_DISABLE_FAILED":
       return "预约已确认，正在等待本机状态更新。";
     case "WAITING_FOR_ROUTE":
       return "正在等待可用网络。";
+    case "WORKER_CLEANUP_RETRY":
+      return "正在重试清理，此工作线程暂停接收新任务。";
+    case "WORKER_CLEANUP_RECOVERED":
+      return "清理已确认完成，此工作线程可以继续接收任务。";
     case "STOPPED":
       return "运行已停止。";
   }
+}
+
+function safeCleanupFailure(value: string): string {
+  return /^[A-Z0-9_]+$/.test(value) ? value : "CLEANUP_FAILED";
 }
 
 function humanStructuredLine(line: string): string {

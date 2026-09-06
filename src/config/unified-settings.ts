@@ -13,9 +13,10 @@ export type UnifiedBrowserSystem = typeof C.browserSystems[number];
 
 export interface UnifiedSettingsSnapshot {
   readonly schemaVersion: 2;
-  readonly runtime: Readonly<{ concurrentBrowsers: number; caseLimit: number | null; attemptIntervalSeconds: number }>;
+  readonly runtime: Readonly<{ concurrentBrowsers: number; caseLimit: number | null; attemptIntervalSeconds: number; noSlotsRetrySeconds?: number }>;
   readonly network: Readonly<{ mode: UnifiedNetworkMode; routeCooldownSeconds: number }>;
   readonly profiles: Readonly<{
+    headless?: boolean;
     maxProfiles: number;
     protectedIds: readonly string[];
     /** Systems used only when a new AdsPower profile is created. */
@@ -165,12 +166,12 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
   const root = objectAt(value, "settings", ["schemaVersion", "runtime", "network", "profiles", "autoVerification", "discordWebhook", "debug"]);
   if (root.schemaVersion === 1) return migrateV1Document(root);
   if (root.schemaVersion !== 2) invalid("schemaVersion");
-  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
+  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds", "noSlotsRetrySeconds"], ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
   const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
   const profiles = objectAt(
     root.profiles,
     "profiles",
-    ["maxProfiles", "protectedIds", "browserSystems"],
+    ["maxProfiles", "protectedIds", "browserSystems", "headless"],
     ["maxProfiles", "protectedIds"],
   );
   const verification = objectAt(root.autoVerification, "autoVerification", ["username", "apiKey"]);
@@ -180,6 +181,7 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
       concurrentBrowsers: leaf(runtime.concurrentBrowsers, "runtime.concurrentBrowsers"),
       caseLimit: leaf(runtime.caseLimit, "runtime.caseLimit"),
       attemptIntervalSeconds: leaf(runtime.attemptIntervalSeconds, "runtime.attemptIntervalSeconds"),
+      noSlotsRetrySeconds: runtime.noSlotsRetrySeconds === undefined ? D.runtime.noSlotsRetrySeconds : leaf(runtime.noSlotsRetrySeconds, "runtime.noSlotsRetrySeconds"),
     },
     network: {
       mode: leaf(network.mode, "network.mode"),
@@ -187,6 +189,7 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
     },
     profiles: {
       maxProfiles: leaf(profiles.maxProfiles, "profiles.maxProfiles"),
+      headless: profiles.headless === undefined ? D.profiles.headless : leaf(profiles.headless, "profiles.headless"),
       protectedIds: leaf(profiles.protectedIds, "profiles.protectedIds"),
       browserSystems: profiles.browserSystems === undefined
         ? D.profiles.browserSystems
@@ -238,12 +241,12 @@ function migratedMaxProfiles(value: unknown): number {
 function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
   const root = objectAt(value, "settings", ["schemaVersion", "runtime", "network", "profiles", "autoVerification", "discordWebhook", "debug"]);
   if (root.schemaVersion !== 2) invalid("schemaVersion");
-  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
+  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds", "noSlotsRetrySeconds"], ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
   const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
   const profiles = objectAt(
     root.profiles,
     "profiles",
-    ["maxProfiles", "protectedIds", "browserSystems"],
+    ["maxProfiles", "protectedIds", "browserSystems", "headless"],
     ["maxProfiles", "protectedIds"],
   );
   const verification = objectAt(root.autoVerification, "autoVerification", ["username", "apiKey"]);
@@ -258,6 +261,7 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
       concurrentBrowsers: integerAt(runtime.concurrentBrowsers, "runtime.concurrentBrowsers", C.concurrentBrowsers.minimum, C.concurrentBrowsers.maximum),
       caseLimit: runtime.caseLimit === null ? null : integerAt(runtime.caseLimit, "runtime.caseLimit", C.caseLimit.minimum, C.caseLimit.maximum),
       attemptIntervalSeconds: integerAt(runtime.attemptIntervalSeconds, "runtime.attemptIntervalSeconds", C.attemptIntervalSeconds.minimum, C.attemptIntervalSeconds.maximum),
+      noSlotsRetrySeconds: integerAt(runtime.noSlotsRetrySeconds === undefined ? D.runtime.noSlotsRetrySeconds : runtime.noSlotsRetrySeconds, "runtime.noSlotsRetrySeconds", C.noSlotsRetrySeconds.minimum, C.noSlotsRetrySeconds.maximum),
     },
     network: {
       mode: enumAt(network.mode, "network.mode", C.networkModes),
@@ -265,6 +269,7 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
     },
     profiles: {
       maxProfiles: integerAt(profiles.maxProfiles, "profiles.maxProfiles", C.maxProfiles.minimum, C.maxProfiles.maximum),
+      headless: booleanAt(profiles.headless === undefined ? D.profiles.headless : profiles.headless, "profiles.headless"),
       protectedIds: protectedIdsAt(profiles.protectedIds, "profiles.protectedIds"),
       browserSystems: browserSystemsAt(
         profiles.browserSystems === undefined
@@ -280,10 +285,11 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
 function toDocument(s: UnifiedSettingsSnapshot): unknown {
   const annotated = (value: unknown, annotation: string) => ({ value, annotation });
   return { schemaVersion: 2,
-    runtime: { concurrentBrowsers: annotated(s.runtime.concurrentBrowsers, A.runtime.concurrentBrowsers), caseLimit: annotated(s.runtime.caseLimit, A.runtime.caseLimit), attemptIntervalSeconds: annotated(s.runtime.attemptIntervalSeconds, A.runtime.attemptIntervalSeconds) },
+    runtime: { concurrentBrowsers: annotated(s.runtime.concurrentBrowsers, A.runtime.concurrentBrowsers), caseLimit: annotated(s.runtime.caseLimit, A.runtime.caseLimit), attemptIntervalSeconds: annotated(s.runtime.attemptIntervalSeconds, A.runtime.attemptIntervalSeconds), noSlotsRetrySeconds: annotated(s.runtime.noSlotsRetrySeconds ?? D.runtime.noSlotsRetrySeconds, A.runtime.noSlotsRetrySeconds) },
     network: { mode: annotated(s.network.mode, A.network.mode), routeCooldownSeconds: annotated(s.network.routeCooldownSeconds, A.network.routeCooldownSeconds) },
     profiles: {
       maxProfiles: annotated(s.profiles.maxProfiles, A.profiles.maxProfiles),
+      headless: annotated(s.profiles.headless ?? D.profiles.headless, A.profiles.headless),
       protectedIds: annotated(s.profiles.protectedIds, A.profiles.protectedIds),
       browserSystems: annotated(
         s.profiles.browserSystems ?? D.profiles.browserSystems,

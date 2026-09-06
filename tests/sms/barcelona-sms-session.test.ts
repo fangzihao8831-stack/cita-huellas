@@ -1,6 +1,10 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { BarcelonaSmsSession } from "../../src/sms/barcelona-sms-session.js";
+import { JsonBarcelonaSmsPendingCleanupStore } from "../../src/sms/barcelona-sms-pending-cleanup-store.js";
 
 describe("BarcelonaSmsSession", () => {
   it("uses one Spanish number and polls every twenty seconds for its code", async () => {
@@ -155,5 +159,111 @@ describe("BarcelonaSmsSession", () => {
     await session.releaseIfUnused();
 
     expect(client.blacklistNumber).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a pending number acquisition before releasing the remote activation", async () => {
+    let resolveNumber!: (value: {
+      providerNumber: string;
+      contactNumber: string;
+    }) => void;
+    const number = new Promise<{
+      providerNumber: string;
+      contactNumber: string;
+    }>((resolve) => { resolveNumber = resolve; });
+    const client = {
+      balance: vi.fn(async () => 3.24),
+      generateNumber: vi.fn(async () => number),
+      readSms: vi.fn(),
+      blacklistNumber: vi.fn(async () => undefined),
+    };
+    const session = new BarcelonaSmsSession({
+      client,
+      config: {
+        username: "account-1",
+        apiKey: "secret-key",
+        country: "ES",
+        website: "4146",
+        pollIntervalMs: 20_000,
+        timeoutMs: 180_000,
+        minimumBalance: 2,
+      },
+    });
+
+    const phone = session.phoneForContact();
+    const release = session.releaseIfUnused();
+    await Promise.resolve();
+    expect(client.blacklistNumber).not.toHaveBeenCalled();
+
+    resolveNumber({ providerNumber: "34653276494", contactNumber: "653276494" });
+    await expect(phone).resolves.toBe("653276494");
+    await expect(release).resolves.toBeUndefined();
+    expect(client.blacklistNumber).toHaveBeenCalledOnce();
+  });
+
+  it("journals a failed blacklist and retries it before allocating another number", async () => {
+    const directory = await mkdtemp(join(process.cwd(), "tmp-sms-pending-"));
+    try {
+      const store = new JsonBarcelonaSmsPendingCleanupStore(
+        join(directory, "pending.json"),
+      );
+      const activation = {
+        country: "ES",
+        website: "4146",
+        providerNumber: "34653276494",
+      };
+      const failedClient = {
+        balance: vi.fn(async () => 3.24),
+        generateNumber: vi.fn(async () => ({
+          providerNumber: activation.providerNumber,
+          contactNumber: "653276494",
+        })),
+        readSms: vi.fn(),
+        blacklistNumber: vi.fn(async () => {
+          throw new Error("AUTOFICATIONS_NETWORK_ERROR");
+        }),
+      };
+      const config = {
+        username: "account-1",
+        apiKey: "secret-key",
+        country: "ES",
+        website: "4146",
+        pollIntervalMs: 20_000,
+        timeoutMs: 180_000,
+        minimumBalance: 2,
+      };
+      const first = new BarcelonaSmsSession({
+        client: failedClient,
+        config,
+        pendingCleanup: store,
+      });
+
+      await first.phoneForContact();
+      await expect(first.releaseIfUnused()).rejects.toThrow(
+        "AUTOFICATIONS_NETWORK_ERROR",
+      );
+      await expect(store.list()).resolves.toHaveLength(1);
+
+      const retryClient = {
+        balance: vi.fn(async () => 3.24),
+        generateNumber: vi.fn(async () => ({
+          providerNumber: "34650000000",
+          contactNumber: "650000000",
+        })),
+        readSms: vi.fn(),
+        blacklistNumber: vi.fn(async () => undefined),
+      };
+      const second = new BarcelonaSmsSession({
+        client: retryClient,
+        config,
+        pendingCleanup: store,
+      });
+
+      await expect(second.phoneForContact()).resolves.toBe("650000000");
+      expect(retryClient.blacklistNumber).toHaveBeenCalledWith(activation);
+      expect(retryClient.generateNumber).toHaveBeenCalledOnce();
+      await expect(store.list()).resolves.toEqual([]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

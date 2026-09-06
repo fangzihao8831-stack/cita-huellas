@@ -3,6 +3,11 @@ import { normalizeText } from "../recognition/normalize.js";
 
 export interface ErrorEvidence {
   readonly httpStatus?: number | null;
+  /** Provenance of a status. Synthetic adapter classifications are not
+   * eligible for destructive proxy/Profile actions. */
+  readonly httpStatusSource?: ErrorEvidenceHttpStatusSource;
+  /** Fixed template marker extracted from title/heading structure. */
+  readonly blockedPageTemplate?: "REQUEST_REJECTED";
   readonly retryAfter?: string | null;
   readonly semanticText?: readonly string[];
   readonly navigationError?: string | null;
@@ -11,6 +16,10 @@ export interface ErrorEvidence {
   readonly sessionExpired?: boolean;
   readonly validationError?: boolean;
 }
+
+export type ErrorEvidenceHttpStatusSource =
+  | "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE"
+  | "ADAPTER_STATE_CLASSIFICATION";
 
 export interface ErrorClassification {
   readonly kind: ErrorKind;

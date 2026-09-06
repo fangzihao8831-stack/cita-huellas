@@ -18,12 +18,44 @@ async function workspace(): Promise<string> {
 }
 
 describe("unified settings schema v2", () => {
+  it("defaults the no-slot cooldown to 30 seconds and persists custom values", async () => {
+    const root = await workspace();
+    const settings = await loadUnifiedSettings(root);
+    expect(settings.runtime.noSlotsRetrySeconds).toBe(30);
+    await writeUnifiedSettings(root, { ...settings, runtime: { ...settings.runtime, noSlotsRetrySeconds: 45 } });
+    expect((await loadUnifiedSettings(root)).runtime.noSlotsRetrySeconds).toBe(45);
+    for (const value of [0, -1, 86_401, 1.5, null, "30"]) {
+      await expect(writeUnifiedSettings(root, {
+        ...settings, runtime: { ...settings.runtime, noSlotsRetrySeconds: value },
+      } as never)).rejects.toThrow("INVALID_UNIFIED_SETTINGS:runtime.noSlotsRetrySeconds");
+    }
+  });
+  it("migrates missing headless to false and round-trips boolean choices", async () => {
+    const root = await workspace();
+    await loadUnifiedSettings(root);
+    const path = join(root, "settings.local.json");
+    const document = JSON.parse(await readFile(path, "utf8"));
+    delete document.profiles.headless;
+    await writeFile(path, JSON.stringify(document));
+    expect((await loadUnifiedSettings(root)).profiles.headless).toBe(false);
+    for (const headless of [true, false]) {
+      const settings = await loadUnifiedSettings(root);
+      await writeUnifiedSettings(root, { ...settings, profiles: { ...settings.profiles, headless } });
+      expect((await loadUnifiedSettings(root)).profiles.headless).toBe(headless);
+      expect(JSON.parse(await readFile(path, "utf8")).profiles.headless.value).toBe(headless);
+    }
+    const settings = await loadUnifiedSettings(root);
+    await expect(writeUnifiedSettings(root, {
+      ...settings, profiles: { ...settings.profiles, headless: "true" },
+    } as never)).rejects.toThrow("INVALID_UNIFIED_SETTINGS:profiles.headless");
+  });
   it("creates annotated v2 defaults and returns a deeply immutable snapshot", async () => {
     const root = await workspace();
     const settings = await loadUnifiedSettings(root);
 
     expect(settings.schemaVersion).toBe(2);
     expect(settings.runtime).toEqual({
+      noSlotsRetrySeconds: 30,
       concurrentBrowsers: 1,
       caseLimit: null,
       attemptIntervalSeconds: 15,
@@ -33,6 +65,7 @@ describe("unified settings schema v2", () => {
       routeCooldownSeconds: 300,
     });
     expect(settings.profiles).toEqual({
+      headless: false,
       maxProfiles: 15,
       protectedIds: ["k1578wth"],
       browserSystems: ["windows"],
@@ -265,6 +298,7 @@ describe("unified settings schema v2", () => {
 
     const settings = await loadUnifiedSettings(root);
     expect(settings.profiles).toEqual({
+      headless: false,
       maxProfiles: 2,
       protectedIds: ["k1578wth", "custom-profile-2"],
       browserSystems: ["windows"],
@@ -470,12 +504,14 @@ describe("unified settings schema v2", () => {
     const settings = await loadUnifiedSettings(root);
     expect(settings.schemaVersion).toBe(2);
     expect(settings.runtime).toEqual({
+      noSlotsRetrySeconds: 30,
       concurrentBrowsers: 1,
       caseLimit: null,
       attemptIntervalSeconds: 15,
     });
     expect(settings.network).toEqual({ mode: "direct-then-proxy", routeCooldownSeconds: 300 });
     expect(settings.profiles).toEqual({
+      headless: false,
       maxProfiles: 15,
       protectedIds: ["k1578wth"],
       browserSystems: ["windows"],

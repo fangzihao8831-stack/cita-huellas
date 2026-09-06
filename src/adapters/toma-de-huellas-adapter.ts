@@ -1,6 +1,9 @@
 import type { Page } from "playwright";
 
-import { readShadowBanDetection } from "../browser/live-appointment-navigation.js";
+import {
+  isVerifiedExplicitProxyRejectionEvidence,
+  readShadowBanDetection,
+} from "../browser/live-appointment-navigation.js";
 import type { BookingCase } from "../domain/index.js";
 import { AppointmentIntent, PageState, RunOutcome } from "../domain/index.js";
 import type { ErrorEvidence } from "../errors/index.js";
@@ -140,9 +143,14 @@ export interface AdapterRunResult {
   readonly authoritativeConfirmation?: DurableConfirmation;
   /** Stop this applicant when a durable safety action failed. */
   readonly haltApplicant?: boolean;
+  /** True only when the proxy itself is explicitly rejected by the website. */
+  readonly explicitProxyRejection?: true;
+  /** Sanitized cleanup warning after a transient failure was recovered. */
+  readonly cleanupFailure?: string;
   readonly shadowBanEvidence?: {
     readonly operationCode: string;
     readonly occurredAt: string;
+    readonly provenance?: "OFFICIAL_STRUCTURED_DOM";
   };
 }
 
@@ -239,6 +247,23 @@ async function adaptCapabilities(
     }
   }
   return capabilities;
+}
+
+function hasStableBlockedTemplate(capabilities: PageCapabilities): boolean {
+  return capabilities.evidence.blockedPage.includes("template:request-rejected");
+}
+
+function enrichErrorEvidence(
+  evidence: ErrorEvidence,
+  capabilities: PageCapabilities,
+): ErrorEvidence {
+  // Keep a stable object reference for the module-private proof check while
+  // avoiding a type guard narrowing this already-sanitized value to `never`.
+  const candidate = evidence as ErrorEvidence;
+  if (isVerifiedExplicitProxyRejectionEvidence(candidate as unknown)) return candidate;
+  return hasStableBlockedTemplate(capabilities)
+    ? { ...candidate, blockedPageTemplate: "REQUEST_REJECTED" }
+    : candidate;
 }
 
 async function observePostActionPage(
@@ -518,20 +543,12 @@ export class TomaDeHuellasAdapter {
         }
         await this.#bounded(() => this.#heartbeat(), wallDeadlineAt);
 
-        // Error evidence is always consumed before reading semantic capabilities.
+        // Read the bounded network evidence first, then attach only the fixed
+        // stable-template marker needed by the destructive boundary.
         const error = await this.#bounded(
           () => this.#captureErrorEvidence(),
           wallDeadlineAt,
         );
-        if (error) {
-          return this.#errorTransition(
-            error,
-            transition,
-            lastMarker,
-            wallDeadlineAt,
-          );
-        }
-
         const beforeCapabilities = await this.#bounded(
           async () => adaptCapabilities(page, await this.#extractor.extract(page)),
           wallDeadlineAt,
@@ -541,6 +558,14 @@ export class TomaDeHuellasAdapter {
           beforeCapabilities,
         );
         const beforeState = recognizedBeforeState;
+        if (error) {
+          return this.#errorTransition(
+            enrichErrorEvidence(error, beforeCapabilities),
+            transition,
+            lastMarker,
+            wallDeadlineAt,
+          );
+        }
         await this.#observePageChange({
           phase: "BEFORE",
           transition,
@@ -561,6 +586,7 @@ export class TomaDeHuellasAdapter {
           transition,
           lastMarker,
           wallDeadlineAt,
+          beforeCapabilities,
         );
         if (beforeError !== null) return beforeError;
         const runUntilStop = this.#runUntilStop(
@@ -842,7 +868,7 @@ export class TomaDeHuellasAdapter {
         );
         if (capturedAfterAction !== null) {
           return this.#errorTransition(
-            capturedAfterAction,
+            enrichErrorEvidence(capturedAfterAction, after.capabilities),
             transition + 1,
             action.marker,
             wallDeadlineAt,
@@ -853,6 +879,7 @@ export class TomaDeHuellasAdapter {
           transition + 1,
           action.marker,
           wallDeadlineAt,
+          after.capabilities,
         );
         if (afterError !== null) return afterError;
         const postconditionVerified = await this.#bounded(
@@ -980,10 +1007,7 @@ export class TomaDeHuellasAdapter {
       !requiresPreTerminalShadowBanEvidence(state)
     ) return null;
     const shadowBanDetection = await this.#bounded(
-      () => readShadowBanDetection(page.url(), [
-        () => page.locator("body").innerText({ timeout: 1_000 }),
-        () => page.evaluate(() => document.body?.innerText ?? ""),
-      ]),
+      () => readShadowBanDetection(page),
       wallDeadlineAt,
     );
     return shadowBanDetection === null
@@ -1008,10 +1032,7 @@ export class TomaDeHuellasAdapter {
     wallDeadlineAt: number,
   ): Promise<AdapterRunResult | null> {
     const shadowBanDetection = await this.#bounded(
-      () => readShadowBanDetection(page.url(), [
-        () => page.locator("body").innerText({ timeout: 1_000 }),
-        () => page.evaluate(() => document.body?.innerText ?? ""),
-      ]),
+      () => readShadowBanDetection(page),
       wallDeadlineAt,
     );
     if (shadowBanDetection !== null) {
@@ -1134,10 +1155,22 @@ export class TomaDeHuellasAdapter {
     transitions: number,
     lastMarker: string | null,
     wallDeadlineAt: number,
+    capabilities?: PageCapabilities,
   ): Promise<AdapterRunResult | null> {
     if (state === PageState.BLOCKED) {
       return this.#errorTransition(
-        { httpStatus: 403 },
+        {
+          httpStatus: 403,
+          httpStatusSource: "ADAPTER_STATE_CLASSIFICATION",
+          ...(capabilities === undefined
+            ? {}
+            : {
+                semanticText: capabilities.semanticText,
+                ...(hasStableBlockedTemplate(capabilities)
+                  ? { blockedPageTemplate: "REQUEST_REJECTED" as const }
+                  : {}),
+              }),
+        },
         transitions,
         lastMarker,
         wallDeadlineAt,

@@ -29,6 +29,22 @@ test("lite build includes the debug mode command", async () => {
   ).resolves.toBeUndefined();
 });
 
+test("lite build keeps every command but omits modules unused by its entry points", async () => {
+  for (const command of [
+    "cita", "configure-debug-mode", "configure-network-mode",
+    "execute-cancellation", "inspect-live-status", "run-live-batch",
+  ]) {
+    await expect(access(join(buildRoot, "scripts", `${command}.js`)))
+      .resolves.toBeUndefined();
+  }
+  await expect(access(join(buildRoot, "src", "interaction", "verification-text-recognizer.js")))
+    .resolves.toBeUndefined();
+  await expect(access(join(buildRoot, "src", "scout", "province-scout.js")))
+    .rejects.toMatchObject({ code: "ENOENT" });
+  await expect(access(join(buildRoot, "src", "privacy", "sensitive-scanner.js")))
+    .rejects.toMatchObject({ code: "ENOENT" });
+});
+
 test("lite release package exposes all debug mode commands", async () => {
   const packageScript = await readFile(
     join(repositoryRoot, "scripts", "package-lite.mjs"),

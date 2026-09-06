@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -19,6 +19,8 @@ import {
   recordTimelineResult,
   runTimelineEnabled,
   runApplicantAttempt,
+  isExplicitProxyRejectionEvidence,
+  isNoSlotsResult,
   shouldRetainBrowserForManualIntervention,
   startRunTimelineMonitorBestEffort,
   type ApplicantAttemptExecution,
@@ -30,9 +32,12 @@ import {
 } from "../src/domain/index.js";
 import type { LiveNetworkRoute } from "../src/network/index.js";
 import type { AuthoritativeBaselineOutcome } from "../src/browser/index.js";
+import { LiveNavigationError } from "../src/browser/live-appointment-navigation.js";
 import type { LocalApplicant } from "../src/security/local-applicant-source.js";
 import { LatestLiveBrowserRetention } from "../src/app/live-browser-retention.js";
 import { VerificationStorage } from "../src/interaction/verification-storage.js";
+import { LIVE_HAR_UNAVAILABLE_REASON } from "../src/observability/live-har-capture.js";
+import { AdsPowerProfileCapacityError } from "../src/browser/persistence/persistent-profile-registry.js";
 
 describe("Barcelona SMS contact identity", () => {
   it("uses the preallocated provider number for the CONTACT form so later code polling targets that number", async () => {
@@ -62,6 +67,20 @@ const route: LiveNetworkRoute = {
   kind: "DIRECT",
   fingerprint: () => "DIRECT",
   environment: (base) => ({ ...base, CITA_FORCE_DIRECT: "1" }),
+};
+
+const proxyRoute: LiveNetworkRoute = {
+  id: "PROXY_1",
+  kind: "PROXY",
+  proxy: {
+    protocol: "http",
+    host: "proxy.example.test",
+    port: 30123,
+    username: "user",
+    password: "password",
+  },
+  fingerprint: () => "PROXY_1",
+  environment: (base) => ({ ...base }),
 };
 
 describe("runTimelineEnabled", () => {
@@ -187,6 +206,32 @@ describe("runTimelineEnabled", () => {
     await retention.close();
     expect(close).toHaveBeenCalledTimes(2);
   });
+
+  it("fails closed when pending-owner registration also fails", async () => {
+    const primary = new Error("BROWSER_RETAIN_FAILED");
+    const registration = new Error("RETENTION_REGISTRY_UNAVAILABLE");
+    const owner = { close: vi.fn(async () => undefined) };
+    const retention = {
+      retain: vi.fn(async () => { throw primary; }),
+      adoptPending: vi.fn(async () => { throw registration; }),
+    };
+
+    await expect(finalizeLiveApplicantRuntime({
+      runtime: owner as never,
+      session: null,
+      keepOpen: true,
+      retention: retention as never,
+      workerId: 3,
+      adsPowerProfileId: "profile-3",
+    })).rejects.toMatchObject({
+      message: "LIVE_BROWSER_CLEANUP_UNCERTAIN",
+      cause: primary,
+      cleanupCause: registration,
+      pendingCleanupOwner: owner,
+    });
+    expect(retention.retain).toHaveBeenCalledOnce();
+    expect(retention.adoptPending).toHaveBeenCalledOnce();
+  });
   it("falls back to normal mode when the live attempt debug config is damaged", async () => {
     const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-debug-"));
     try {
@@ -262,6 +307,393 @@ describe("runTimelineEnabled", () => {
       debugModeState: { configured: true, enabled: false },
     });
     await rm(workspaceRoot, { recursive: true, force: true });
+  });
+
+  it("records AdsPower HAR unavailability through the live attempt debug chain", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-debug-har-chain-"));
+    try {
+      const session = {
+        page: vi.fn(async () => {
+          throw new Error("page unavailable in test runtime");
+        }),
+      };
+      const openRuntime = vi.fn(async () => ({
+        session,
+        runtime: { close: vi.fn(async () => undefined) },
+      }));
+
+      await runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          debugModeState: { configured: true, enabled: true },
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      );
+
+      expect(openRuntime).toHaveBeenCalledOnce();
+      const directory = join(workspaceRoot, "reports", "debug-artifacts");
+      const files = await readdir(directory);
+      expect(files).toHaveLength(1);
+      const record = JSON.parse(await readFile(join(directory, files[0]!), "utf8"));
+      expect(record).toMatchObject({
+        event: "DEBUG_ARTIFACT_UNAVAILABLE",
+        artifact: "HAR",
+        reason: LIVE_HAR_UNAVAILABLE_REASON,
+      });
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("resets a resident runtime after a run instead of closing its AdsPower browser", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-runtime-"));
+    try {
+      const resetForReuse = vi.fn(async () => undefined);
+      const close = vi.fn(async () => undefined);
+      const discardForRejection = vi.fn(async () => undefined);
+      const openRuntime = vi.fn(async () => ({
+        session: {
+          page: vi.fn(async () => {
+            throw new LiveNavigationError("NO_SLOTS");
+          }),
+        },
+        runtime: { resetForReuse, close, discardForRejection },
+      }));
+
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          residentBrowser: true,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).resolves.toEqual({ outcome: "NO_SLOTS" });
+
+      expect(openRuntime).toHaveBeenCalledOnce();
+      expect(resetForReuse).toHaveBeenCalledOnce();
+      expect(discardForRejection).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("discards the resident AdsPower profile when navigation reports a shadow ban", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-shadow-ban-"));
+    try {
+      const discardForRejection = vi.fn(async () => undefined);
+      const close = vi.fn(async () => undefined);
+      const openRuntime = vi.fn(async () => ({
+        session: {
+          page: vi.fn(async () => {
+            throw new LiveNavigationError("SHADOW_BAN", {
+              operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
+              occurredAt: "27/08/2026 11:32:49",
+              provenance: "OFFICIAL_STRUCTURED_DOM",
+            });
+          }),
+        },
+        runtime: {
+          close,
+          discardForRejection,
+          get rejectionCleanupComplete() { return true; },
+        },
+      }));
+
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          residentBrowser: true,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).resolves.toMatchObject({ outcome: "SHADOW_BAN" });
+
+      expect(discardForRejection).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("discards the owned profile for a marker-only shadow-ban result", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-shadow-marker-only-"));
+    try {
+      const discardForRejection = vi.fn(async () => undefined);
+      const close = vi.fn(async () => undefined);
+      const openRuntime = vi.fn(async () => ({
+        session: {
+          page: vi.fn(async () => {
+            // The trusted page only exposed “Información Cod. Oper.”; no
+            // operation code/time pair was extracted.
+            throw new LiveNavigationError("SHADOW_BAN");
+          }),
+        },
+        runtime: { close, discardForRejection, rejectionCleanupComplete: true },
+      }));
+
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          residentBrowser: true,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).resolves.toEqual({ outcome: "SHADOW_BAN" });
+
+      expect(discardForRejection).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("retries transient shadow-ban profile deletion and preserves the outcome", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-shadow-ban-retry-"));
+    try {
+      let rejectionProof = false;
+      const discardForRejection = vi.fn()
+        .mockRejectedValueOnce(new Error("PROFILE_DISCARD_TRANSIENT"))
+        .mockImplementationOnce(async () => { rejectionProof = true; });
+      const close = vi.fn(async () => undefined);
+      const openRuntime = vi.fn(async () => ({
+        session: {
+          page: vi.fn(async () => {
+            throw new LiveNavigationError("SHADOW_BAN", {
+              operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
+              occurredAt: "27/08/2026 11:32:49",
+              provenance: "OFFICIAL_STRUCTURED_DOM",
+            });
+          }),
+        },
+        runtime: {
+          close,
+          discardForRejection,
+          get rejectionCleanupComplete() { return rejectionProof; },
+        },
+      }));
+
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          residentBrowser: true,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).resolves.toEqual({
+        outcome: "SHADOW_BAN",
+        cleanupFailure: "PROFILE_DISCARD_TRANSIENT",
+        shadowBanEvidence: {
+          operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
+          occurredAt: "27/08/2026 11:32:49",
+          provenance: "OFFICIAL_STRUCTURED_DOM",
+        },
+      });
+
+      expect(discardForRejection).toHaveBeenCalledTimes(2);
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the shadow-ban result when profile deletion remains uncertain", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-shadow-ban-uncertain-"));
+    try {
+      const discardFailure = new Error("PROFILE_DISCARD_UNCERTAIN");
+      const discardForRejection = vi.fn()
+        .mockRejectedValue(discardFailure);
+      const close = vi.fn(async () => undefined);
+      const openRuntime = vi.fn(async () => ({
+        session: {
+          page: vi.fn(async () => {
+            throw new LiveNavigationError("SHADOW_BAN", {
+              operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
+              occurredAt: "27/08/2026 11:32:49",
+              provenance: "OFFICIAL_STRUCTURED_DOM",
+            });
+          }),
+        },
+        runtime: { close, discardForRejection },
+      }));
+
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          residentBrowser: true,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).rejects.toMatchObject({
+        result: { outcome: RunOutcome.SHADOW_BAN },
+        routeCleanupUncertain: true,
+      });
+
+      expect(discardForRejection).toHaveBeenCalledTimes(2);
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("closes a resident runtime for a non-NO_SLOTS result", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-terminal-"));
+    try {
+      const resetForReuse = vi.fn(async () => undefined);
+      const close = vi.fn(async () => undefined);
+      const discardForRejection = vi.fn(async () => undefined);
+      const openRuntime = vi.fn(async () => ({
+        session: {
+          page: vi.fn(async () => {
+            throw new LiveNavigationError("BLOCKED");
+          }),
+        },
+        runtime: { resetForReuse, close, discardForRejection },
+      }));
+
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          residentBrowser: true,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).resolves.toEqual({ outcome: "PAGE_REJECTED" });
+
+      expect(resetForReuse).not.toHaveBeenCalled();
+      // A generic BLOCKED result has no proof that the proxy was rejected by
+      // the website. It must be closed, but never trigger profile deletion.
+      expect(discardForRejection).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("deletes a resident profile only for explicit proxy rejection evidence", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-explicit-rejection-"));
+    try {
+      const discardForRejection = vi.fn(async () => undefined);
+      const close = vi.fn(async () => undefined);
+      const openRuntime = vi.fn(async () => ({
+        session: {
+          page: vi.fn(async () => {
+            throw new LiveNavigationError("BLOCKED");
+          }),
+        },
+        runtime: { close, discardForRejection },
+      }));
+
+      // The live adapter attaches this bit only after a known website
+      // rejection marker. A synthetic generic BLOCKED error must not set it.
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        proxyRoute,
+        {
+          workspaceRoot,
+          residentBrowser: true,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).resolves.toEqual({ outcome: "PAGE_REJECTED" });
+
+      expect(discardForRejection).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+
+  it("keeps a resident reset failure fatal with the original reset cause", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-reset-failure-"));
+    try {
+      const resetFailure = new Error("PARKED_PAGE_RESET_FAILED");
+      const resetForReuse = vi.fn(async () => { throw resetFailure; });
+      const close = vi.fn(async () => undefined);
+      const openRuntime = vi.fn(async () => ({
+        session: {
+          page: vi.fn(async () => {
+            throw new LiveNavigationError("NO_SLOTS");
+          }),
+        },
+        runtime: { resetForReuse, close },
+      }));
+
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          residentBrowser: true,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).rejects.toMatchObject({
+        message: "RESIDENT_BROWSER_RESET_FAILED",
+        cause: resetFailure,
+      });
+      expect(resetForReuse).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("never treats SLOT_LOST reconciliation as a healthy NO_SLOTS reuse", () => {
+    expect(isNoSlotsResult({
+      outcome: RunOutcome.SLOT_LOST,
+      finalState: PageState.NO_SLOTS,
+      transitions: 1,
+      lastMarker: null,
+      reason: "NO_SLOTS",
+    })).toBe(false);
+    expect(isNoSlotsResult({
+      outcome: RunOutcome.NO_AVAILABILITY,
+      finalState: PageState.NO_SLOTS,
+      transitions: 1,
+      lastMarker: null,
+      reason: "NO_SLOTS",
+    })).toBe(true);
+    expect(isNoSlotsResult({
+      outcome: RunOutcome.RETRY_SCHEDULED,
+      finalState: PageState.NO_SLOTS,
+      transitions: 1,
+      lastMarker: null,
+      reason: "NO_SLOTS",
+    })).toBe(true);
+  });
+
+  it("maps SLOT_LOST to a non-reusable failure result", async () => {
+    await expect(runApplicantAttempt(
+      applicant,
+      { province: "MADRID", acceptableOffices: [] },
+      route,
+      {
+        execute: async () => ({
+          outcome: RunOutcome.SLOT_LOST,
+          finalState: PageState.NO_SLOTS,
+          transitions: 1,
+          lastMarker: null,
+          reason: "NO_SLOTS",
+        }),
+      },
+    )).resolves.toEqual({ outcome: "OTHER_FAILURE" });
   });
 
   it("does not construct a timeline monitor in normal mode", async () => {
@@ -378,7 +810,7 @@ describe("runApplicantAttempt", () => {
     expect(execution.runId).toBe("run-1");
     expect(execution.profileSettings).toEqual({
       persistentProfiles: true,
-      maxPersistentProfiles: 25,
+      maxPersistentProfiles: 15,
       onExitIpChange: "switch-profile",
     });
   });
@@ -559,6 +991,137 @@ describe("runApplicantAttempt", () => {
     });
   });
 
+  it("passes the profile-selection observer into every applicant execution", async () => {
+    const onProfileSelected = vi.fn();
+    const execute = vi.fn<ApplicantAttemptExecution>().mockResolvedValue({
+      outcome: RunOutcome.NO_AVAILABILITY,
+      finalState: PageState.NO_SLOTS,
+      transitions: 1,
+      lastMarker: null,
+    });
+
+    await runApplicantAttempt(
+      applicant,
+      { province: "MADRID", acceptableOffices: [] },
+      route,
+      { execute, onProfileSelected },
+    );
+
+    expect(execute.mock.calls[0]?.[0].onProfileSelected).toBe(onProfileSelected);
+  });
+
+  it("passes the stable worker and retention owner through to live execution", async () => {
+    const execute = vi.fn<ApplicantAttemptExecution>().mockResolvedValue({
+      outcome: RunOutcome.NO_AVAILABILITY,
+      finalState: PageState.NO_SLOTS,
+      transitions: 1,
+      lastMarker: null,
+    });
+    const retention = new LatestLiveBrowserRetention();
+
+    await runApplicantAttempt(
+      applicant,
+      { province: "MADRID", acceptableOffices: [] },
+      route,
+      { execute, workerId: 3, retention },
+    );
+
+    expect(execute.mock.calls[0]?.[0]).toMatchObject({ workerId: 3, retention });
+  });
+
+  it("passes a resident worker browser runtime through for applicant rotation", async () => {
+    const execute = vi.fn<ApplicantAttemptExecution>().mockResolvedValue({
+      outcome: RunOutcome.NO_AVAILABILITY,
+      finalState: PageState.NO_SLOTS,
+      transitions: 1,
+      lastMarker: null,
+    });
+    const residentRuntime = {
+      openRun: vi.fn(),
+      resetForReuse: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+
+    await runApplicantAttempt(
+      applicant,
+      { province: "MADRID", acceptableOffices: [] },
+      route,
+      { execute, residentRuntime: residentRuntime as never, residentBrowser: true },
+    );
+
+    expect(execute.mock.calls[0]?.[0]).toMatchObject({
+      residentRuntime,
+      residentBrowser: true,
+    });
+  });
+
+  it("does not downgrade AdsPower capacity exhaustion into a retryable attempt failure", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-capacity-"));
+    try {
+      const openRuntime = vi.fn(async () => {
+        throw new AdsPowerProfileCapacityError();
+      });
+
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        { workspaceRoot, openLiveBrowserRuntime: openRuntime as never },
+      )).rejects.toBeInstanceOf(AdsPowerProfileCapacityError);
+      expect(openRuntime).toHaveBeenCalledOnce();
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reserves the selected AdsPower profile when CDP startup fails after pending registration", async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-pending-profile-"));
+    const retention = new LatestLiveBrowserRetention();
+    const pendingOwner = { close: vi.fn(async () => undefined) };
+    const openRuntime = vi.fn(async (
+      input: { readonly onProfileSelected?: (selection: unknown) => void | Promise<void> },
+      dependencies: {
+        readonly registerPendingCleanup?: (owner: typeof pendingOwner) => Promise<void>;
+      },
+    ) => {
+      await input.onProfileSelected?.({
+        route: "DIRECT",
+        proxyPort: null,
+        exitIp: "203.0.113.10",
+        exitIpHash: "hash-10",
+        logicalProfileId: "logical-10",
+        adsPowerProfileId: "remote-profile-10",
+        profileId: "logical-10",
+        profileAction: "REUSED",
+      });
+      await dependencies.registerPendingCleanup?.(pendingOwner);
+      throw new Error("ADSPOWER_CDP_ATTACH_FAILED");
+    });
+
+    try {
+      await expect(runApplicantAttempt(
+        applicant,
+        { province: "MADRID", acceptableOffices: [] },
+        route,
+        {
+          workspaceRoot,
+          workerId: 1,
+          retention,
+          openLiveBrowserRuntime: openRuntime as never,
+        },
+      )).resolves.toMatchObject({ outcome: "OTHER_FAILURE" });
+
+      expect(retention.pendingCount).toBe(1);
+      await expect(retention.retain({
+        workerId: 2,
+        adsPowerProfileId: "remote-profile-10",
+        owner: { close: vi.fn(async () => undefined) },
+      })).rejects.toThrow("ADSPOWER_PROFILE_RETENTION_CONFLICT");
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
   it("reports a busy persistent slot explicitly without classifying the proxy as failed", async () => {
     await expect(runApplicantAttempt(
       applicant,
@@ -608,6 +1171,31 @@ describe("runApplicantAttempt", () => {
         idealDate: false,
       },
     });
+  });
+});
+
+describe("destructive rejection evidence", () => {
+  it("rejects adapter/test-supplied status and provenance fields without module proof", () => {
+    const base = {
+      httpStatus: 403,
+      semanticText: ["request rejected"],
+      blockedPageTemplate: "REQUEST_REJECTED" as const,
+    };
+    const { blockedPageTemplate: _template, ...withoutTemplate } = base;
+
+    expect(isExplicitProxyRejectionEvidence({
+      ...base,
+      httpStatusSource: "ADAPTER_STATE_CLASSIFICATION",
+    })).toBe(false);
+    expect(isExplicitProxyRejectionEvidence({
+      ...withoutTemplate,
+      httpStatusSource: "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE",
+      // no stable blocked-page template
+    })).toBe(false);
+    expect(isExplicitProxyRejectionEvidence({
+      ...base,
+      httpStatusSource: "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE",
+    })).toBe(false);
   });
 });
 
@@ -686,6 +1274,54 @@ describe("InMemoryFinalSubmitDispatcher", () => {
       perform,
     })).rejects.toMatchObject({ code: "DUPLICATE_DISPATCH" });
     expect(perform).toHaveBeenCalledTimes(1);
+  });
+
+  it("atomically fences concurrent dispatch calls while the durable latch is pending", async () => {
+    let releaseLatch!: () => void;
+    const latch = new Promise<void>((resolve) => { releaseLatch = resolve; });
+    const dispatcher = new InMemoryFinalSubmitDispatcher(
+      { caseId: "case-concurrent", runId: "run-concurrent" },
+      undefined,
+      async () => latch,
+    );
+    await prepareDispatcher(dispatcher);
+    const perform = vi.fn(async () => "submitted");
+    const command = {
+      bookingCaseId: "case-concurrent",
+      operation: AppointmentIntent.CREATE_NEW,
+      perform,
+    } as const;
+
+    const first = dispatcher.dispatch(command);
+    const second = dispatcher.dispatch(command);
+    await expect(second).rejects.toMatchObject({ code: "DUPLICATE_DISPATCH" });
+    releaseLatch();
+    await expect(first).resolves.toBe("submitted");
+    expect(perform).toHaveBeenCalledOnce();
+  });
+
+  it("does not submit when abort races with the durable latch", async () => {
+    const abort = new AbortController();
+    let releaseLatch!: () => void;
+    const latch = new Promise<void>((resolve) => { releaseLatch = resolve; });
+    const dispatcher = new InMemoryFinalSubmitDispatcher(
+      { caseId: "case-abort-race", runId: "run-abort-race" },
+      abort.signal,
+      async () => latch,
+    );
+    await prepareDispatcher(dispatcher);
+    const perform = vi.fn(async () => "submitted");
+    const pending = dispatcher.dispatch({
+      bookingCaseId: "case-abort-race",
+      operation: AppointmentIntent.CREATE_NEW,
+      perform,
+    });
+
+    abort.abort();
+    releaseLatch();
+    await expect(pending).rejects.toMatchObject({ code: "PERMIT_NOT_PREPARED" });
+    expect(perform).not.toHaveBeenCalled();
+    expect(dispatcher.claimed).toBe(false);
   });
 
   it("does not begin final submit after the attempt is aborted", async () => {

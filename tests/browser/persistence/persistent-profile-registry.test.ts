@@ -247,6 +247,61 @@ describe("remote AdsPower profile registry", () => {
     await second.release();
   });
 
+  it("reuses one profile for the same proxy even when its observed exit IP changes", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const proxy = "socks5://proxy-user:proxy-pass@proxy.example:1080";
+    const first = await acquire(profileRoot, client, {
+      proxy,
+      exitAddress: "8.8.8.8",
+    });
+    await first.release();
+
+    const second = await acquire(profileRoot, client, {
+      proxy,
+      exitAddress: "1.1.1.1",
+    });
+
+    expect(second.profileAction).toBe("REUSED");
+    expect(second.adsPowerProfileId).toBe(first.adsPowerProfileId);
+    expect(client.createCalls).toHaveLength(1);
+    await second.release();
+  });
+
+  it("keeps different proxy identities on different profiles even with the same exit IP", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const first = await acquire(profileRoot, client, {
+      proxy: "socks5://proxy-a:pass-a@proxy.example:1080",
+      exitAddress: "8.8.8.8",
+    });
+    await first.release();
+
+    const second = await acquire(profileRoot, client, {
+      proxy: "socks5://proxy-b:pass-b@proxy.example:1080",
+      exitAddress: "8.8.8.8",
+    });
+
+    expect(second.profileAction).toBe("CREATED");
+    expect(second.adsPowerProfileId).not.toBe(first.adsPowerProfileId);
+    expect(client.createCalls).toHaveLength(2);
+    await second.release();
+  });
+
+  it("keeps direct routes on one profile when their observed exit IP changes", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const first = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
+    await first.release();
+
+    const second = await acquire(profileRoot, client, { exitAddress: "1.1.1.1" });
+
+    expect(second.profileAction).toBe("REUSED");
+    expect(second.adsPowerProfileId).toBe(first.adsPowerProfileId);
+    expect(client.createCalls).toHaveLength(1);
+    await second.release();
+  });
+
   it("forwards selected desktop systems only when creating a new remote profile", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();
@@ -365,10 +420,12 @@ describe("remote AdsPower profile registry", () => {
     client.active.add("active");
     client.profiles.set("leased", makeProfile("leased", "manual", undefined, 1, 3));
     const occupied = await acquire(profileRoot, client, {
+      proxy: "socks5://occupied:secret@occupied.example:1080",
       exitAddress: "8.8.4.4",
       maxProfiles: 4,
     });
     await expect(acquire(profileRoot, client, {
+      proxy: "socks5://requested:secret@requested.example:1080",
       exitAddress: "1.1.1.1",
       maxProfiles: 3,
     })).rejects.toBeInstanceOf(AdsPowerProfileCapacityError);
@@ -399,6 +456,7 @@ describe("remote AdsPower profile registry", () => {
     client.deleteError = retryableError("delete");
 
     await expect(acquire(profileRoot, client, {
+      proxy: "socks5://replacement:secret@replacement.example:1080",
       exitAddress: "1.1.1.1",
       maxProfiles: 1,
     })).rejects.toBeInstanceOf(AdsPowerProfileCapacityError);
@@ -478,10 +536,12 @@ describe("remote AdsPower profile registry", () => {
     };
 
     await expect(acquire(profileRoot, client, {
+      proxy: "socks5://replacement:secret@replacement.example:1080",
       exitAddress: "1.1.1.1",
       maxProfiles: 1,
     })).rejects.toBeInstanceOf(AdsPowerProfileCapacityError);
     const replacement = await acquire(profileRoot, client, {
+      proxy: "socks5://replacement:secret@replacement.example:1080",
       exitAddress: "1.1.1.1",
       maxProfiles: 1,
     });
@@ -526,9 +586,18 @@ describe("remote AdsPower profile registry", () => {
     };
 
     const [first, second, third] = await Promise.all([
-      acquire(profileRoot, client, { exitAddress: "8.8.8.8" }),
-      acquire(profileRoot, client, { exitAddress: "1.1.1.1" }),
-      acquire(profileRoot, client, { exitAddress: "9.9.9.9" }),
+      acquire(profileRoot, client, {
+        proxy: "socks5://worker-a:secret@worker-a.example:1080",
+        exitAddress: "8.8.8.8",
+      }),
+      acquire(profileRoot, client, {
+        proxy: "socks5://worker-b:secret@worker-b.example:1080",
+        exitAddress: "1.1.1.1",
+      }),
+      acquire(profileRoot, client, {
+        proxy: "socks5://worker-c:secret@worker-c.example:1080",
+        exitAddress: "9.9.9.9",
+      }),
     ]);
     expect(first.adsPowerProfileId).not.toBe(second.adsPowerProfileId);
     expect(first.adsPowerProfileId).not.toBe(third.adsPowerProfileId);
@@ -632,6 +701,7 @@ describe("remote AdsPower profile registry", () => {
     }
 
     const lease = await acquire(profileRoot, client, {
+      proxy: "socks5://requested:secret@requested.example:1080",
       exitAddress: `1.1.1.${maxProfiles}`,
       maxProfiles,
     });
@@ -642,7 +712,7 @@ describe("remote AdsPower profile registry", () => {
     await lease.release();
   });
 
-  it("updates a reused profile with the raw proxy and never writes credentials", async () => {
+  it("creates a distinct profile when proxy identity changes and never writes credentials", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();
     const first = await acquire(profileRoot, client, {
@@ -653,30 +723,13 @@ describe("remote AdsPower profile registry", () => {
     const second = await acquire(profileRoot, client, {
       proxy: "socks5://user:new-secret@example.test:1081",
     });
-    expect(client.updateCalls.at(-1)).toMatchObject({ id: first.adsPowerProfileId });
+    expect(second.profileAction).toBe("CREATED");
+    expect(second.adsPowerProfileId).not.toBe(first.adsPowerProfileId);
+    expect(client.updateCalls).toHaveLength(0);
     const persisted = await readFile(join(profileRoot, "registry.v2.json"), "utf8");
     expect(persisted).not.toContain("secret");
     expect(persisted).not.toContain("new-secret");
     await second.release();
-  });
-
-  it("requires a fresh catalog proof after a successful proxy update", async () => {
-    const profileRoot = await root();
-    const client = new FakeAdsPower();
-    const first = await acquire(profileRoot, client, {
-      proxy: "socks5://user:old@example.test:1080",
-    });
-    await first.release();
-    client.updateProfile = async (profileId: string, proxy?: AdsPowerProxyInput) => {
-      client.calls.push("update");
-      client.updateCalls.push({ id: profileId, proxy });
-      // AdsPower acknowledged the request, but the catalog still has the old
-      // proxy. The registry must not declare this mapping ready.
-    };
-
-    await expect(acquire(profileRoot, client, {
-      proxy: "socks5://user:new@example.test:1081",
-    })).rejects.toThrow("PERSISTENT_PROFILE_STATE_UNKNOWN");
   });
 
   it("starts and stops through the lease and refuses release while active", async () => {
@@ -785,70 +838,6 @@ describe("remote AdsPower profile registry", () => {
     expect(persisted).toContain("not-in-catalog");
   });
 
-  it("adopts an ambiguous update only after the catalog has the requested proxy", async () => {
-    const profileRoot = await root();
-    const client = new FakeAdsPower();
-    const first = await acquire(profileRoot, client, {
-      proxy: "socks5://user:old@example.test:1080",
-    });
-    await first.release();
-    client.updateProfile = async (profileId: string, proxy?: AdsPowerProxyInput) => {
-      client.updateCalls.push({ id: profileId, proxy });
-      const old = client.profiles.get(profileId);
-      if (old) client.profiles.set(profileId, makeProfile(
-        profileId,
-        old.remark,
-        proxy,
-        old.createdTime,
-        old.lastOpenTime,
-      ));
-      throw retryableError("update");
-    };
-    const second = await acquire(profileRoot, client, {
-      proxy: "socks5://user:new@example.test:1081",
-    });
-    expect(second.profileAction).toBe("REUSED");
-    expect(second.adsPowerProfileId).toBe(first.adsPowerProfileId);
-    await second.release();
-  });
-
-  it("retains ownership after an ambiguous update that does not match the catalog", async () => {
-    const profileRoot = await root();
-    const client = new FakeAdsPower();
-    const first = await acquire(profileRoot, client, {
-      proxy: "socks5://user:old@example.test:1080",
-    });
-    await first.release();
-    client.updateError = retryableError("update");
-    await expect(acquire(profileRoot, client, {
-      proxy: "socks5://user:new@example.test:1081",
-    })).rejects.toThrow("ADSPOWER_API_TIMEOUT");
-    await expect(acquire(profileRoot, client, {
-      proxy: "socks5://user:new@example.test:1081",
-    })).rejects.toThrow("PERSISTENT_PROFILE_STATE_UNKNOWN");
-    expect(client.createCalls).toHaveLength(1);
-  });
-
-  it("restores a reused mapping after a definitive update rejection", async () => {
-    const profileRoot = await root();
-    const client = new FakeAdsPower();
-    const first = await acquire(profileRoot, client, {
-      proxy: "socks5://user:old@example.test:1080",
-    });
-    await first.release();
-    client.updateError = definitiveError("update");
-
-    await expect(acquire(profileRoot, client, {
-      proxy: "socks5://user:new@example.test:1081",
-    })).rejects.toThrow("ADSPOWER_API_REMOTE_ERROR");
-    client.updateError = undefined;
-    const recovered = await acquire(profileRoot, client, {
-      proxy: "socks5://user:new@example.test:1081",
-    });
-    expect(recovered.profileAction).toBe("REUSED");
-    await recovered.release();
-  });
-
   it("restores ready state after a definitive start rejection", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();
@@ -885,11 +874,13 @@ describe("remote AdsPower profile registry", () => {
     client.deleteError = definitiveError("delete");
 
     await expect(acquire(profileRoot, client, {
+      proxy: "socks5://replacement:secret@replacement.example:1080",
       exitAddress: "1.1.1.1",
       maxProfiles: 1,
     })).rejects.toBeInstanceOf(AdsPowerProfileCapacityError);
     client.deleteError = undefined;
     const replacement = await acquire(profileRoot, client, {
+      proxy: "socks5://replacement:secret@replacement.example:1080",
       exitAddress: "1.1.1.1",
       maxProfiles: 1,
     });
@@ -972,6 +963,7 @@ describe("remote AdsPower profile registry", () => {
     const client = new FakeAdsPower();
     const first = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
     await first.start();
+    const originalLogicalProfileId = first.logicalProfileId;
 
     const result = await first.rekeyToExitAddress?.("1.1.1.1");
 
@@ -980,10 +972,7 @@ describe("remote AdsPower profile registry", () => {
       logicalProfileId: expect.stringMatching(/^profile-/),
       exitIpHash: expect.stringMatching(/^sha256:/),
     });
-    expect(first.logicalProfileId).not.toBe(createPersistentProfileKey(
-      { exitAddress: "8.8.8.8" },
-      SECRET,
-    ).logicalProfileId);
+    expect(first.logicalProfileId).toBe(originalLogicalProfileId);
     await first.stop();
     await first.release();
 
@@ -993,51 +982,47 @@ describe("remote AdsPower profile registry", () => {
     await reused.release();
   });
 
-  it("reports a rekey conflict without changing either existing mapping", async () => {
+  it("does not create an exit-based mapping when a direct route changes exit", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();
     const first = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
     await first.release();
     const second = await acquire(profileRoot, client, { exitAddress: "1.1.1.1" });
+    expect(second.profileAction).toBe("REUSED");
+    expect(second.logicalProfileId).toBe(first.logicalProfileId);
+    expect(second.adsPowerProfileId).toBe(first.adsPowerProfileId);
+    expect(client.createCalls).toHaveLength(1);
     await second.release();
-
-    const candidate = await acquire(profileRoot, client, { exitAddress: "9.9.9.9" });
-    await candidate.start();
-    const result = await candidate.rekeyToExitAddress?.("1.1.1.1");
-
-    expect(result).toMatchObject({ kind: "CONFLICT" });
-    expect(candidate.logicalProfileId).not.toBe(first.logicalProfileId);
-    expect(candidate.adsPowerProfileId).not.toBe(first.adsPowerProfileId);
-    await candidate.stop();
-    await candidate.release();
   });
 
-  it("allows only one concurrent created candidate to claim a browser exit identity", async () => {
+  it("keeps different proxy profiles separate even when they share an exit", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();
-    const first = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
-    const second = await acquire(profileRoot, client, { exitAddress: "9.9.9.9" });
-    await Promise.all([first.start(), second.start()]);
+    const first = await acquire(profileRoot, client, {
+      proxy: "socks5://worker-a:secret@worker-a.example:1080",
+      exitAddress: "8.8.8.8",
+    });
+    const second = await acquire(profileRoot, client, {
+      proxy: "socks5://worker-b:secret@worker-b.example:1080",
+      exitAddress: "8.8.8.8",
+    });
 
-    const results = await Promise.all([
-      first.rekeyToExitAddress?.("1.1.1.1"),
-      second.rekeyToExitAddress?.("1.1.1.1"),
-    ]);
-    expect(results.filter((result) => result?.kind === "REKEYED")).toHaveLength(1);
-    expect(results.filter((result) => result?.kind === "CONFLICT")).toHaveLength(1);
+    expect(second.profileAction).toBe("CREATED");
+    expect(second.logicalProfileId).not.toBe(first.logicalProfileId);
+    expect(second.adsPowerProfileId).not.toBe(first.adsPowerProfileId);
 
     const secret = await readFile(join(profileRoot, "installation.secret"));
     const registry = sanitizeRegistry(
       JSON.parse(await readFile(join(profileRoot, "registry.v2.json"), "utf8")) as unknown,
       secret,
     );
-    const browserKey = createPersistentProfileKey({ exitAddress: "1.1.1.1" }, secret);
+    const browserKey = createPersistentProfileKey({ exitAddress: "8.8.8.8" }, secret);
     expect(registry.profiles.filter((record) => record.exitIpHash === browserKey.exitIpHash))
-      .toHaveLength(1);
+      .toHaveLength(2);
 
     await Promise.all([
-      first.stop().then(() => first.release()),
-      second.stop().then(() => second.release()),
+      first.release(),
+      second.release(),
     ]);
   });
 
@@ -1053,6 +1038,44 @@ describe("remote AdsPower profile registry", () => {
     const replacement = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
     expect(replacement.adsPowerProfileId).not.toBe(remoteId);
     await replacement.release();
+  });
+
+  it("deletes a reused route profile after a definitive proxy rejection", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const proxy = "socks5://reject-user:reject-pass@reject.example:1080";
+    const first = await acquire(profileRoot, client, { proxy });
+    const remoteId = first.adsPowerProfileId;
+    await first.release();
+
+    const reused = await acquire(profileRoot, client, { proxy });
+    expect(reused.profileAction).toBe("REUSED");
+    await reused.discardForRejection?.();
+
+    expect(client.deleteCalls).toContain(remoteId);
+    expect(client.profiles.has(remoteId)).toBe(false);
+    const replacement = await acquire(profileRoot, client, { proxy });
+    expect(replacement.profileAction).toBe("CREATED");
+    expect(replacement.adsPowerProfileId).not.toBe(remoteId);
+    await replacement.release();
+  });
+
+  it("retries a rejected-profile delete through the destructive lease path", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const proxy = "socks5://retry-user:retry-pass@retry.example:1080";
+    const first = await acquire(profileRoot, client, { proxy });
+    await first.release();
+
+    const reused = await acquire(profileRoot, client, { proxy });
+    const remoteId = reused.adsPowerProfileId;
+    client.deleteError = retryableError("delete");
+    await expect(reused.discardForRejection?.()).rejects.toThrow("ADSPOWER_API_TIMEOUT");
+
+    client.deleteError = undefined;
+    await expect(reused.discardForRejection?.()).resolves.toBeUndefined();
+    expect(client.deleteCalls).toEqual([remoteId, remoteId]);
+    expect(client.profiles.has(remoteId)).toBe(false);
   });
 
   it("retains an uncertain created deletion for reconciliation and retry", async () => {
@@ -1128,12 +1151,13 @@ describe("remote AdsPower profile registry", () => {
     const created = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });
     await created.release();
     const secret = await readFile(join(profileRoot, "installation.secret"));
-    const key = createPersistentProfileKey({ exitAddress: "8.8.8.8" }, secret);
     const current = sanitizeRegistry(
       JSON.parse(await readFile(join(profileRoot, "registry.v2.json"), "utf8")) as unknown,
       secret,
     );
-    const record = current.profiles.find((item) => item.logicalProfileId === key.logicalProfileId)!;
+    const record = current.profiles.find((item) =>
+      item.adsPowerProfileId === created.adsPowerProfileId)!;
+    const logicalProfileId = record.logicalProfileId;
     record.state = "active";
     await unlink(join(profileRoot, "registry.v2.json"));
     await writeFile(
@@ -1153,7 +1177,7 @@ describe("remote AdsPower profile registry", () => {
       JSON.parse(await readFile(join(profileRoot, "registry.v2.json"), "utf8")) as unknown,
       secret,
     );
-    expect(repaired.profiles.find((item) => item.logicalProfileId === key.logicalProfileId)?.state)
+    expect(repaired.profiles.find((item) => item.logicalProfileId === logicalProfileId)?.state)
       .toBe("ready");
 
     const reused = await acquire(profileRoot, client, { exitAddress: "8.8.8.8" });

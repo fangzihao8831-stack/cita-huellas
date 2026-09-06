@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import "./command-shutdown.js";
 
 import type { ExistingCommand } from "./chinese-entry.js";
 
@@ -46,6 +48,8 @@ export function resolveExistingCommandInvocation(
     return {
       executable,
       arguments: [
+        "--import",
+        pathToFileURL(join(options.runtimeDirectory, "../src/cli/command-shutdown.js")).href,
         join(options.runtimeDirectory, compiled.script),
         ...compiled.arguments,
         ...commandArguments,
@@ -53,44 +57,16 @@ export function resolveExistingCommandInvocation(
     };
   }
 
-  const directBatch = command === "start";
-  if (options.platform === "win32") {
-    return {
-      executable: options.comSpec ?? "cmd.exe",
-      arguments: directBatch
-        ? [
-            "/d",
-            "/s",
-            "/c",
-            join("node_modules", ".bin", "tsx.cmd"),
-            join("scripts", "run-live-batch.ts"),
-          ]
-        : [
-            "/d",
-            "/s",
-            "/c",
-            "npm",
-            "run",
-            command,
-            ...(commandArguments.length === 0
-              ? []
-              : ["--", ...commandArguments]),
-          ],
-    };
-  }
+  const compiled = compiledCommand(command);
   return {
-    executable: directBatch
-      ? join(options.cwd, "node_modules", ".bin", "tsx")
-      : "npm",
-    arguments: directBatch
-      ? [join("scripts", "run-live-batch.ts")]
-      : [
-          "run",
-          command,
-          ...(commandArguments.length === 0
-            ? []
-            : ["--", ...commandArguments]),
-        ],
+    executable: options.nodeExecutable ?? process.execPath,
+    arguments: [
+      "--import", "tsx",
+      "--import", pathToFileURL(join(options.cwd, "src/cli/command-shutdown.ts")).href,
+      join(options.cwd, "scripts", compiled.script.replace(/\.js$/, ".ts")),
+      ...compiled.arguments,
+      ...commandArguments,
+    ],
   };
 }
 

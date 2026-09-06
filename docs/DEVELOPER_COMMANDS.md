@@ -76,7 +76,7 @@ DIRECT -> PROXY_1 -> PROXY_2 -> ... -> DIRECT
 - `COOLDOWN`：限流、拒绝或目标超时后的暂时冷却；
 - `DISABLED`：本次进程中已判定无响应的代理。
 
-没有可用路线时，批次等待 `cycleDelaySeconds` 后重新检查。路线占用和冷却只在当前进程内保存；程序重启后重新开始。
+没有可用路线时，批次等待 `cycleDelaySeconds` 后重新检查。程序重启后重置冷却和代理禁用状态；尚未确认关闭的浏览器占用仍需先核实，不能直接复用。
 
 `proxies.local.txt` 按行读取，每一行都必须写协议：`http://`、`https://` 或 `socks5://`。原始代理的协议、主机、端口和认证信息直接交给 AdsPower。Node bridge 只负责出口 IP 预检查，bridge 的临时地址不会交给 AdsPower。`DIRECT` 也在 AdsPower 内运行，使用 `no_proxy`。
 
@@ -86,11 +86,13 @@ AdsPower 的 Local API 地址从 `%APPDATA%/adspower_global/cwd_global/source/lo
 
 生产运行只有一个浏览器来源：AdsPower。程序不会启动本地浏览器，也不会创建 `userDataDir`。Playwright 只通过 `chromium.connectOverCDP()` 连接 AdsPower 返回的调试地址，然后使用 AdsPower 已经创建的默认持久 Context。Cookie、LocalStorage、IndexedDB、Cache 和指纹设置都属于 AdsPower Profile。
 
-Profile 只按 Cloudflare `/cdn-cgi/trace` 验证出的真实出口 IP 匹配，不按申请人、代理端口或路线匹配。一个 worker 租用一个 Profile；同一 Profile 不能被两个 worker 同时打开。
+Profile 按稳定的代理指纹匹配，直连使用 `DIRECT`；真实出口 IP 由 Cloudflare `/cdn-cgi/trace` 验证并保留用于校验和诊断。同一代理的出口 IP 变化不会因此新建 Profile，申请人也不参与 Profile 身份匹配。一个 worker 租用一个 Profile；同一 Profile 不能被两个 worker 同时打开。
 
 最多保留 `settings.local.json` 中 `maxProfiles` 指定的 AdsPower Profile；这台机器配置为 15，其他账号可以填写自己的额度。Local API 不提供套餐上限，`total_count` 只能表示当前数量。所有手动创建的 Profile 也计数。需要空间时，只能按 LRU 删除同时满足以下条件的 Profile：未保护、未被租用、当前不活跃。`protectedIds` 中的 ID 永远不会被停止或删除；当前保护名单直接维护在 `settings.local.json`。达到配置上限且没有 Profile 可以删除时，批次整体停止，先清理本批次已拥有的资源。
 
-正常结束只停止浏览器并释放租约，Profile 数据保留，下一次仍可按出口 IP 复用。
+正常结束只停止浏览器并释放租约，Profile 数据保留，下一次仍可按稳定代理身份复用。
+
+Profile 的使用时间以 AdsPower 数据为准，本地不再维护另一份使用计数和时间。已有本地记录会在下一次写入时移除这些旧字段；身份映射、占用和未完成操作的恢复记录仍保留。
 
 ## 什么时候会再次尝试申请人
 
@@ -107,10 +109,11 @@ Profile 只按 Cloudflare `/cdn-cgi/trace` 验证出的真实出口 IP 匹配，
 只有窗口外的连续申请人会继续。PDF 处理失败时保留当前确认并优先恢复该
 locator，不能直接开始新的 `CREATE_NEW`；Discord 失败可在 PDF 已保存后单独重试。
 
-当前轻量版没有 `state.sqlite` 或其他持久数据库，也没有持久化任务/路线租约
-或 fencing token；批次队列、路线占用和冷却只在内存中。预约确认、每个 locator
-的 PDF/Discord 状态以及 Discord 待发送事件会写入 `%LOCALAPPDATA%` 下的 JSON，
-供重启恢复。批次锁位于 `%LOCALAPPDATA%\cita-huellas-assistant\live\batch-run.lock`。
+当前轻量版没有 `state.sqlite` 或其他数据库。批次队列在内存中；路线状态已写入
+本地 JSON，供重启后核实尚未确认清理的浏览器占用。上一轮冷却和代理禁用状态在安全恢复后重置。
+预约确认、每个 locator 的 PDF/Discord 状态以及 Discord 待发送事件也会写入
+`%LOCALAPPDATA%` 下的 JSON。批次锁位于
+`%LOCALAPPDATA%\cita-huellas-assistant\live\batch-run.lock`。
 
 ## 申请人和 Oficina
 

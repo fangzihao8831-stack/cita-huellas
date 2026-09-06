@@ -2,7 +2,6 @@ import type { AdsPowerProfile, AdsPowerProxyInput } from "../adspower/index.js";
 import type {
   ProfileRegistryRecord,
   RegistryData,
-  RegistryOperationKind,
 } from "./persistent-profile-registry-codec.js";
 import type {
   ProfileState,
@@ -11,7 +10,6 @@ import type {
 
 export interface ProfileRecoveryOptions {
   readonly proxy: AdsPowerProxyInput;
-  readonly now: (() => number) | undefined;
 }
 
 export interface ProfileRecoveryContext {
@@ -25,10 +23,6 @@ export interface ProfileRecoveryContext {
     profile: AdsPowerProfile,
     secret: Uint8Array,
   ) => string;
-  readonly pending: (
-    kind: RegistryOperationKind,
-    now: (() => number) | undefined,
-  ) => NonNullable<ProfileRegistryRecord["pendingOperation"]>;
   readonly readActiveState: (profileId: string) => Promise<ProfileState>;
   readonly observeProfileState: (profileId: string) => ObserveProfileState;
 }
@@ -54,33 +48,16 @@ export async function reconcileRegistry(
     const result = await reconcilePendingRecord(context, record);
     changed ||= result;
     if (record.pendingOperation === undefined &&
-      record.state === "unknown" && record.adsPowerProfileId !== null) {
-      // Unknown is a recoverable observation, not a permanent tombstone. A
-      // fresh status check can prove the profile is available again or show
-      // that another worker still owns it. If the query itself fails, retain
-      // unknown and make the next acquire try again.
+      (record.state === "unknown" || record.state === "active") &&
+      record.adsPowerProfileId !== null) {
+      // Local active/unknown values are observations, not ownership. Refresh
+      // them once from AdsPower, without changing the remote profile.
       const status = await context.readActiveState(record.adsPowerProfileId);
       const recoveredState = status === "inactive"
         ? "ready"
-        : status === "active"
-          ? "active"
-          : undefined;
-      if (recoveredState !== undefined) {
+        : status;
+      if (record.state !== recoveredState) {
         record.state = recoveredState;
-        changed = true;
-      }
-    }
-    if (record.pendingOperation === undefined &&
-      record.state === "active" && record.adsPowerProfileId !== null) {
-      // `active` is only a journaled observation. AdsPower is authoritative on
-      // the next process start; repair a stale local active flag without ever
-      // stopping, deleting, or otherwise mutating the remote profile.
-      const status = await context.readActiveState(record.adsPowerProfileId);
-      if (status === "inactive") {
-        record.state = "ready";
-        changed = true;
-      } else if (status === "unknown") {
-        record.state = "unknown";
         changed = true;
       }
     }

@@ -6,15 +6,22 @@ const PROFILE_KEY_VERSION = "cita-persistent-profile-v1";
 
 export interface PersistentProfileKeyInput {
   readonly exitAddress: string;
+  /**
+   * Stable route/proxy identity.  When supplied, this is the profile's
+   * logical identity; the observed exit address remains validation metadata.
+   * The legacy omission is retained for direct callers of this helper.
+   */
+  readonly identityKey?: string;
 }
 
 export interface PersistentProfileKey {
-  /** Stable logical identity derived only from the verified public exit IP. */
+  /** Stable logical identity derived from the route/proxy identity. */
   readonly logicalProfileId: string;
   /** Transitional alias retained for callers that have not renamed the field. */
   readonly profileId: string;
   readonly exitIpHash: string;
   readonly canonicalExitAddress: string;
+  readonly identityHash: string;
 }
 
 export function createPersistentProfileKey(
@@ -26,10 +33,18 @@ export function createPersistentProfileKey(
   }
   const canonicalExitAddress = canonicalizePublicIpAddress(input.exitAddress);
   const exitIpHash = digest(installationSecret, "exit", canonicalExitAddress);
+  // Keep the old exit-derived helper behavior for callers that have not yet
+  // supplied a route identity. The registry always supplies one (DIRECT or a
+  // keyed proxy fingerprint), so exit rotation cannot create another profile.
+  const stableIdentity = input.identityKey === undefined
+    ? canonicalExitAddress
+    : input.identityKey;
+  if (stableIdentity.trim() === "") throw new Error("INVALID_PERSISTENT_PROFILE_IDENTITY");
+  const identityHash = digest(installationSecret, "identity", stableIdentity);
   const profileDigest = digest(
     installationSecret,
     PROFILE_KEY_VERSION,
-    canonicalExitAddress,
+    stableIdentity,
   ).slice("sha256:".length);
   const logicalProfileId = `profile-${profileDigest}`;
   return Object.freeze({
@@ -37,6 +52,7 @@ export function createPersistentProfileKey(
     profileId: logicalProfileId,
     exitIpHash,
     canonicalExitAddress,
+    identityHash,
   });
 }
 

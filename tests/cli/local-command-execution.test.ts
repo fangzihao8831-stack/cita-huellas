@@ -13,22 +13,24 @@ describe("unified start command execution", () => {
       comSpec: "C:\\Windows\\System32\\cmd.exe",
     });
 
-    expect(invocation.executable).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(invocation.executable).toBe(process.execPath);
     expect(invocation.arguments.join(" ")).toContain("run-live-batch.ts");
     expect(invocation.arguments.join(" ")).not.toContain("npm run start");
   });
 
-  it("keeps non-start menu actions on their existing npm commands", () => {
+  it("runs non-start menu actions directly through Node", () => {
     expect(resolveExistingCommandInvocation(
       "network:setup",
       ["--mode=smart-auto"],
       { platform: "linux", cwd: "/workspace" },
     )).toEqual({
-      executable: "npm",
+      executable: process.execPath,
       arguments: [
-        "run",
-        "network:setup",
-        "--",
+        "--import",
+        "tsx",
+        "--import",
+        expect.stringContaining("command-shutdown.ts"),
+        expect.stringContaining("configure-network-mode.ts"),
         "--mode=smart-auto",
       ],
     });
@@ -45,6 +47,8 @@ describe("unified start command execution", () => {
     expect(resolveExistingCommandInvocation("start", [], options)).toEqual({
       executable: "C:\\Program Files\\nodejs\\node.exe",
       arguments: [
+        "--import",
+        expect.stringContaining("command-shutdown.js"),
         "C:\\release\\dist\\scripts\\run-live-batch.js",
       ],
     });
@@ -55,6 +59,8 @@ describe("unified start command execution", () => {
     )).toEqual({
       executable: "C:\\Program Files\\nodejs\\node.exe",
       arguments: [
+        "--import",
+        expect.stringContaining("command-shutdown.js"),
         "C:\\release\\dist\\scripts\\configure-network-mode.js",
         "--mode=smart-auto",
       ],
@@ -66,6 +72,8 @@ describe("unified start command execution", () => {
     )).toEqual({
       executable: "C:\\Program Files\\nodejs\\node.exe",
       arguments: [
+        "--import",
+        expect.stringContaining("command-shutdown.js"),
         "C:\\release\\dist\\scripts\\configure-debug-mode.js",
         "--off",
       ],

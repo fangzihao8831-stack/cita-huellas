@@ -2,11 +2,20 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
+import { acquireFileLease } from "../browser/persistence/persistent-profile-lease.js";
+
 interface BatchRunLockRecord {
   readonly pid: number;
   readonly token: string;
   readonly startedAt: string;
 }
+
+type LockRecordRead = BatchRunLockRecord | null | "MALFORMED";
+
+const BATCH_LOCK_CLAIM_SECRET = new TextEncoder().encode(
+  "cita-huellas-batch-lock-claim-v1",
+);
+const BATCH_LOCK_CLAIM_WAIT_MILLISECONDS = 60_000;
 
 export interface BatchRunLock {
   readonly path: string;
@@ -54,53 +63,87 @@ export async function acquireBatchRunLock(
 
   while (true) {
     try {
-      const handle = await open(destination, "wx", 0o600);
-      try {
-        await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
+      await withBatchLockClaim(destination, async () => {
+        const handle = await open(destination, "wx", 0o600);
+        try {
+          await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+      });
       break;
     } catch (error) {
       if (!hasCode(error, "EEXIST")) throw error;
       const existing = await readLockRecord(destination);
-      if (existing !== null && processAlive(existing.pid)) {
+      if (existing === "MALFORMED") {
+        throw new BatchAlreadyRunningError();
+      }
+      if (existing === null) continue;
+      if (processAlive(existing.pid)) {
         throw new BatchAlreadyRunningError();
       }
       const stale = `${destination}.stale.${randomUUID()}`;
-      try {
-        await rename(destination, stale);
-        await rm(stale, { force: true });
-      } catch (renameError) {
-        if (!hasCode(renameError, "ENOENT")) throw renameError;
-      }
+      await withBatchLockClaim(destination, async () => {
+        const current = await readLockRecord(destination);
+        if (current === "MALFORMED") {
+          throw new BatchAlreadyRunningError();
+        }
+        if (current === null || !sameLockRecord(current, existing)) return;
+        if (processAlive(current.pid)) throw new BatchAlreadyRunningError();
+        try {
+          await rename(destination, stale);
+          await rm(stale, { force: true });
+        } catch (renameError) {
+          if (!hasCode(renameError, "ENOENT")) throw renameError;
+        }
+      });
     }
   }
 
   let released = false;
+  let releasePromise: Promise<void> | undefined;
   return {
     path: destination,
-    release: async () => {
-      if (released) return;
-      released = true;
-      const current = await readLockRecord(destination);
-      if (current?.pid === record.pid && current.token === record.token) {
-        await rm(destination, { force: true });
+    release: () => {
+      if (released) return Promise.resolve();
+      releasePromise ??= releaseOwned().catch((error) => {
+        releasePromise = undefined;
+        throw error;
+      });
+      return releasePromise;
+
+      async function releaseOwned(): Promise<void> {
+        await withBatchLockClaim(destination, async () => {
+          const current = await readLockRecord(destination);
+          if (current === "MALFORMED") {
+            throw new BatchAlreadyRunningError();
+          }
+          if (sameLockRecord(current, record)) {
+            const releasedPath = `${destination}.released.${randomUUID()}`;
+            try {
+              await rename(destination, releasedPath);
+              await rm(releasedPath, { force: true });
+            } catch (renameError) {
+              if (!hasCode(renameError, "ENOENT")) throw renameError;
+            }
+          }
+        });
+        released = true;
       }
     },
   };
 }
 
-async function readLockRecord(path: string): Promise<BatchRunLockRecord | null> {
+async function readLockRecord(path: string): Promise<LockRecordRead> {
   let raw: unknown;
   try {
     raw = JSON.parse(await readFile(path, "utf8"));
   } catch (error) {
     if (hasCode(error, "ENOENT")) return null;
-    return null;
+    return "MALFORMED";
   }
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return "MALFORMED";
   const value = raw as Record<string, unknown>;
   if (
     !Number.isSafeInteger(value.pid) ||
@@ -109,12 +152,38 @@ async function readLockRecord(path: string): Promise<BatchRunLockRecord | null> 
     value.token.trim() === "" ||
     typeof value.startedAt !== "string" ||
     !Number.isFinite(Date.parse(value.startedAt))
-  ) return null;
+  ) return "MALFORMED";
   return {
     pid: value.pid as number,
     token: value.token,
     startedAt: value.startedAt,
   };
+}
+
+function sameLockRecord(
+  left: BatchRunLockRecord | null | "MALFORMED",
+  right: BatchRunLockRecord,
+): left is BatchRunLockRecord {
+  return left !== null && left !== "MALFORMED" &&
+    left.pid === right.pid &&
+    left.token === right.token &&
+    left.startedAt === right.startedAt;
+}
+
+async function withBatchLockClaim<T>(
+  destination: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const claim = await acquireFileLease(`${destination}.claim`, {
+    busyError: "BATCH_LOCK_CLAIM_BUSY",
+    endpointSecret: BATCH_LOCK_CLAIM_SECRET,
+    waitMilliseconds: BATCH_LOCK_CLAIM_WAIT_MILLISECONDS,
+  });
+  try {
+    return await task();
+  } finally {
+    await claim.release();
+  }
 }
 
 function isProcessAlive(pid: number): boolean {

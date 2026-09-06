@@ -3,7 +3,11 @@ import { createServer, type Server } from "node:net";
 import { resolve } from "node:path";
 
 export interface FileLease {
+  /** True only while this handle still owns the OS endpoint. */
+  readonly isActuallyHeld: boolean;
   readonly release: () => Promise<void>;
+  /** Reacquires the same endpoint after this handle has been released. */
+  readonly reacquire?: () => Promise<FileLease>;
 }
 
 export interface FileLeaseOptions {
@@ -47,6 +51,11 @@ export async function acquireFileLease(
   let releasing = false;
   let ownershipLost = false;
   let releasePromise: Promise<void> | undefined;
+  const reacquireOptions: FileLeaseOptions = {
+    busyError: options.busyError,
+    endpointSecret: Uint8Array.from(options.endpointSecret),
+    ...(options.waitMilliseconds === undefined ? {} : { waitMilliseconds: options.waitMilliseconds }),
+  };
   server.on("close", () => {
     if (!releasing && !released) ownershipLost = true;
   });
@@ -54,16 +63,42 @@ export async function acquireFileLease(
     ownershipLost = true;
   });
 
-  return Object.freeze({
+  const lease: FileLease = Object.freeze({
+    get isActuallyHeld(): boolean {
+      return !released && !ownershipLost && server.listening;
+    },
     release: (): Promise<void> => {
-      releasePromise ??= performRelease();
+      // A close can fail transiently while the endpoint is still owned by
+      // this process. Do not cache that rejected promise forever: callers
+      // (notably the post-delete profile lifecycle) must be able to retry the
+      // same release operation.
+      releasePromise ??= performRelease().catch((error) => {
+        releasePromise = undefined;
+        throw error;
+      });
       return releasePromise;
     },
+    reacquire: async (): Promise<FileLease> => {
+      if (lease.isActuallyHeld) return lease;
+      return acquireFileLease(resourceKey, reacquireOptions);
+    },
   });
+  return lease;
 
   async function performRelease(): Promise<void> {
     if (released) return;
-    if (ownershipLost) throw new Error("PERSISTENT_PROFILE_LEASE_OWNERSHIP_LOST");
+    if (ownershipLost) {
+      // If the OS has already removed our endpoint, there is no lock left for
+      // this lease to release. This is a safe terminal state; importantly, we
+      // never close an endpoint that may now belong to another process.
+      if (!server.listening) {
+        released = true;
+        return;
+      }
+      // The server is still ours. An error event may have been transient, so
+      // retry the close while retaining the ownership proof from this handle.
+      ownershipLost = false;
+    }
     releasing = true;
     try {
       await new Promise<void>((resolveClose, reject) => {
@@ -73,9 +108,18 @@ export async function acquireFileLease(
         });
       });
       released = true;
-    } catch {
-      ownershipLost = true;
-      throw new Error("PERSISTENT_PROFILE_LEASE_OWNERSHIP_LOST");
+    } catch (error) {
+      if (!server.listening) {
+        // `server.close()` may report ERR_SERVER_NOT_RUNNING after another
+        // close event has already removed this process's endpoint. Confirming
+        // that our handle is no longer listening is enough to finish safely.
+        released = true;
+        return;
+      }
+      ownershipLost = false;
+      // Keep the established error category for callers while leaving the
+      // lease eligible for another release attempt.
+      throw new Error("PERSISTENT_PROFILE_LEASE_OWNERSHIP_LOST", { cause: error });
     } finally {
       releasing = false;
     }

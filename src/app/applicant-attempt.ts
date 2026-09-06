@@ -23,9 +23,14 @@ import {
   ICPPLUS_ENTRY_URL,
   PUBLIC_ENTRY_URL,
   SanitizedErrorEvidenceCollector,
+  isVerifiedExplicitProxyRejectionEvidence,
   type AuthoritativeBaselineOutcome,
 } from "../browser/index.js";
-import type { BatchAttemptResult } from "../batch/live-batch-coordinator.js";
+import {
+  BatchAttemptCleanupFailure,
+  FatalBatchAttemptError,
+  type BatchAttemptResult,
+} from "../batch/live-batch-coordinator.js";
 import {
   AppointmentIntent,
   BookingCaseStatus,
@@ -67,9 +72,11 @@ import {
   readDebugModeState,
   type DebugModeState,
 } from "../observability/debug-mode.js";
+import { liveHarContextOptions } from "../observability/live-har-capture.js";
 import { DiscordBookingNotifier } from "../notifications/discord-booking-notifier.js";
 import {
   VerifiedPdfExporter,
+  renderHtmlReceiptToPdf,
   type PublishedPdfEvidence,
   type VerifiedPdfPublishInput,
 } from "../receipt/verified-pdf-exporter.js";
@@ -96,6 +103,7 @@ import type {
 import {
   AutoFicationsClient,
   BarcelonaSmsSession,
+  JsonBarcelonaSmsPendingCleanupStore,
   fillBarcelonaSmsCode,
   isBarcelonaSmsCodeRequired,
   loadBarcelonaAutoFicationsConfig,
@@ -105,20 +113,27 @@ import {
   DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
   openLiveBrowserRuntime,
   type LiveBrowserPersistentProfileSettings,
+  type LiveBrowserProfileSelection,
 } from "./live-browser.js";
-import type { LiveBrowserRuntimeOwner } from "../browser/profile/persistent-live-context.js";
-import {
-  liveHarContextOptions,
-} from "../observability/live-har-capture.js";
+import type { AdsPowerLiveRuntimeOwner as LiveBrowserRuntimeOwner } from "../browser/adspower/adspower-live-context.js";
+import { AdsPowerProfileCapacityError } from "../browser/persistence/persistent-profile-registry.js";
 import {
   keepLiveBrowserOpen,
   LatestLiveBrowserRetention,
   latestLiveBrowserRetention,
+  type RetainedLiveBrowser,
 } from "./live-browser-retention.js";
 import {
   classifyConfirmationContinuation,
   type ConfirmationContinuationDecision,
 } from "./continuous-appointment-policy.js";
+
+const EXPLICIT_PROXY_REJECTION_RESULTS = new WeakSet<object>();
+
+function isVerifiedExplicitProxyRejectionResult(value: unknown): value is AdapterRunResult {
+  return value !== null && typeof value === "object" &&
+    EXPLICIT_PROXY_REJECTION_RESULTS.has(value);
+}
 
 export {
   classifyConfirmationContinuation,
@@ -144,8 +159,17 @@ export interface ApplicantAttemptExecutionInput {
   readonly autoFicationsConfig?: AutoFicationsConfig | null;
   readonly clock: () => Date;
   readonly profileSettings: PersistentProfileRuntimeSettings;
+  readonly workerId?: number;
+  readonly retention?: LatestLiveBrowserRetention;
+  /** Existing worker slot runtime, when this applicant is a healthy retry. */
+  readonly residentRuntime?: LiveBrowserRuntimeOwner;
+  /** Keep the AdsPower runtime alive after this run for another applicant. */
+  readonly residentBrowser?: boolean;
   readonly verificationModelEvalDir?: string;
   readonly verificationLog?: (message: string) => void;
+  readonly openLiveBrowserRuntime?: typeof openLiveBrowserRuntime;
+  readonly onProfileSelected?: (selection: LiveBrowserProfileSelection) => void | Promise<void>;
+  readonly onProfileSelectionError?: () => void | Promise<void>;
   readonly runUntil?: RunUntilCheckpoint;
   readonly routing: ApplicantAttemptRouting;
   readonly onBeforeFinalSubmit?: () => Promise<void>;
@@ -191,11 +215,18 @@ export interface RunApplicantAttemptOptions {
   readonly procedureEntryUrl?: string;
   readonly verificationModelEvalDir?: string;
   readonly verificationLog?: (message: string) => void;
+  readonly openLiveBrowserRuntime?: typeof openLiveBrowserRuntime;
+  readonly onProfileSelected?: (selection: LiveBrowserProfileSelection) => void | Promise<void>;
+  readonly onProfileSelectionError?: () => void | Promise<void>;
   readonly runUntil?: RunUntilCheckpoint;
   readonly clock?: () => Date;
   readonly runIdFactory?: () => string;
   readonly execute?: ApplicantAttemptExecution;
   readonly profileSettings?: PersistentProfileRuntimeSettings;
+  readonly workerId?: number;
+  readonly retention?: LatestLiveBrowserRetention;
+  readonly residentRuntime?: LiveBrowserRuntimeOwner;
+  readonly residentBrowser?: boolean;
   readonly routing?: ApplicantAttemptRouting;
   readonly onBeforeFinalSubmit?: () => Promise<void>;
   readonly onAuthoritativeEmpty?: () => Promise<void>;
@@ -232,6 +263,7 @@ export class InMemoryFinalSubmitDispatcher implements FinalSubmitDispatcher {
   readonly #beforeFinalSubmit: (() => Promise<void>) | undefined;
   #reviewPrepared = false;
   #claimed = false;
+  #dispatching = false;
   #externalCallReturned = false;
   #confirmation: CommitConfirmationInput | null = null;
 
@@ -258,7 +290,7 @@ export class InMemoryFinalSubmitDispatcher implements FinalSubmitDispatcher {
   }
 
   public async prepareReview(_context: ReviewSubmitContext): Promise<void> {
-    if (this.#claimed) {
+    if (this.#claimed || this.#dispatching) {
       throw new FinalSubmitDispatchError(
         "DUPLICATE_DISPATCH",
         "final submit dispatcher has already been claimed",
@@ -292,24 +324,38 @@ export class InMemoryFinalSubmitDispatcher implements FinalSubmitDispatcher {
         "the attempt was stopped before final submit",
       );
     }
-    if (this.#claimed) {
+    if (this.#claimed || this.#dispatching) {
       throw new FinalSubmitDispatchError(
         "DUPLICATE_DISPATCH",
         "final submit dispatcher has already been claimed",
       );
     }
-    await this.#beforeFinalSubmit?.();
-    this.#claimed = true;
+    // Claim the in-memory fence before the first await.  A second caller can
+    // otherwise pass the check above while the durable latch is pending and
+    // both calls would eventually perform the external submit.
+    this.#dispatching = true;
     try {
-      const result = await command.perform();
-      this.#externalCallReturned = true;
-      return result;
-    } catch (cause) {
-      throw new FinalSubmitDispatchError(
-        "SUBMIT_RESULT_UNKNOWN",
-        "the final submit call did not return a known result",
-        { cause },
-      );
+      await this.#beforeFinalSubmit?.();
+      if (this.#signal?.aborted) {
+        throw new FinalSubmitDispatchError(
+          "PERMIT_NOT_PREPARED",
+          "the attempt was stopped before final submit",
+        );
+      }
+      this.#claimed = true;
+      try {
+        const result = await command.perform();
+        this.#externalCallReturned = true;
+        return result;
+      } catch (cause) {
+        throw new FinalSubmitDispatchError(
+          "SUBMIT_RESULT_UNKNOWN",
+          "the final submit call did not return a known result",
+          { cause },
+        );
+      }
+    } finally {
+      this.#dispatching = false;
     }
   }
 
@@ -396,12 +442,29 @@ export async function runApplicantAttempt(
       maxPersistentProfiles: DEFAULT_LIVE_NETWORK_SETTINGS.maxPersistentProfiles,
       onExitIpChange: DEFAULT_LIVE_NETWORK_SETTINGS.onExitIpChange,
     },
+    ...(options.workerId === undefined ? {} : { workerId: options.workerId }),
+    ...(options.retention === undefined ? {} : { retention: options.retention }),
+    ...(options.residentRuntime === undefined
+      ? {}
+      : { residentRuntime: options.residentRuntime }),
+    ...(options.residentBrowser === undefined
+      ? {}
+      : { residentBrowser: options.residentBrowser }),
     ...(options.verificationModelEvalDir === undefined
       ? {}
       : { verificationModelEvalDir: options.verificationModelEvalDir }),
     ...(options.verificationLog === undefined
       ? {}
       : { verificationLog: options.verificationLog }),
+    ...(options.openLiveBrowserRuntime === undefined
+      ? {}
+      : { openLiveBrowserRuntime: options.openLiveBrowserRuntime }),
+    ...(options.onProfileSelected === undefined
+      ? {}
+      : { onProfileSelected: options.onProfileSelected }),
+    ...(options.onProfileSelectionError === undefined
+      ? {}
+      : { onProfileSelectionError: options.onProfileSelectionError }),
     ...(options.onWebsiteConfirmed === undefined
       ? {}
       : { onWebsiteConfirmed: options.onWebsiteConfirmed }),
@@ -435,8 +498,15 @@ async function executeLiveApplicantAttempt(
   let pageChangeObserver: JsonlPageChangeMonitor | null = null;
   let smsSession: BarcelonaSmsSession | null = null;
   let retainBrowserForManualIntervention = false;
+  let selectedProfile: LiveBrowserProfileSelection | null = null;
   let confirmationDecision: ConfirmationContinuationDecision | undefined;
   let confirmationFailureReason: string | undefined;
+  let lastResult: AdapterRunResult | null = null;
+  const finish = async (value: AdapterRunResult): Promise<AdapterRunResult> => {
+    const recorded = await recordTimelineResult(pageChangeObserver, value);
+    lastResult = recorded;
+    return recorded;
+  };
   const onWebsiteConfirmed = input.onWebsiteConfirmed === undefined
     ? undefined
     : async (
@@ -459,7 +529,9 @@ async function executeLiveApplicantAttempt(
         return decision;
       };
   try {
-    await latestLiveBrowserRetention.close();
+    const retention = input.retention ?? latestLiveBrowserRetention;
+    const workerId = input.workerId ?? 1;
+    await retention.prepareWorker(workerId);
     const smsConfig = input.autoFicationsConfig === undefined
       ? loadBarcelonaAutoFicationsConfig(
           input.bookingCase.provincePreference,
@@ -470,6 +542,9 @@ async function executeLiveApplicantAttempt(
       smsSession = new BarcelonaSmsSession({
         client: new AutoFicationsClient(smsConfig),
         config: smsConfig,
+        pendingCleanup: new JsonBarcelonaSmsPendingCleanupStore(
+          resolve(input.workspaceRoot, "reports", "sms", "pending-cleanup.json"),
+        ),
         ...(input.verificationLog === undefined
           ? {}
           : {
@@ -478,31 +553,56 @@ async function executeLiveApplicantAttempt(
             }),
       });
     }
-    const harContextOptions = await liveHarContextOptions(
+    await liveHarContextOptions(
       input.workspaceRoot,
       input.runId,
       input.environment,
       debugModeState,
     );
-    const opened = await openLiveBrowserRuntime({
-      route: input.route,
-      environment: input.environment,
-      profileSettings: input.profileSettings,
-      binding: { caseId: input.bookingCase.caseId, runId: input.runId },
-      identityKey: applicantIdentityKey(input.applicant.id),
-      contextOptions: {
-        ...DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
-        ...harContextOptions,
-      },
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    });
+    const binding = { caseId: input.bookingCase.caseId, runId: input.runId };
+    let opened: { readonly session: RunBoundBrowserContext; readonly runtime: LiveBrowserRuntimeOwner };
+    if (input.residentRuntime !== undefined) {
+      const session = await input.residentRuntime.openRun(binding);
+      opened = { session, runtime: input.residentRuntime };
+    } else {
+      const openRuntime = input.openLiveBrowserRuntime ?? openLiveBrowserRuntime;
+      opened = await openRuntime({
+        route: input.route,
+        environment: input.environment,
+        profileSettings: input.profileSettings,
+        binding,
+        identityKey: applicantIdentityKey(input.applicant.id),
+        contextOptions: {
+          ...DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS,
+        },
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        onProfileSelected: async (selection) => {
+          selectedProfile = selection;
+          await input.onProfileSelected?.(selection);
+        },
+        ...(input.onProfileSelectionError === undefined
+          ? {}
+          : { onProfileSelectionError: input.onProfileSelectionError }),
+      }, {
+        registerPendingCleanup: (owner) => {
+          const adsPowerProfileId = selectedProfile?.adsPowerProfileId;
+          return retention.adoptPending({
+            workerId,
+            ...(adsPowerProfileId === undefined ? {} : { adsPowerProfileId }),
+            owner,
+          });
+        },
+      });
+    }
     session = opened.session;
     runtime = opened.runtime;
     abortBeforeSubmit = () => {
-      if (!dispatcher?.claimed) void session?.close().catch(() => undefined);
+      if (dispatcher?.claimed) return;
+      const owner = runtime ?? session;
+      void owner?.close().catch(() => undefined);
     };
     input.signal?.addEventListener("abort", abortBeforeSubmit, { once: true });
-    if (input.signal?.aborted) return stoppedResult();
+    if (input.signal?.aborted) return await finish(stoppedResult());
     const page = await session.page();
     collector = new SanitizedErrorEvidenceCollector(page, input.route.kind === "PROXY");
     const actions = new BrowserActionSequence({
@@ -537,7 +637,7 @@ async function executeLiveApplicantAttempt(
       runId: input.runId,
     });
     if (input.signal?.aborted) {
-      return await recordTimelineResult(pageChangeObserver, stoppedResult());
+      return await finish(stoppedResult());
     }
     const boundSession = session;
 
@@ -549,7 +649,7 @@ async function executeLiveApplicantAttempt(
       });
       const decision = decideStoredRecovery(input.bookingCase, authoritative);
       if (decision.kind === "ACTION_REQUIRED") {
-        return await recordTimelineResult(pageChangeObserver, result(
+        return await finish(result(
           RunOutcome.ACTION_REQUIRED,
           PageState.UNKNOWN_PAGE,
           decision.reason,
@@ -569,7 +669,7 @@ async function executeLiveApplicantAttempt(
         },
       );
       if ("kind" in classification) {
-        return await recordTimelineResult(pageChangeObserver, result(
+        return await finish(result(
           RunOutcome.ACTION_REQUIRED,
           decision.finalState,
           classification.reason,
@@ -587,12 +687,15 @@ async function executeLiveApplicantAttempt(
           session: boundSession,
           confirmation,
           receipt: navigator,
-          exporter: new VerifiedPdfExporter(resolve(input.workspaceRoot, "output", "pdf")),
+          exporter: createLiveReceiptExporter(
+            resolve(input.workspaceRoot, "output", "pdf"),
+            boundSession,
+          ),
         }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished),
       });
       if (!confirmationPersisted) {
         const disableFailed = confirmationFailureReason === "APPLICANT_DISABLE_FAILED";
-        return await recordTimelineResult(pageChangeObserver, result(
+        return await finish(result(
           RunOutcome.ACTION_REQUIRED,
           decision.finalState,
           disableFailed ? "APPLICANT_DISABLE_FAILED" : "CONFIRMATION_STATUS_PERSIST_FAILED",
@@ -600,7 +703,7 @@ async function executeLiveApplicantAttempt(
           disableFailed,
         ));
       }
-      return await recordTimelineResult(pageChangeObserver, {
+      return await finish({
         outcome: RunOutcome.CONFIRMED,
         finalState: decision.finalState,
         transitions: 0,
@@ -619,7 +722,7 @@ async function executeLiveApplicantAttempt(
       });
       const decision = decideUnknownReconciliation(input.bookingCase, authoritative);
       if (decision.kind === "ACTION_REQUIRED") {
-        return await recordTimelineResult(pageChangeObserver, result(
+        return await finish(result(
           RunOutcome.ACTION_REQUIRED,
           PageState.UNKNOWN_PAGE,
           decision.reason,
@@ -627,7 +730,7 @@ async function executeLiveApplicantAttempt(
       }
       if (decision.kind === "CREATE_NEW") {
         if (input.onAuthoritativeEmpty === undefined) {
-          return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
             RunOutcome.ACTION_REQUIRED,
             PageState.UNKNOWN_PAGE,
             "AUTHORITATIVE_EMPTY_NOT_PERSISTED",
@@ -636,7 +739,7 @@ async function executeLiveApplicantAttempt(
         try {
           await input.onAuthoritativeEmpty();
         } catch {
-          return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
             RunOutcome.ACTION_REQUIRED,
             PageState.UNKNOWN_PAGE,
             "AUTHORITATIVE_EMPTY_NOT_PERSISTED",
@@ -644,7 +747,7 @@ async function executeLiveApplicantAttempt(
         }
       } else {
         if (onWebsiteConfirmed === undefined) {
-          return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
             RunOutcome.ACTION_REQUIRED,
             decision.finalState,
             "CONFIRMATION_STATUS_PERSIST_REQUIRED",
@@ -662,10 +765,13 @@ async function executeLiveApplicantAttempt(
             session: boundSession,
             confirmation: decision.confirmation,
             receipt: navigator,
-            exporter: new VerifiedPdfExporter(resolve(input.workspaceRoot, "output", "pdf")),
+            exporter: createLiveReceiptExporter(
+              resolve(input.workspaceRoot, "output", "pdf"),
+              boundSession,
+            ),
           }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished),
         });
-        return await recordTimelineResult(pageChangeObserver, persisted
+        return await finish(persisted
           ? {
               outcome: RunOutcome.CONFIRMED,
               finalState: decision.finalState,
@@ -723,7 +829,11 @@ async function executeLiveApplicantAttempt(
       ...(contactPhoneProvider === undefined
         ? {}
         : { contactPhoneProvider }),
-      durability: inMemoryDurability(collector, input.clock),
+      durability: inMemoryDurability(
+        collector,
+        input.clock,
+        input.route.kind === "PROXY",
+      ),
       verification: (observedPage, recovery) => runVerification({
         page: observedPage,
         actions,
@@ -774,7 +884,7 @@ async function executeLiveApplicantAttempt(
             runId: input.runId,
           }, { resetCreateNew: false });
         } catch {
-          return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
             RunOutcome.ACTION_REQUIRED,
             PageState.UNKNOWN_PAGE,
             "AUTHORITATIVE_EXISTING_APPOINTMENT_UNRESOLVED",
@@ -784,7 +894,7 @@ async function executeLiveApplicantAttempt(
         }
         const decision = decideUnknownReconciliation(input.bookingCase, authoritative);
         if (decision.kind !== "RECOVER_EXISTING") {
-          return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
             RunOutcome.ACTION_REQUIRED,
             decision.kind === "ACTION_REQUIRED" ? PageState.UNKNOWN_PAGE : PageState.PROVINCE,
             decision.kind === "ACTION_REQUIRED"
@@ -808,7 +918,7 @@ async function executeLiveApplicantAttempt(
           },
         );
         if ("kind" in classification) {
-          return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
             RunOutcome.ACTION_REQUIRED,
             decision.finalState,
             classification.reason,
@@ -828,12 +938,15 @@ async function executeLiveApplicantAttempt(
             session: boundSession,
             confirmation,
             receipt: navigator,
-            exporter: new VerifiedPdfExporter(resolve(input.workspaceRoot, "output", "pdf")),
+            exporter: createLiveReceiptExporter(
+              resolve(input.workspaceRoot, "output", "pdf"),
+              boundSession,
+            ),
           }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished),
         });
         if (!confirmationPersisted) {
           const disableFailed = confirmationFailureReason === "APPLICANT_DISABLE_FAILED";
-          return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
             RunOutcome.ACTION_REQUIRED,
             decision.finalState,
             disableFailed ? "APPLICANT_DISABLE_FAILED" : "CONFIRMATION_STATUS_PERSIST_FAILED",
@@ -841,7 +954,7 @@ async function executeLiveApplicantAttempt(
             disableFailed,
           ));
         }
-        return await recordTimelineResult(pageChangeObserver, {
+        return await finish({
           ...adapterResult,
           finalState: decision.finalState,
           authoritativeConfirmation: confirmation,
@@ -850,11 +963,11 @@ async function executeLiveApplicantAttempt(
       }
       retainBrowserForManualIntervention =
         shouldRetainBrowserForManualIntervention(adapterResult);
-      return await recordTimelineResult(pageChangeObserver, adapterResult);
+      return await finish(adapterResult);
     }
     const confirmation = dispatcher.confirmation?.confirmation;
     if (confirmation === undefined) {
-      return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
         RunOutcome.UNKNOWN_COMMIT_RESULT,
         PageState.RECEIPT,
         "CONFIRMATION_NOT_CAPTURED",
@@ -870,7 +983,7 @@ async function executeLiveApplicantAttempt(
         session: confirmedSession,
         confirmation,
         receipt: navigator,
-        exporter: new VerifiedPdfExporter(pdfRoot),
+        exporter: createLiveReceiptExporter(pdfRoot, confirmedSession),
       }, input.verificationLog, input.onPostConfirmationFailure, input.onPdfPublished);
     const confirmationPersisted = await persistConfirmationBeforePostProcessing({
       confirmation,
@@ -882,19 +995,20 @@ async function executeLiveApplicantAttempt(
       postProcess,
     });
     if (!confirmationPersisted) {
-      return await recordTimelineResult(pageChangeObserver, result(
+          return await finish(result(
         RunOutcome.ACTION_REQUIRED,
         PageState.RECEIPT,
         "CONFIRMATION_STATUS_PERSIST_FAILED",
       ));
     }
-    return await recordTimelineResult(pageChangeObserver, {
+    return await finish({
       ...adapterResult,
       ...confirmationDecision,
     });
   } catch (error) {
     await recordTimelineFailureBestEffort(pageChangeObserver, error);
-    return await recordTimelineResult(pageChangeObserver, executionFailure(error));
+    if (isAdsPowerProfileCapacityError(error)) throw error;
+    return await finish(executionFailure(error));
   } finally {
     if (abortBeforeSubmit !== null) {
       input.signal?.removeEventListener("abort", abortBeforeSubmit);
@@ -903,17 +1017,149 @@ async function executeLiveApplicantAttempt(
     await pageChangeObserver?.close().catch(() => undefined);
     const keepOpen = keepLiveBrowserOpen(input.environment, input.runUntil) ||
       retainBrowserForManualIntervention;
-    if (!keepOpen) {
-      await smsSession?.releaseIfUnused().catch(() => undefined);
+    // A retained browser is still the end of this applicant attempt. SMS
+    // activations are run-local and must be released even when the browser is
+    // kept open for the next lifecycle decision.
+    const cleanupErrors: unknown[] = [];
+    const profileCleanupErrors: unknown[] = [];
+    const rejectionCleanupFailures: unknown[] = [];
+    let rejectionCleanupRetrySucceeded = false;
+    let smsCleanupFailed = false;
+    try {
+      await smsSession?.releaseIfUnused();
+    } catch (error) {
+      // SMS blacklist is part of the attempt's durable cleanup contract. Do
+      // not hide a provider failure behind a successful booking result.
+      smsCleanupFailed = true;
+      cleanupErrors.push(smsPendingCleanupFailure(error));
     }
-    await finalizeLiveApplicantRuntime({
-      runtime,
-      session,
-      keepOpen,
-      retention: latestLiveBrowserRetention,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-      ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
-    });
+    const retainedProfileId =
+      (selectedProfile as LiveBrowserProfileSelection | null)?.adsPowerProfileId;
+    const residentRuntime = runtime;
+    const completedResult = lastResult as AdapterRunResult | null;
+    const completedOutcome = completedResult === null
+      ? null
+      : batchResult(completedResult).outcome;
+    const shouldDiscardForRejection = completedResult !== null &&
+      (completedOutcome === "SHADOW_BAN" ||
+        isVerifiedExplicitProxyRejectionResult(completedResult) &&
+          completedOutcome === "PAGE_REJECTED");
+    if (shouldDiscardForRejection && residentRuntime !== null &&
+        typeof residentRuntime.discardForRejection === "function" &&
+        (completedOutcome === "SHADOW_BAN" || !input.signal?.aborted)) {
+      // A Shadow Ban or explicit proxy rejection invalidates the route/Profile
+      // pairing. Close the CDP owner first, then delete only through the
+      // exclusive persistent-profile lease. Protected or uncertain profiles
+      // remain fail-closed; NO_SLOTS never enters this destructive path.
+      try {
+        await residentRuntime.discardForRejection();
+        if (residentRuntime.rejectionCleanupComplete !== true) {
+          rejectionCleanupFailures.push(rejectionCleanupProofFailure());
+        }
+      } catch (error) {
+        // A failed discard must not skip the ordinary terminal cleanup. The
+        // owner/lease remains available for the rejection-aware retry below.
+        rejectionCleanupFailures.push(error);
+      }
+    }
+    if (rejectionCleanupFailures.length > 0 && residentRuntime !== null &&
+        typeof residentRuntime.discardForRejection === "function") {
+      try {
+        await residentRuntime.discardForRejection();
+        rejectionCleanupRetrySucceeded = residentRuntime.rejectionCleanupComplete === true;
+        if (!rejectionCleanupRetrySucceeded) {
+          rejectionCleanupFailures.push(rejectionCleanupProofFailure());
+        }
+      } catch (error) {
+        rejectionCleanupFailures.push(error);
+      }
+    }
+    const canReuseResidentBrowser = input.residentBrowser === true &&
+      !keepOpen &&
+      !input.signal?.aborted &&
+      residentRuntime !== null &&
+      isNoSlotsResult(lastResult) &&
+      !smsCleanupFailed &&
+      (dispatcher === null || dispatcher.claimed === false);
+    if (canReuseResidentBrowser) {
+      try {
+        await residentRuntime.resetForReuse();
+      } catch (error) {
+        // A failed reset is never handed to the next applicant. Try the full
+        // terminal cleanup path so an uncertain profile is retained pending.
+        let cleanupError: unknown;
+        try {
+          await finalizeLiveApplicantRuntime({
+            runtime: residentRuntime,
+            session,
+            keepOpen: false,
+            retention: input.retention ?? latestLiveBrowserRetention,
+            workerId: input.workerId ?? 1,
+            ...(retainedProfileId === undefined ? {} : { adsPowerProfileId: retainedProfileId }),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+            ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
+          });
+        } catch (secondary) {
+          cleanupError = secondary;
+        }
+        cleanupErrors.push(residentBrowserResetFailure(error, cleanupError));
+        profileCleanupErrors.push(cleanupErrors.at(-1));
+      }
+    } else {
+      try {
+        await finalizeLiveApplicantRuntime({
+          runtime,
+          session,
+          keepOpen,
+          retention: input.retention ?? latestLiveBrowserRetention,
+          workerId: input.workerId ?? 1,
+          ...(retainedProfileId === undefined
+            ? {}
+            : { adsPowerProfileId: retainedProfileId }),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          ...(input.verificationLog === undefined ? {} : { log: input.verificationLog }),
+        });
+      } catch (error) {
+        if (shouldDiscardForRejection) {
+          rejectionCleanupFailures.push(error);
+          profileCleanupErrors.push(error);
+        } else {
+          cleanupErrors.push(error);
+          profileCleanupErrors.push(error);
+        }
+      }
+    }
+    let recoveredRejectionCleanupWarning: string | undefined;
+    if (rejectionCleanupFailures.length > 0) {
+      const cleanupProven = rejectionCleanupRetrySucceeded ||
+        residentRuntime !== null && residentRuntime.rejectionCleanupComplete === true;
+      if (cleanupProven) {
+        recoveredRejectionCleanupWarning = cleanupFailureReason(
+          rejectionCleanupFailures[0],
+        );
+      } else {
+        cleanupErrors.push(...rejectionCleanupFailures);
+        profileCleanupErrors.push(...rejectionCleanupFailures);
+      }
+    }
+    if (recoveredRejectionCleanupWarning !== undefined && lastResult !== null) {
+      Object.assign(lastResult, {
+        cleanupFailure: recoveredRejectionCleanupWarning,
+      });
+    }
+    if (cleanupErrors.length > 0) {
+      const cleanupFailure = aggregateAttemptCleanupFailures(cleanupErrors);
+      if (completedResult !== null &&
+           (completedOutcome === "SHADOW_BAN" || completedOutcome === "PROXY_NO_RESPONSE")) {
+        // The site/proxy fact is already authoritative. Carry it across the
+        // secondary cleanup failure so the batch can apply its disposition
+        // while retaining the owner in a fail-closed cleanup state.
+        throw new BatchAttemptCleanupFailure(completedResult, cleanupFailure, {
+          routeCleanupUncertain: profileCleanupErrors.length > 0,
+        });
+      }
+      throw cleanupFailure;
+    }
   }
 }
 
@@ -1059,22 +1305,74 @@ export async function finalizeLiveApplicantRuntime(input: {
   readonly session: RunBoundBrowserContext | null;
   readonly keepOpen: boolean;
   readonly retention?: LatestLiveBrowserRetention;
+  readonly workerId?: number;
+  readonly adsPowerProfileId?: string;
   readonly signal?: AbortSignal;
   readonly log?: (message: string) => void;
 }): Promise<void> {
   const retention = input.retention ?? latestLiveBrowserRetention;
+  const workerId = input.workerId ?? 1;
   const owner = input.runtime ?? input.session;
   if (owner === null) return;
   try {
-    if (input.keepOpen && input.runtime !== null) await retention.retain(input.runtime);
+    if (input.keepOpen && input.runtime !== null) {
+      const adsPowerProfileId = input.adsPowerProfileId ??
+        runtimeAdsPowerProfileId(input.runtime);
+      if (adsPowerProfileId === undefined) {
+        throw new Error("ADSPOWER_PROFILE_ID_REQUIRED_FOR_RETENTION");
+      }
+      await retention.retain({
+        workerId,
+        adsPowerProfileId,
+        owner: input.runtime,
+      });
+    }
     else {
       await waitBeforeBrowserClose(input.signal);
       await owner.close();
     }
-  } catch {
-    await retention.adoptPending(owner);
-    input.log?.("[browser-cleanup] PENDING_RETRY");
+  } catch (primaryError) {
+    try {
+      await retention.adoptPending({
+        workerId,
+        ...(input.adsPowerProfileId === undefined
+          ? {}
+          : { adsPowerProfileId: input.adsPowerProfileId }),
+        owner,
+      });
+      input.log?.("[browser-cleanup] PENDING_RETRY");
+    } catch (registrationError) {
+      // If the pending registry cannot retain the owner, the route must stay
+      // held forever until an explicit cleanup attempt proves it closed.
+      throw cleanupUncertainFailure(owner, primaryError, registrationError);
+    }
   }
+}
+
+function cleanupUncertainFailure(
+  owner: RetainedLiveBrowser,
+  primary: unknown,
+  registrationError: unknown,
+): FatalBatchAttemptError {
+  const failure = new FatalBatchAttemptError("LIVE_BROWSER_CLEANUP_UNCERTAIN");
+  Object.defineProperties(failure, {
+    cause: { value: primary, configurable: true },
+    cleanupCause: { value: registrationError, configurable: true },
+    pendingCleanupOwner: { value: owner, configurable: true },
+  });
+  return failure;
+}
+
+function runtimeAdsPowerProfileId(
+  runtime: LiveBrowserRuntimeOwner,
+): string | undefined {
+  const candidate = runtime as LiveBrowserRuntimeOwner & {
+    readonly adsPowerProfileId?: unknown;
+  };
+  return typeof candidate.adsPowerProfileId === "string" &&
+    candidate.adsPowerProfileId.trim() !== ""
+    ? candidate.adsPowerProfileId
+    : undefined;
 }
 
 export function shouldRetainBrowserForManualIntervention(
@@ -1217,6 +1515,16 @@ export async function publishApplicantConfirmation(
   return published;
 }
 
+function createLiveReceiptExporter(
+  directory: string,
+  session: RunBoundBrowserContext,
+): VerifiedPdfExporter {
+  return new VerifiedPdfExporter(
+    directory,
+    (html) => renderHtmlReceiptToPdf(html, session.browserContext),
+  );
+}
+
 function receiptMediaType(
   bytes: Buffer,
 ): "application/pdf" | "text/html" {
@@ -1236,13 +1544,14 @@ function receiptMediaType(
 function inMemoryDurability(
   collector: SanitizedErrorEvidenceCollector,
   clock: () => Date,
+  initialRequestUsesProxy = false,
 ): AdapterDurabilityRuntime {
   return {
     now: () => validClock(clock).getTime(),
     heartbeat: async () => undefined,
     checkpoint: async () => undefined,
     captureErrorEvidence: async () => {
-      const evidence = collector.capture();
+      const evidence = await collector.captureVerified();
       return actionableErrorEvidence(evidence) ? evidence : null;
     },
     captureStallErrorEvidence: async () => {
@@ -1251,7 +1560,7 @@ function inMemoryDurability(
     },
     transitionError: async (evidence) => {
       const classification = new ErrorClassifier().classify(evidence);
-      return {
+      const result: AdapterRunResult = {
         outcome: classification.kind === ErrorKind.BLOCKED
           ? RunOutcome.BLOCKED
           : classification.kind === ErrorKind.RATE_LIMITED
@@ -1261,7 +1570,15 @@ function inMemoryDurability(
         transitions: 0,
         lastMarker: null,
         reason: classification.kind,
+        ...(initialRequestUsesProxy &&
+          explicitProxyRejectionEvidence(evidence)
+          ? { explicitProxyRejection: true as const }
+          : {}),
       };
+      if (initialRequestUsesProxy && explicitProxyRejectionEvidence(evidence)) {
+        EXPLICIT_PROXY_REJECTION_RESULTS.add(result);
+      }
+      return result;
     },
     transitionAdapterActionRequired: async (terminal) => ({
       outcome: RunOutcome.ACTION_REQUIRED,
@@ -1461,6 +1778,7 @@ export async function createRunTimelineMonitor(input: {
 }
 
 function executionFailure(error: unknown): AdapterRunResult {
+  if (isAdsPowerProfileCapacityError(error)) throw error;
   if (error instanceof Error && error.message === "LIVE_BROWSER_OPEN_ABORTED") {
     return stoppedResult();
   }
@@ -1521,6 +1839,14 @@ function executionFailure(error: unknown): AdapterRunResult {
   return result(RunOutcome.FAILED, PageState.UNKNOWN_PAGE, "ATTEMPT_FAILED");
 }
 
+export function isNoSlotsResult(value: AdapterRunResult | null): boolean {
+  return value !== null &&
+    (value.outcome === RunOutcome.NO_AVAILABILITY ||
+      value.outcome === RunOutcome.RETRY_SCHEDULED) &&
+    value.finalState === PageState.NO_SLOTS &&
+    value.reason === "NO_SLOTS";
+}
+
 function result(
   outcome: RunOutcome,
   finalState: PageState,
@@ -1539,11 +1865,90 @@ function result(
   };
 }
 
+function isAdsPowerProfileCapacityError(error: unknown): boolean {
+  if (error instanceof AdsPowerProfileCapacityError) return true;
+  if (!(error instanceof Error)) return false;
+  const candidate = error as Error & { readonly code?: unknown; readonly fatal?: unknown };
+  return candidate.message === "PERSISTENT_PROFILE_CAPACITY_EXHAUSTED" ||
+    candidate.code === "PERSISTENT_PROFILE_CAPACITY_EXHAUSTED" ||
+    candidate.fatal === true && candidate.code === "PERSISTENT_PROFILE_CAPACITY_EXHAUSTED";
+}
+
+function residentBrowserResetFailure(
+  primary: unknown,
+  cleanupError?: unknown,
+): FatalBatchAttemptError {
+  const failure = new FatalBatchAttemptError("RESIDENT_BROWSER_RESET_FAILED");
+  try {
+    Object.defineProperty(failure, "cause", {
+      value: primary,
+      configurable: true,
+    });
+    if (cleanupError !== undefined) {
+      Object.defineProperty(failure, "cleanupCause", {
+        value: cleanupError,
+        configurable: true,
+      });
+    }
+  } catch {
+    // Preserve the fatal reset category when an error object is sealed.
+  }
+  return failure;
+}
+
+function smsPendingCleanupFailure(primary: unknown): FatalBatchAttemptError {
+  const failure = new FatalBatchAttemptError("SMS_PENDING_CLEANUP_FAILED");
+  try {
+    Object.defineProperty(failure, "cause", {
+      value: primary,
+      configurable: true,
+    });
+  } catch {
+    // Preserve the fatal cleanup category when the original error is sealed.
+  }
+  return failure;
+}
+
+function rejectionCleanupProofFailure(): Error {
+  return new Error("ADSPOWER_REJECTION_CLEANUP_UNPROVEN");
+}
+
+function cleanupFailureReason(error: unknown): string {
+  return error instanceof Error && /^[A-Z0-9_]+$/.test(error.message)
+    ? error.message
+    : "RETAINED_BROWSER_CLEANUP_FAILED";
+}
+
+function aggregateAttemptCleanupFailures(errors: readonly unknown[]): Error {
+  const normalized = errors.map((error) =>
+    error instanceof Error ? error : new Error(String(error)));
+  if (normalized.length === 1) return normalized[0]!;
+  const fatal = normalized.find((error): error is FatalBatchAttemptError =>
+    error instanceof FatalBatchAttemptError);
+  if (fatal !== undefined) {
+    const secondary = normalized.filter((error) => error !== fatal);
+    try {
+      Object.defineProperty(fatal, "cleanupCause", {
+        value: new AggregateError(secondary, "LIVE_APPLICANT_CLEANUP_FAILED"),
+        configurable: true,
+      });
+    } catch {
+      // Preserve the fatal category when its error object is sealed.
+    }
+    return fatal;
+  }
+  return new AggregateError(
+    normalized,
+    "LIVE_APPLICANT_CLEANUP_FAILED",
+    { cause: normalized[0] },
+  );
+}
+
 function stoppedResult(): AdapterRunResult {
   return result(RunOutcome.ACTION_REQUIRED, PageState.UNKNOWN_PAGE, "ABORTED");
 }
 
-function batchResult(value: AdapterRunResult): BatchAttemptResult {
+export function batchResult(value: AdapterRunResult): BatchAttemptResult {
   const map = (): BatchAttemptResult => {
     if (
       value.outcome === RunOutcome.ACTION_REQUIRED &&
@@ -1553,10 +1958,6 @@ function batchResult(value: AdapterRunResult): BatchAttemptResult {
       value.outcome === RunOutcome.ACTION_REQUIRED &&
       value.reason?.endsWith("_CONTROLS_UNRESOLVED")
     ) return { outcome: "PAGE_REJECTED" };
-    if (
-      value.outcome === RunOutcome.ACTION_REQUIRED &&
-      value.reason?.startsWith("RUN_UNTIL_")
-    ) return { outcome: "STOPPED_AT_CHECKPOINT" };
     if (
       value.outcome === RunOutcome.ACTION_REQUIRED &&
       value.reason === "EXISTING_APPOINTMENT_DETECTED"
@@ -1572,8 +1973,12 @@ function batchResult(value: AdapterRunResult): BatchAttemptResult {
       case RunOutcome.CONFIRMED:
         return { outcome: "CONFIRMED" };
       case RunOutcome.NO_AVAILABILITY:
-      case RunOutcome.SLOT_LOST:
         return { outcome: "NO_SLOTS" };
+      case RunOutcome.SLOT_LOST:
+        // A lost slot can be reported while final-submit reconciliation is
+        // still ambiguous. It is never evidence of a healthy reusable page;
+        // force the worker to dispose the resident slot.
+        return { outcome: "OTHER_FAILURE" };
       case RunOutcome.BLOCKED:
         return { outcome: "PAGE_REJECTED" };
       case RunOutcome.RETRY_SCHEDULED:
@@ -1611,13 +2016,17 @@ function batchResult(value: AdapterRunResult): BatchAttemptResult {
   };
   const mapped = map();
   const safety = value.haltApplicant === true ? { haltApplicant: true } : {};
+  const cleanup = value.cleanupFailure === undefined
+    ? {}
+    : { cleanupFailure: value.cleanupFailure };
   if (mapped.outcome !== "CONFIRMED" && mapped.outcome !== "EXISTING_APPOINTMENT") {
-    return { ...mapped, ...safety };
+    return { ...mapped, ...safety, ...cleanup };
   }
   const confirmationDecision = readConfirmationContinuationDecision(value);
   return {
     ...mapped,
     ...safety,
+    ...cleanup,
     ...(value.authoritativeConfirmation === undefined
       ? {}
       : { authoritativeConfirmation: value.authoritativeConfirmation }),
@@ -1674,6 +2083,12 @@ function actionableErrorEvidence(evidence: ErrorEvidence): boolean {
     evidence.sessionExpired === true ||
     evidence.validationError === true;
 }
+
+export function isExplicitProxyRejectionEvidence(evidence: ErrorEvidence): boolean {
+  return isVerifiedExplicitProxyRejectionEvidence(evidence);
+}
+
+const explicitProxyRejectionEvidence = isExplicitProxyRejectionEvidence;
 
 function applicantAttemptCaseId(
   applicant: LocalApplicant,

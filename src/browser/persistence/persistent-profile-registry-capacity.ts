@@ -7,16 +7,14 @@ import type {
   RegistryOperationKind,
 } from "./persistent-profile-registry-codec.js";
 import { AdsPowerProfileCapacityError } from "./persistent-profile-registry-errors.js";
-import type { AdsPowerProfileClient, ProfileStore, ProfileState } from "./persistent-profile-registry-types.js";
+import type { AdsPowerProfileClient, ProfileState } from "./persistent-profile-registry-types.js";
 
 export interface ProfileCapacityContext {
-  readonly store: ProfileStore;
   readonly registry: RegistryData;
   readonly initialProfiles: readonly AdsPowerProfile[];
   readonly maxProfiles: number;
   readonly protectedIds: ReadonlySet<string>;
   readonly client: AdsPowerProfileClient;
-  readonly secret: Uint8Array;
   readonly now: (() => number) | undefined;
   /** `true` reserves one free slot for a create; `false` only trims overflow. */
   readonly requireFreeSlot: boolean;
@@ -84,6 +82,11 @@ export async function ensureRemoteCapacity(
           mapped.state = "deleting";
           mapped.pendingOperation = context.pending("delete", context.now);
           await context.writeRegistry();
+        }
+        if (candidateLease.isActuallyHeld !== true) {
+          markUnknown(context, candidate.profileId, mapped);
+          await context.writeRegistry();
+          continue;
         }
         try {
           await context.client.deleteProfile(candidate.profileId);

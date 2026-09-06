@@ -450,7 +450,7 @@ describe("adapter run-until stop points", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it("reports trusted Cod. Oper. evidence before a post-action run-until stop", async () => {
+  it("classifies visible post-action page text as a shadow ban", async () => {
     const { adapter, dispatch } = transitionFixture({
       runUntil: "REVIEW",
       before: PageState.INFORMATION,
@@ -465,11 +465,8 @@ describe("adapter run-until stop points", () => {
       outcome: RunOutcome.SHADOW_BAN,
       finalState: PageState.SHADOW_BAN,
       reason: "SHADOW_BAN",
-      shadowBanEvidence: {
-        operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
-        occurredAt: "27/08/2026 11:32:49",
-      },
     });
+    expect(result.shadowBanEvidence).toEqual({ operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1", occurredAt: "27/08/2026 11:32:49" });
     expect(dispatch).not.toHaveBeenCalled();
   });
 
@@ -494,7 +491,7 @@ describe("adapter run-until stop points", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it("reports trusted Cod. Oper. evidence before a post-verification run-until stop", async () => {
+  it("classifies visible post-verification page text as a shadow ban", async () => {
     const verification = vi.fn(async () => undefined);
     const { adapter, dispatch } = transitionFixture({
       runUntil: "REVIEW",
@@ -512,11 +509,8 @@ describe("adapter run-until stop points", () => {
       outcome: RunOutcome.SHADOW_BAN,
       finalState: PageState.SHADOW_BAN,
       reason: "SHADOW_BAN",
-      shadowBanEvidence: {
-        operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
-        occurredAt: "27/08/2026 11:32:49",
-      },
     });
+    expect(result.shadowBanEvidence).toEqual({ operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1", occurredAt: "27/08/2026 11:32:49" });
     expect(dispatch).not.toHaveBeenCalled();
   });
 

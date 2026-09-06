@@ -1,24 +1,39 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   buildRestartSafeBatchWork,
+  cleanupRetainedBrowsersAfterFatal,
   createActiveApplicantIdentity,
   createDurableConfirmationHandlers,
   disableApplicantAfterDurableConfirmation,
   preserveShadowBanOnRotationFailure,
   routeNextAttemptFailClosed,
+  runOne,
   selectRestartSafeBatchWork,
   liveNetworkSettingsFromUnifiedSettings,
   integrationSettingsFromUnifiedSettings,
   canContinueAfterConfirmedPdf,
+  runBatch,
+  closeResidentBrowserSlots,
+  closeResidentSlotAfterFailure,
+  residentSlotCleanupFailure,
   type DurableConfirmationRuntimeState,
 } from "../../scripts/run-live-batch.js";
-import { classifyConfirmationContinuation } from "../../src/app/applicant-attempt.js";
+import { AdsPowerProfileCapacityError } from "../../src/browser/persistence/persistent-profile-registry.js";
+import { BatchAttemptCleanupFailure, FatalBatchAttemptError } from "../../src/batch/live-batch-coordinator.js";
+import { ApplicantStatusStore } from "../../src/security/applicant-status-store.js";
+import {
+  classifyConfirmationContinuation,
+} from "../../src/app/applicant-attempt.js";
+import { LiveNavigationError } from "../../src/browser/live-appointment-navigation.js";
+import { PageState, RunOutcome } from "../../src/domain/index.js";
+import { latestLiveBrowserRetention } from "../../src/app/live-browser-retention.js";
 import {
   AppointmentStatusStore,
+  appointmentStatusFile,
   createAppointmentStatusRecord,
   withAppointmentConfirmation,
   withAppointmentResultUnknown,
@@ -26,6 +41,9 @@ import {
 } from "../../src/booking/appointment-status-store.js";
 import { applicantCaseFingerprint } from "../../src/security/applicant-case-fingerprint.js";
 import type { LocalApplicant } from "../../src/security/local-applicant-source.js";
+import { createLiveNetworkRoutes } from "../../src/network/live-network-route.js";
+import { LiveNetworkRoutePool } from "../../src/network/live-network-route-pool.js";
+import { LiveNetworkRouteStateStore } from "../../src/network/live-network-route-state-store.js";
 
 const fingerprint = `sha256:${"a".repeat(64)}`;
 const confirmation = {
@@ -43,6 +61,1341 @@ function runtimeState(): DurableConfirmationRuntimeState {
 }
 
 describe("live batch active identity wiring", () => {
+  it.each(["returned", "thrown", "cleanup"])("continues after a cleaned browser-open error (%s)", async (mode) => {
+    const directory = await mkdtemp(join(tmpdir(), "batch-open-retry-"));
+    const applicant = localApplicant("open-retry", "X1234567L", true);
+    const slots: unknown[] = [];
+    const complete = vi.fn();
+    const runAttempt = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      const slot = args[11]!.slot!;
+      slots.push(slot);
+      if (slots.length === 1) {
+        try {
+          await slot.run({ caseId: "open-retry", runId: "first" }, async () => {
+            const failure = new Error("EXIT_IP_REQUEST_TIMEOUT");
+            if (mode === "cleanup") Object.assign(failure, {
+              cleanupUncertain: true,
+              pendingCleanupOwner: {
+                close: vi.fn().mockRejectedValueOnce(new Error("ADSPOWER_STOP_BUSY"))
+                  .mockResolvedValue(undefined),
+              },
+            });
+            throw failure;
+          });
+        } catch (error) {
+          if (mode === "thrown") throw error;
+          return { outcome: "OTHER_FAILURE" as const };
+        }
+      }
+      return { outcome: "STOPPED_AT_CHECKPOINT" as const };
+    });
+    try {
+      await runBatch(
+        new ApplicantStatusStore(join(directory, "applicants.json")),
+        new AppointmentStatusStore(join(directory, "appointments")),
+        null, directory, {
+          loadSettings: async () => ({
+            schemaVersion: 2,
+            runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+            network: { mode: "direct-then-proxy", routeCooldownSeconds: 300 },
+            profiles: { maxProfiles: 15, protectedIds: [] },
+            autoVerification: { username: "", apiKey: "" }, discordWebhook: "", debug: false,
+          }),
+          readApplicants: async () => ({ applicants: [applicant] }),
+          buildWork: async () => [{
+            id: applicant.id, applicant, applicantFingerprint: applicantCaseFingerprint(applicant),
+            appointmentStatus: null, documentNumber: applicant.documentNumber,
+            routing: { mode: "CREATE_NEW" as const }, confirmationPending: false, targetIndex: 0,
+          }],
+          readProxyEntries: async () => ["http://127.0.0.1:19001"],
+          createDiscord: () => null, runOne: runAttempt, writeComplete: complete,
+        },
+      );
+      expect(runAttempt).toHaveBeenCalledTimes(2);
+      expect(slots[1]).not.toBe(slots[0]);
+      expect(complete).toHaveBeenCalledOnce();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  it("keeps a cleaned browser-open failure retryable and removes the failed slot", async () => {
+    const primary = new Error("EXIT_IP_REQUEST_TIMEOUT");
+    const slot = {
+      workerId: 1, primaryFailure: primary,
+      close: vi.fn(async () => undefined),
+    };
+    const browserSlots = new Map([[1, slot as never]]);
+    const primaryFailures = new Map<number, unknown>([[1, primary]]);
+    await expect(closeResidentSlotAfterFailure(slot as never, {
+      browserSlots, primaryFailures, primaryError: primary,
+    })).rejects.toBe(primary);
+    expect(slot.close).toHaveBeenCalledOnce();
+    expect(browserSlots.size).toBe(0);
+    expect(primaryFailures.size).toBe(0);
+  });
+  it("surfaces resident slot cleanup failure instead of completing normally", async () => {
+    const slot = {
+      close: vi.fn()
+        .mockRejectedValueOnce(new Error("RESIDENT_CLOSE_FAILED"))
+        .mockResolvedValue(undefined),
+      workerId: 1,
+      adsPowerProfileId: "profile-cleanup",
+      runtime: null,
+    };
+
+    await expect(closeResidentBrowserSlots(new Map([[1, slot as never]])))
+      .rejects.toThrow("RESIDENT_CLOSE_FAILED");
+    await expect(latestLiveBrowserRetention.closeAll()).resolves.toBeUndefined();
+  });
+
+  it("reports both a non-NO_SLOTS primary result and its cleanup failure", async () => {
+    const primary = { outcome: "ACTION_REQUIRED" as const };
+    const cleanup = new Error("ADSPOWER_API_REMOTE_ERROR");
+    const report: string[] = [];
+    const slot = {
+      close: vi.fn()
+        .mockRejectedValueOnce(cleanup)
+        .mockResolvedValue(undefined),
+      workerId: 1,
+      adsPowerProfileId: "profile-cleanup-primary",
+      runtime: null,
+    };
+
+    await expect(closeResidentBrowserSlots(
+      new Map([[1, slot as never]]),
+      { primaryFailures: new Map([[1, primary]]), report: (line) => report.push(line) },
+    )).rejects.toBe(cleanup);
+    expect(report).toEqual([
+      '{"phase":"BATCH_CLEANUP","event":"RESIDENT_BROWSER_SLOT_CLEANUP_FAILED","worker":1,"reason":"ADSPOWER_API_REMOTE_ERROR","primaryReason":"ATTEMPT_ACTION_REQUIRED"}',
+    ]);
+    await expect(latestLiveBrowserRetention.closeAll()).resolves.toBeUndefined();
+  });
+
+  it("journals a route as uncertain when a resident slot cannot be closed", async () => {
+    const markCleanupUncertain = vi.fn();
+    const slot = {
+      close: vi.fn()
+        .mockRejectedValueOnce(new Error("RESIDENT_CLOSE_UNPROVEN"))
+        .mockResolvedValue(undefined),
+      workerId: 1,
+      adsPowerProfileId: null,
+      runtime: null,
+      routeLease: {
+        leaseId: "lease-uncertain",
+        route: { fingerprint: () => "route-uncertain" },
+      },
+    };
+
+    try {
+      await expect(closeResidentBrowserSlots(
+        new Map([[1, slot as never]]),
+        { routeStateStore: { markCleanupUncertain } },
+      )).rejects.toThrow("RESIDENT_CLOSE_UNPROVEN");
+
+      expect(markCleanupUncertain).toHaveBeenCalledWith("route-uncertain", "lease-uncertain");
+    } finally {
+      await expect(latestLiveBrowserRetention.closeAll()).resolves.toBeUndefined();
+    }
+  });
+
+  it("reuses one production resident browser slot across NO_SLOTS applicant rotation", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-resident-wiring-"));
+    const firstApplicant = localApplicant("resident-a", "X1234567L", true);
+    const secondApplicant = localApplicant("resident-b", "X2345678T", true);
+    const attempts: Array<{
+      readonly workerId: number;
+      readonly applicant: string;
+      readonly at: number;
+      readonly profileId: string;
+      readonly routeId: string;
+    }> = [];
+    const initialBindings: Array<{ readonly caseId: string; readonly runId: string }> = [];
+    const reboundBindings: Array<{ readonly caseId: string; readonly runId: string }> = [];
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
+    let releaseFirst!: () => void;
+    const firstReleased = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let completedRuns = 0;
+    let markFirstRunFinished!: () => void;
+    const firstRunFinished = new Promise<void>((resolve) => {
+      markFirstRunFinished = resolve;
+    });
+    let runtimeReadyForRebind = false;
+    let runtimeClosed = false;
+    const noSlotsSession = (applicantId: string, routeId: string) => ({
+      page: vi.fn(async () => {
+        attempts.push({
+          workerId: 1,
+          applicant: applicantId,
+          at: Date.now(),
+          profileId: "profile-resident-1",
+          routeId,
+        });
+        if (attempts.length === 1) {
+          markFirstStarted();
+          await firstReleased;
+        }
+        throw new LiveNavigationError("NO_SLOTS");
+      }),
+    });
+    const runtime = {
+      adsPowerProfileId: "profile-resident-1",
+      openRun: vi.fn(async (binding: { readonly caseId: string; readonly runId: string }) => {
+        if (runtimeClosed) throw new Error("RUNTIME_REBIND_AFTER_CLOSE");
+        if (!runtimeReadyForRebind) throw new Error("RUNTIME_REBIND_BEFORE_RESET");
+        runtimeReadyForRebind = false;
+        reboundBindings.push(binding);
+        return noSlotsSession(secondApplicant.id, "DIRECT");
+      }),
+      resetForReuse: vi.fn(async () => {
+        if (runtimeClosed) throw new Error("RUNTIME_RESET_AFTER_CLOSE");
+        runtimeReadyForRebind = true;
+      }),
+      close: vi.fn(async () => {
+        runtimeClosed = true;
+      }),
+    };
+    const openFreshRuntime = vi.fn(async (input: {
+      readonly route: { readonly id: string };
+      readonly binding: { readonly caseId: string; readonly runId: string };
+    }) => {
+      initialBindings.push(input.binding);
+      return {
+        session: noSlotsSession(firstApplicant.id, input.route.id),
+        runtime,
+      };
+    });
+    const runOneWithRuntime = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      const [applicant, routeLease, signal, runUntil, settings, applicantStore,
+        appointmentStore, discord, autoVerification, debugModeState, workerId,
+        dependencies] = args;
+      const result = await runOne(
+        applicant,
+        routeLease,
+        signal,
+        runUntil,
+        settings,
+        applicantStore,
+        appointmentStore,
+        discord,
+        autoVerification,
+        debugModeState,
+        workerId,
+        {
+          ...(dependencies ?? {}),
+          openLiveBrowserRuntime: openFreshRuntime as never,
+        },
+      );
+      completedRuns += 1;
+      if (completedRuns === 1) markFirstRunFinished();
+      if (completedRuns === 2) process.emit("SIGINT");
+      return result;
+    });
+    const applicants = [firstApplicant, secondApplicant];
+    const work = applicants.map((applicant) => ({
+      id: applicant.id,
+      applicant,
+      applicantFingerprint: applicantCaseFingerprint(applicant),
+      appointmentStatus: null,
+      documentNumber: applicant.documentNumber,
+      routing: { mode: "CREATE_NEW" as const },
+      confirmationPending: false,
+      targetIndex: 0,
+    }));
+    const settings = {
+      schemaVersion: 2,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      network: { mode: "direct-only" as const, routeCooldownSeconds: 900 },
+      profiles: { maxProfiles: 15, protectedIds: [] },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    } as const;
+    try {
+      const running = runBatch(
+        new ApplicantStatusStore(join(directory, "applicants.json")),
+        new AppointmentStatusStore(join(directory, "appointments")),
+        null,
+        directory,
+        {
+          loadSettings: async () => settings,
+          readApplicants: async () => ({ applicants }),
+          buildWork: async () => work,
+          createDiscord: () => null,
+          runOne: runOneWithRuntime,
+          writeComplete: vi.fn(),
+        },
+      );
+
+      const runningOutcome = running.then(
+        () => ({ status: "fulfilled" as const }),
+        (error: unknown) => ({ status: "rejected" as const, error }),
+      );
+      const startedOrFinished = await Promise.race([
+        firstStarted.then(() => ({ kind: "started" as const })),
+        runningOutcome.then((result) => ({ kind: "finished" as const, result })),
+      ]);
+      if (startedOrFinished.kind === "finished") {
+        if (startedOrFinished.result.status === "rejected") {
+          throw startedOrFinished.result.error;
+        }
+        throw new Error("BATCH_COMPLETED_BEFORE_FIRST_ATTEMPT");
+      }
+      expect(runtime.close).not.toHaveBeenCalled();
+      releaseFirst();
+      const firstRunOrFailure = await Promise.race([
+        firstRunFinished.then(() => ({ kind: "first-run-finished" as const })),
+        runningOutcome.then((result) => ({ kind: "batch-finished" as const, result })),
+      ]);
+      if (firstRunOrFailure.kind === "batch-finished") {
+        if (firstRunOrFailure.result.status === "rejected") {
+          throw firstRunOrFailure.result.error;
+        }
+        throw new Error("BATCH_COMPLETED_BEFORE_FIRST_RUN");
+      }
+      expect(runtime.close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(attempts).toHaveLength(1);
+      expect(runtime.close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      const completed = await runningOutcome;
+      if (completed.status === "rejected") throw completed.error;
+
+      expect(openFreshRuntime).toHaveBeenCalledTimes(1);
+      expect(initialBindings).toHaveLength(1);
+      expect(runtime.openRun).toHaveBeenCalledTimes(1);
+      expect(reboundBindings).toHaveLength(1);
+      // There are two slot/open-entry calls: one fresh runtime creation and
+      // one owner rebind. The first entry is returned by the fresh opener and
+      // therefore is not a second runtime.openRun call.
+      expect(initialBindings.length + reboundBindings.length).toBe(2);
+      expect(initialBindings[0]?.caseId).not.toBe(reboundBindings[0]?.caseId);
+      expect(initialBindings[0]?.runId).not.toBe(reboundBindings[0]?.runId);
+      expect(runtime.resetForReuse).toHaveBeenCalledTimes(2);
+      expect(runtime.close).toHaveBeenCalledOnce();
+      expect(new Set([
+        ...initialBindings.map(({ runId }) => runId),
+        ...reboundBindings.map(({ runId }) => runId),
+      ]).size).toBe(2);
+      expect(attempts).toEqual([
+        {
+          workerId: 1,
+          applicant: "resident-a",
+          at: 0,
+          profileId: "profile-resident-1",
+          routeId: "DIRECT",
+        },
+        {
+          workerId: 1,
+          applicant: "resident-b",
+          at: 60_000,
+          profileId: "profile-resident-1",
+          routeId: "DIRECT",
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("gives one applicant five independent production resident worker slots", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-worker-wiring-"));
+    const applicant = localApplicant("parallel-applicant", "X1234567L", true);
+    const previousCwd = process.cwd();
+    const attempts: Array<{
+      readonly workerId: number;
+      readonly applicant: string;
+      readonly routeId: string;
+      readonly profileId: string;
+    }> = [];
+    const runtimes: Array<{
+      readonly adsPowerProfileId: string;
+      readonly openRun: ReturnType<typeof vi.fn>;
+      readonly resetForReuse: ReturnType<typeof vi.fn>;
+      readonly close: ReturnType<typeof vi.fn>;
+    }> = [];
+    const enteredWorkers = new Set<number>();
+    let activeAttempts = 0;
+    let peakActiveAttempts = 0;
+    let releaseAllWorkers!: () => void;
+    const allWorkersEntered = new Promise<void>((resolve) => {
+      releaseAllWorkers = resolve;
+    });
+    const observedWorkerByRoute = new Map<string, number>();
+    let barrierFailure: Error | null = null;
+    const barrierTimeout = setTimeout(() => {
+      barrierFailure = new Error("FIVE_WORKER_BARRIER_TIMEOUT");
+      releaseAllWorkers();
+    }, 5_000);
+    let profileSequence = 0;
+    const openFreshRuntime = vi.fn(async (input: {
+      readonly route: { readonly id: string };
+      readonly binding: { readonly caseId: string; readonly runId: string };
+    }) => {
+      profileSequence += 1;
+      const profileId = `profile-worker-${profileSequence}`;
+      const runtime = {
+        adsPowerProfileId: profileId,
+        openRun: vi.fn(async (binding: { readonly caseId: string; readonly runId: string }) => ({
+          binding,
+        })),
+        resetForReuse: vi.fn(async () => undefined),
+        close: vi.fn(async () => undefined),
+      };
+      runtimes.push(runtime);
+      return {
+        session: {
+          page: vi.fn(async () => {
+            const workerId = observedWorkerByRoute.get(input.route.id);
+            if (workerId === undefined) throw new Error("WORKER_ID_NOT_WIRED");
+            attempts.push({
+              workerId,
+              applicant: applicant.id,
+              routeId: input.route.id,
+              profileId,
+            });
+            enteredWorkers.add(workerId);
+            activeAttempts += 1;
+            peakActiveAttempts = Math.max(peakActiveAttempts, activeAttempts);
+            if (enteredWorkers.size === 5) releaseAllWorkers();
+            await allWorkersEntered;
+            activeAttempts -= 1;
+            throw new LiveNavigationError("NO_SLOTS");
+          }),
+        },
+        runtime,
+      };
+    });
+    let completedRuns = 0;
+    const runOneWithRuntime = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      const [candidate, routeLease, signal, runUntil, settings, applicantStore,
+        appointmentStore, discord, autoVerification, debugModeState, workerId,
+        dependencies] = args;
+      if (workerId === undefined) throw new Error("WORKER_ID_NOT_WIRED");
+      observedWorkerByRoute.set(routeLease.route.id, workerId);
+      const result = await runOne(
+        candidate,
+        routeLease,
+        signal,
+        runUntil,
+        settings,
+        applicantStore,
+        appointmentStore,
+        discord,
+        autoVerification,
+        debugModeState,
+        workerId,
+        {
+          ...(dependencies ?? {}),
+          openLiveBrowserRuntime: openFreshRuntime as never,
+        },
+      );
+      completedRuns += 1;
+      if (completedRuns === 5) process.emit("SIGINT");
+      return result;
+    });
+    const settings = {
+      schemaVersion: 2,
+      runtime: { concurrentBrowsers: 5, caseLimit: null, attemptIntervalSeconds: 0 },
+      network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
+      profiles: { maxProfiles: 15, protectedIds: [] },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    } as const;
+    const work = [{
+      id: applicant.id,
+      applicant,
+      applicantFingerprint: applicantCaseFingerprint(applicant),
+      appointmentStatus: null,
+      documentNumber: applicant.documentNumber,
+      routing: { mode: "CREATE_NEW" as const },
+      confirmationPending: false,
+      targetIndex: 0,
+    }];
+    try {
+      await writeFile(
+        join(directory, "proxies.local.txt"),
+        [18001, 18002, 18003, 18004, 18005]
+          .map((port) => `http://127.0.0.1:${port}`)
+          .join("\n") + "\n",
+        "utf8",
+      );
+      process.chdir(directory);
+      await runBatch(
+        new ApplicantStatusStore(join(directory, "applicants.json")),
+        new AppointmentStatusStore(join(directory, "appointments")),
+        null,
+        directory,
+        {
+          loadSettings: async () => settings,
+          readApplicants: async () => ({ applicants: [applicant] }),
+          buildWork: async () => work,
+          createDiscord: () => null,
+          runOne: runOneWithRuntime,
+          writeComplete: vi.fn(),
+        },
+      );
+
+      expect(barrierFailure).toBeNull();
+      expect(enteredWorkers).toEqual(new Set([1, 2, 3, 4, 5]));
+      expect(peakActiveAttempts).toBe(5);
+      expect(activeAttempts).toBe(0);
+      expect(attempts).toHaveLength(5);
+      expect([...observedWorkerByRoute.entries()].sort(([left], [right]) =>
+        left.localeCompare(right)
+      )).toEqual([
+        ["PROXY_1", 1],
+        ["PROXY_2", 2],
+        ["PROXY_3", 3],
+        ["PROXY_4", 4],
+        ["PROXY_5", 5],
+      ]);
+      expect(new Set(attempts.map(({ workerId }) => workerId))).toEqual(
+        new Set([1, 2, 3, 4, 5]),
+      );
+      expect(new Set(attempts.map(({ applicant: id }) => id))).toEqual(
+        new Set([applicant.id]),
+      );
+      expect(new Set(attempts.map(({ routeId }) => routeId)).size).toBe(5);
+      expect(new Set(attempts.map(({ profileId }) => profileId)).size).toBe(5);
+      expect(openFreshRuntime).toHaveBeenCalledTimes(5);
+      expect(runtimes.every(({ close }) => close.mock.calls.length === 1)).toBe(true);
+    } finally {
+      clearTimeout(barrierTimeout);
+      process.chdir(previousCwd);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts the real batch coordinator when run-until returns a checkpoint result", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-checkpoint-"));
+    const applicant = localApplicant("checkpoint", "X1234567L", true);
+    const fingerprintValue = applicantCaseFingerprint(applicant);
+    const completed: unknown[] = [];
+    const runOneStub = vi.fn(async (..._args: Parameters<typeof runOne>) => ({
+      outcome: "STOPPED_AT_CHECKPOINT" as const,
+    }));
+    try {
+      await runBatch(
+        new ApplicantStatusStore(join(directory, "applicants.json")),
+        new AppointmentStatusStore(join(directory, "appointments")),
+        "OPTIONS",
+        directory,
+        {
+          loadSettings: async () => ({
+            schemaVersion: 2,
+            runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+            network: { mode: "direct-only", routeCooldownSeconds: 1 },
+            profiles: { maxProfiles: 15, protectedIds: [] },
+            autoVerification: { username: "", apiKey: "" },
+            discordWebhook: "",
+            debug: false,
+          }),
+          readApplicants: async () => ({ applicants: [applicant] }),
+          buildWork: async () => [{
+            id: applicant.id,
+            applicant,
+            applicantFingerprint: fingerprintValue,
+            appointmentStatus: null,
+            documentNumber: applicant.documentNumber,
+            routing: { mode: "CREATE_NEW" as const },
+            confirmationPending: false,
+            targetIndex: 0,
+          }],
+          createDiscord: () => null,
+          runOne: runOneStub,
+          writeComplete: (value) => completed.push(value),
+        },
+      );
+
+      expect(runOneStub).toHaveBeenCalledOnce();
+      expect(completed).toHaveLength(1);
+      expect(completed[0]).toMatchObject({ stopped: true, remainingCount: 1 });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans retained browsers through real batch fatal wiring and preserves the fatal", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-fatal-"));
+    const applicant = localApplicant("fatal", "X1234567L", true);
+    const fingerprintValue = applicantCaseFingerprint(applicant);
+    const fatal = new AdsPowerProfileCapacityError();
+    const closeAll = vi.fn(async () => undefined);
+    const runOneStub = vi.fn(async (..._args: Parameters<typeof runOne>): Promise<never> => {
+      throw fatal;
+    });
+    try {
+      await expect(runBatch(
+        new ApplicantStatusStore(join(directory, "applicants.json")),
+        new AppointmentStatusStore(join(directory, "appointments")),
+        null,
+        directory,
+        {
+          loadSettings: async () => ({
+            schemaVersion: 2,
+            runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+            network: { mode: "direct-only", routeCooldownSeconds: 1 },
+            profiles: { maxProfiles: 15, protectedIds: [] },
+            autoVerification: { username: "", apiKey: "" },
+            discordWebhook: "",
+            debug: false,
+          }),
+          readApplicants: async () => ({ applicants: [applicant] }),
+          buildWork: async () => [{
+            id: applicant.id,
+            applicant,
+            applicantFingerprint: fingerprintValue,
+            appointmentStatus: null,
+            documentNumber: applicant.documentNumber,
+            routing: { mode: "CREATE_NEW" as const },
+            confirmationPending: false,
+            targetIndex: 0,
+          }],
+          createDiscord: () => null,
+          runOne: runOneStub,
+          retention: { closeAll },
+          writeComplete: vi.fn(),
+        },
+      )).rejects.toBe(fatal);
+      expect(runOneStub).toHaveBeenCalledOnce();
+      expect(closeAll).toHaveBeenCalledOnce();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rethrows the original fatal after retained-browser cleanup", async () => {
+    const fatal = new Error("PERSISTENT_PROFILE_CAPACITY_EXHAUSTED");
+    const closeAll = vi.fn(async () => undefined);
+
+    await expect(cleanupRetainedBrowsersAfterFatal(fatal, {
+      retention: { closeAll },
+    })).rejects.toBe(fatal);
+    expect(closeAll).toHaveBeenCalledOnce();
+  });
+
+  it("records cleanup failure without replacing the original fatal", async () => {
+    const fatal = new Error("PERSISTENT_PROFILE_CAPACITY_EXHAUSTED");
+    const report: string[] = [];
+    const closeAll = vi.fn(async () => {
+      throw new Error("socket closed");
+    });
+
+    await expect(cleanupRetainedBrowsersAfterFatal(fatal, {
+      retention: { closeAll },
+      report: (line) => report.push(line),
+    })).rejects.toBe(fatal);
+    expect(report).toEqual([
+      '{"phase":"BATCH_CLEANUP","event":"RETAINED_BROWSER_CLEANUP_FAILED","reason":"RETAINED_BROWSER_CLEANUP_FAILED","primaryReason":"PERSISTENT_PROFILE_CAPACITY_EXHAUSTED"}',
+    ]);
+  });
+
+  it("reports the primary fatal and cleanup error as separate causes", async () => {
+    const fatal = new FatalBatchAttemptError("RESIDENT_BROWSER_OPEN_FAILED");
+    const report: string[] = [];
+    const closeAll = vi.fn(async () => {
+      throw new Error("ADSPOWER_API_REMOTE_ERROR");
+    });
+
+    await expect(cleanupRetainedBrowsersAfterFatal(fatal, {
+      retention: { closeAll },
+      report: (line) => report.push(line),
+    })).rejects.toBe(fatal);
+    expect(report).toEqual([
+      '{"phase":"BATCH_CLEANUP","event":"RETAINED_BROWSER_CLEANUP_FAILED","reason":"ADSPOWER_API_REMOTE_ERROR","primaryReason":"RESIDENT_BROWSER_OPEN_FAILED"}',
+    ]);
+  });
+
+  it("closes and unregisters a resident slot when owner binding fails", async () => {
+    const slot = {
+      close: vi.fn(async () => undefined),
+      workerId: 1,
+      primaryFailure: null,
+      routeLease: {
+        leaseId: "lease-bind-failure",
+        route: { fingerprint: () => "route-bind-failure" },
+      },
+    };
+    const browserSlots = new Map<number, never>([[1, slot as never]]);
+    const primary = new Error("ROUTE_OWNER_BIND_FAILED");
+
+    await expect(closeResidentSlotAfterFailure(slot as never, {
+      browserSlots,
+      primaryError: primary,
+      bindOwner: () => { throw new Error("STATE_STORE_BUSY"); },
+    })).rejects.toBe(primary);
+
+    expect(slot.close).toHaveBeenCalledOnce();
+    expect(browserSlots).not.toHaveProperty("1");
+    expect(
+      (primary as Error & { readonly cleanupCause?: unknown }).cleanupCause ??
+      primary.cause,
+    ).toBeInstanceOf(Error);
+  });
+
+  it("keeps a resident slot held when exception cleanup cannot prove closure", async () => {
+    const cleanup = new Error("CDP_STILL_CONNECTED");
+    const slot = {
+      close: vi.fn(async () => { throw cleanup; }),
+      workerId: 1,
+      primaryFailure: null,
+      routeLease: {
+        leaseId: "lease-close-failure",
+        route: { fingerprint: () => "route-close-failure" },
+      },
+    };
+    const browserSlots = new Map<number, never>([[1, slot as never]]);
+    const marked = vi.fn();
+
+    await expect(closeResidentSlotAfterFailure(slot as never, {
+      browserSlots,
+      primaryError: new Error("TARGET_ADVANCE_FAILED"),
+      routeStateStore: { markCleanupUncertain: marked },
+    })).rejects.toMatchObject({
+      message: "RESIDENT_BROWSER_SLOT_CLEANUP_FAILED",
+      cleanupCause: cleanup,
+    });
+
+    expect(browserSlots.get(1)).toBe(slot);
+    expect(marked).toHaveBeenCalledWith("route-close-failure", "lease-close-failure");
+  });
+
+  it("keeps the first attempt failure when resident slot cleanup also fails", () => {
+    const primary = new Error("ADSPOWER_CONTEXT_GONE");
+    const cleanup = new Error("ADSPOWER_API_REMOTE_ERROR");
+    const failure = residentSlotCleanupFailure(primary, cleanup);
+    expect(failure).toBeInstanceOf(BatchAttemptCleanupFailure);
+
+    expect(failure.message).toBe("RESIDENT_BROWSER_SLOT_CLEANUP_FAILED");
+    expect(failure.cause).toBe(primary);
+    expect((failure as Error & { readonly cleanupCause?: unknown }).cleanupCause)
+      .toBe(cleanup);
+  });
+
+  it("keeps confirmation persistence failures fatal when cleanup also fails", () => {
+    const primary = new FatalBatchAttemptError("CONFIRMATION_STATUS_PERSIST_FAILED");
+    const failure = residentSlotCleanupFailure(primary, new Error("ADSPOWER_STOP_UNPROVEN"));
+    expect(failure).toBeInstanceOf(FatalBatchAttemptError);
+    expect(failure.cause).toBe(primary);
+  });
+
+  it("keeps a non-NO_SLOTS attempt result as primary when resident cleanup fails", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-attempt-cleanup-"));
+    const applicant = localApplicant("attempt-cleanup", "X1234567L", true);
+    const fingerprintValue = applicantCaseFingerprint(applicant);
+    const cleanup = new Error("ADSPOWER_API_REMOTE_ERROR");
+    const attempt = { outcome: "ACTION_REQUIRED" as const };
+    let cleanupCalls = 0;
+    let allowCleanup = false;
+    const runOneStub = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      const dependencies = args[11] as {
+        readonly slot?: {
+          run(binding: { caseId: string; runId: string }, open: () => Promise<unknown>): Promise<unknown>;
+        };
+      };
+      const runtime = {
+        openRun: vi.fn(async () => ({})),
+        resetForReuse: vi.fn(async () => undefined),
+        close: vi.fn(async () => {
+          if (allowCleanup) return;
+          cleanupCalls += 1;
+          if (cleanupCalls === 2) process.emit("SIGINT");
+          throw cleanup;
+        }),
+      };
+      await dependencies.slot!.run(
+        { caseId: "case-attempt-cleanup", runId: "run-attempt-cleanup" },
+        async () => ({ session: {}, runtime }),
+      );
+      return attempt;
+    });
+
+    try {
+      let thrown: unknown;
+      try {
+        await runBatch(
+          new ApplicantStatusStore(join(directory, "applicants.json")),
+          new AppointmentStatusStore(join(directory, "appointments")),
+          null,
+          directory,
+          {
+            loadSettings: async () => ({
+              schemaVersion: 2,
+              runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+              network: { mode: "direct-only", routeCooldownSeconds: 1 },
+              profiles: { maxProfiles: 15, protectedIds: [] },
+              autoVerification: { username: "", apiKey: "" },
+              discordWebhook: "",
+              debug: false,
+            }),
+            readApplicants: async () => ({ applicants: [applicant] }),
+            buildWork: async () => [{
+              id: applicant.id,
+              applicant,
+              applicantFingerprint: fingerprintValue,
+              appointmentStatus: null,
+              documentNumber: applicant.documentNumber,
+              routing: { mode: "CREATE_NEW" as const },
+              confirmationPending: false,
+              targetIndex: 0,
+            }],
+            createDiscord: () => null,
+            runOne: runOneStub,
+            writeComplete: vi.fn(),
+          },
+        );
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toBe(cleanup);
+      expect(cleanupCalls).toBeGreaterThanOrEqual(2);
+      expect(runOneStub).toHaveBeenCalledOnce();
+    } finally {
+      allowCleanup = true;
+      await latestLiveBrowserRetention.closeAll();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("persists PROXY_NO_RESPONSE before a resident close failure can abort the batch", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-proxy-cleanup-"));
+    const applicant = localApplicant("proxy-cleanup", "X1234567L", true);
+    const fingerprintValue = applicantCaseFingerprint(applicant);
+    const cleanup = new Error("PROXY_SLOT_CLOSE_UNPROVEN");
+    let cleanupCalls = 0;
+    let allowCleanup = false;
+    const stateBeforeCleanup: {
+      current: { readonly routes?: readonly Record<string, unknown>[] } | null;
+    } = { current: null };
+    const completed: Array<{ readonly routes: readonly unknown[] }> = [];
+    const runOneStub = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      const dependencies = args[11] as {
+        readonly slot?: {
+          run(
+            binding: { caseId: string; runId: string },
+            open: () => Promise<unknown>,
+          ): Promise<unknown>;
+        };
+      };
+      if (dependencies.slot === undefined) throw new Error("RESIDENT_SLOT_NOT_WIRED");
+      const runtime = {
+        openRun: vi.fn(async () => ({})),
+        resetForReuse: vi.fn(async () => undefined),
+        close: vi.fn(async () => {
+          if (allowCleanup) return;
+          stateBeforeCleanup.current = JSON.parse(await readFile(join(
+            directory,
+            "cita-huellas-assistant",
+            "network",
+            "route-state.json",
+          ), "utf8")) as typeof stateBeforeCleanup.current;
+          cleanupCalls += 1;
+          if (cleanupCalls === 2) process.emit("SIGINT");
+          throw cleanup;
+        }),
+      };
+      await dependencies.slot.run(
+        { caseId: "case-proxy-cleanup", runId: "run-proxy-cleanup" },
+        async () => ({ session: {}, runtime }),
+      );
+      return { outcome: "PROXY_NO_RESPONSE" as const };
+    });
+    const settings = {
+      schemaVersion: 2,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
+      profiles: { maxProfiles: 15, protectedIds: [] },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    } as const;
+    try {
+      let thrown: unknown;
+      try {
+        await runBatch(
+          new ApplicantStatusStore(join(directory, "applicants.json")),
+          new AppointmentStatusStore(join(directory, "appointments")),
+          null,
+          directory,
+          {
+            loadSettings: async () => settings,
+            readApplicants: async () => ({ applicants: [applicant] }),
+            buildWork: async () => [{
+              id: applicant.id,
+              applicant,
+              applicantFingerprint: fingerprintValue,
+              appointmentStatus: null,
+              documentNumber: applicant.documentNumber,
+              routing: { mode: "CREATE_NEW" as const },
+              confirmationPending: false,
+              targetIndex: 0,
+            }],
+            createDiscord: () => null,
+            runOne: runOneStub,
+            readProxyEntries: async () => ["http://proxy-cleanup.test:8080"],
+            writeComplete: (value: typeof completed[number]) => completed.push(value),
+          } as never,
+        );
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toBe(cleanup);
+
+      expect(stateBeforeCleanup.current?.routes?.[0]).toMatchObject({
+        state: "DISABLED",
+        cleanupUncertain: true,
+      });
+      expect(completed[0]?.routes).toEqual([
+        expect.objectContaining({
+          id: "PROXY_1",
+          state: "DISABLED",
+          cooldownUntil: null,
+          cleanupUncertain: true,
+        }),
+      ]);
+      const route = createLiveNetworkRoutes(["http://proxy-cleanup.test:8080"], {
+        includeDirect: false,
+      })[0]!;
+      const store = new LiveNetworkRouteStateStore(join(
+        directory,
+        "cita-huellas-assistant",
+        "network",
+        "route-state.json",
+      ));
+      const restored = await store.restore([route], async () => "UNKNOWN");
+      expect(restored[0]).toMatchObject({ state: "DISABLED", cooldownUntil: null });
+      expect(new LiveNetworkRoutePool([route], {
+        initialState: restored,
+      }).acquire()).toBeNull();
+    } finally {
+      allowCleanup = true;
+      await latestLiveBrowserRetention.closeAll();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps an old uncertain route isolated when replacement-slot cleanup fails", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-old-slot-cleanup-"));
+    const applicant = localApplicant("old-slot-cleanup", "X1234567L", true);
+    const fingerprintValue = applicantCaseFingerprint(applicant);
+    const cleanup = new Error("OLD_SLOT_CLOSE_UNPROVEN");
+    let cleanupCalls = 0;
+    let allowCleanup = false;
+    const attempts: string[] = [];
+    let attemptCount = 0;
+    const runOneStub = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      const routeLease = args[1];
+      const dependencies = args[11] as {
+        readonly slot?: {
+          run(
+            binding: { caseId: string; runId: string },
+            open: () => Promise<unknown>,
+          ): Promise<unknown>;
+        };
+      };
+      attemptCount += 1;
+      attempts.push(routeLease.route.id);
+      if (dependencies.slot === undefined) throw new Error("RESIDENT_SLOT_NOT_WIRED");
+      const runtime = {
+        adsPowerProfileId: "old-slot-profile",
+        openRun: vi.fn(async () => ({})),
+        resetForReuse: vi.fn(async () => undefined),
+        close: vi.fn(async () => {
+          if (allowCleanup) return;
+          cleanupCalls += 1;
+          if (cleanupCalls === 2) process.emit("SIGINT");
+          throw cleanup;
+        }),
+      };
+      await dependencies.slot.run(
+        { caseId: `case-old-slot-${attemptCount}`, runId: `run-old-slot-${attemptCount}` },
+        async () => ({ session: {}, runtime }),
+      );
+      return { outcome: "SHADOW_BAN" as const };
+    });
+    const settings = {
+      schemaVersion: 2,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
+      profiles: { maxProfiles: 15, protectedIds: [] },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    } as const;
+    try {
+      await expect(runBatch(
+        new ApplicantStatusStore(join(directory, "applicants.json")),
+        new AppointmentStatusStore(join(directory, "appointments")),
+        null,
+        directory,
+        {
+          loadSettings: async () => settings,
+          readApplicants: async () => ({ applicants: [applicant] }),
+          buildWork: async () => [{
+            id: applicant.id,
+            applicant,
+            applicantFingerprint: fingerprintValue,
+            appointmentStatus: null,
+            documentNumber: applicant.documentNumber,
+            routing: { mode: "CREATE_NEW" as const },
+            confirmationPending: false,
+            targetIndex: 0,
+          }],
+          createDiscord: () => null,
+          runOne: runOneStub,
+          readProxyEntries: async () => [
+            "http://old-slot-route.test:8080",
+            "http://replacement-route.test:8080",
+          ],
+          writeComplete: vi.fn(),
+        } as never,
+      )).rejects.toBe(cleanup);
+
+      expect(attempts).toEqual(["PROXY_1"]);
+      const routes = createLiveNetworkRoutes([
+        "http://old-slot-route.test:8080",
+        "http://replacement-route.test:8080",
+      ], { includeDirect: false });
+      const store = new LiveNetworkRouteStateStore(join(
+        directory,
+        "cita-huellas-assistant",
+        "network",
+        "route-state.json",
+      ));
+      const restored = await store.restore(routes, async () => "UNKNOWN");
+      expect(restored.find(({ id }) => id === "PROXY_1")).toMatchObject({
+        state: "COOLDOWN",
+        cleanupUncertain: true,
+      });
+      const persisted = JSON.parse(await readFile(join(
+        directory,
+        "cita-huellas-assistant",
+        "network",
+        "route-state.json",
+      ), "utf8")) as {
+        readonly routes: readonly Record<string, unknown>[];
+      };
+      expect(persisted.routes.find(({ id }) => id === "PROXY_1"))
+        .toMatchObject({
+          cleanupUncertain: true,
+          owner: { adsPowerProfileId: "old-slot-profile" },
+        });
+      expect(restored.find(({ id }) => id === "PROXY_2")).toMatchObject({
+        state: "AVAILABLE",
+      });
+      expect(restored.find(({ id }) => id === "PROXY_2")?.cleanupUncertain)
+        .not.toBe(true);
+      expect(new LiveNetworkRoutePool(routes, {
+        initialState: restored,
+      }).acquire()?.route.id).toBe("PROXY_2");
+    } finally {
+      allowCleanup = true;
+      await latestLiveBrowserRetention.closeAll();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rotates applicant identity and preserves Shadow Ban evidence when profile cleanup fails", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-shadow-cleanup-"));
+    const applicant = localApplicant("shadow-cleanup", "X1234567L", true);
+    const fingerprintValue = applicantCaseFingerprint(applicant);
+    const cleanup = new Error("SHADOW_PROFILE_DELETE_UNPROVEN");
+    const evidence = {
+      operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
+      occurredAt: "26/08/2026 22:19:17",
+    };
+    const attempts: Array<{ readonly routeId: string; readonly document: string }> = [];
+    const events: Array<{
+      readonly outcome?: string;
+      readonly shadowBanEvidence?: unknown;
+      readonly cleanupUncertain?: boolean;
+      readonly cleanupFailure?: string;
+    }> = [];
+    const cleanupNotices: Array<{ readonly message: string }> = [];
+    let attemptCount = 0;
+    const runOneStub = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      const candidate = args[0] as {
+        readonly activeDocument: { readonly current: string };
+      };
+      const routeLease = args[1];
+      const dependencies = args[11] as {
+        readonly slot?: {
+          run(
+            binding: { caseId: string; runId: string },
+            open: () => Promise<unknown>,
+          ): Promise<unknown>;
+        };
+      };
+      attemptCount += 1;
+      attempts.push({ routeId: routeLease.route.id, document: candidate.activeDocument.current });
+      if (dependencies.slot === undefined) throw new Error("RESIDENT_SLOT_NOT_WIRED");
+      if (attemptCount === 1) {
+        const runtime = {
+          openRun: vi.fn(async () => ({})),
+          resetForReuse: vi.fn(async () => undefined),
+          close: vi.fn()
+            .mockRejectedValueOnce(cleanup)
+            .mockResolvedValue(undefined),
+        };
+        await dependencies.slot.run(
+          { caseId: "case-shadow-cleanup", runId: "run-shadow-cleanup" },
+          async () => ({ session: {}, runtime }),
+        );
+        return { outcome: "SHADOW_BAN" as const, shadowBanEvidence: evidence };
+      }
+      process.emit("SIGINT");
+      return { outcome: "STOPPED_AT_CHECKPOINT" as const };
+    });
+    const discord = {
+      initialize: vi.fn(async () => undefined),
+      heartbeat: vi.fn(async () => undefined),
+      attemptStarted: vi.fn(async () => undefined),
+      attemptFinished: vi.fn(async (
+        _applicantId: string,
+        outcome: string,
+        _delay: number,
+        shadowBanEvidence?: unknown,
+      ) => { events.push({ outcome, shadowBanEvidence }); }),
+      majorEvent: vi.fn(async (
+        _applicantId: string,
+        _type: string,
+        message: string,
+      ) => { cleanupNotices.push({ message }); }),
+      finishBatch: vi.fn(async () => undefined),
+    };
+    const settings = {
+      schemaVersion: 2,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
+      profiles: { maxProfiles: 15, protectedIds: [] },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    } as const;
+    try {
+      await runBatch(
+        new ApplicantStatusStore(join(directory, "applicants.json")),
+        new AppointmentStatusStore(join(directory, "appointments")),
+        null,
+        directory,
+        {
+          loadSettings: async () => settings,
+          readApplicants: async () => ({ applicants: [applicant] }),
+          buildWork: async () => [{
+            id: applicant.id,
+            applicant,
+            applicantFingerprint: fingerprintValue,
+            appointmentStatus: null,
+            documentNumber: applicant.documentNumber,
+            routing: { mode: "CREATE_NEW" as const },
+            confirmationPending: false,
+            targetIndex: 0,
+          }],
+          createDiscord: () => discord as never,
+          runOne: runOneStub,
+          readProxyEntries: async () => [
+            "http://shadow-cleanup-a.test:8080",
+            "http://shadow-cleanup-b.test:8080",
+          ],
+          writeComplete: vi.fn(),
+        } as never,
+      );
+
+      expect(attempts).toEqual([
+        { routeId: "PROXY_1", document: applicant.documentNumber },
+        { routeId: "PROXY_2", document: expect.any(String) },
+      ]);
+      expect(attempts[1]!.document).not.toBe(applicant.documentNumber);
+      expect(events).toContainEqual(expect.objectContaining({
+        outcome: "SHADOW_BAN",
+        shadowBanEvidence: evidence,
+      }));
+      expect(cleanupNotices).toContainEqual(expect.objectContaining({
+        message: expect.stringContaining("清理待确认"),
+      }));
+      const routes = createLiveNetworkRoutes([
+        "http://shadow-cleanup-a.test:8080",
+        "http://shadow-cleanup-b.test:8080",
+      ], { includeDirect: false });
+      const store = new LiveNetworkRouteStateStore(join(
+        directory,
+        "cita-huellas-assistant",
+        "network",
+        "route-state.json",
+      ));
+      const restored = await store.restore(routes, async () => "UNKNOWN");
+      expect(restored.find(({ id }) => id === "PROXY_1")).toMatchObject({
+        state: "AVAILABLE",
+        cooldownUntil: null,
+      });
+      expect(restored.find(({ id }) => id === "PROXY_1")?.cleanupUncertain)
+        .not.toBe(true);
+      const persisted = JSON.parse(await readFile(join(
+        directory,
+        "cita-huellas-assistant",
+        "network",
+        "route-state.json",
+      ), "utf8")) as {
+        readonly routes: readonly Record<string, unknown>[];
+      };
+      expect(persisted.routes.find(({ id }) => id === "PROXY_1"))
+        .not.toHaveProperty("owner");
+      const restarted = new LiveNetworkRoutePool(routes, {
+        initialState: restored,
+      });
+      expect(restarted.acquire()?.route.id).toBe("PROXY_1");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("clears route uncertainty after an outer destructive slot retry proves cleanup", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "run-live-batch-recovered-cleanup-"));
+    const applicant = localApplicant("recovered-cleanup", "X1234567L", true);
+    const fingerprintValue = applicantCaseFingerprint(applicant);
+    const firstDiscardFailure = new Error("PROFILE_DISCARD_TRANSIENT");
+    const secondDiscardFailure = new Error("PROFILE_DISCARD_RETRY_FAILED");
+    const completed: Array<{ readonly routes?: readonly Record<string, unknown>[] }> = [];
+    const cleanupNotices: string[] = [];
+    const discord = {
+      initialize: vi.fn(async () => undefined),
+      heartbeat: vi.fn(async () => undefined),
+      attemptStarted: vi.fn(async () => undefined),
+      attemptFinished: vi.fn(async () => undefined),
+      majorEvent: vi.fn(async (
+        _applicantId: string,
+        _type: string,
+        message: string,
+      ) => { cleanupNotices.push(message); }),
+      finishBatch: vi.fn(async () => undefined),
+    };
+    let attemptCount = 0;
+    const runOneStub = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      const routeLease = args[1];
+      const dependencies = args[11] as {
+        readonly slot?: {
+          readonly runtime: {
+            readonly discardForRejection?: () => Promise<void>;
+          } | null;
+          run(
+            binding: { caseId: string; runId: string },
+            open: () => Promise<unknown>,
+          ): Promise<unknown>;
+        };
+      };
+      attemptCount += 1;
+      if (dependencies.slot === undefined) throw new Error("RESIDENT_SLOT_NOT_WIRED");
+      if (attemptCount === 1) {
+        let rejectionProof = false;
+        const discardForRejection = vi.fn()
+          .mockRejectedValueOnce(firstDiscardFailure)
+          .mockRejectedValueOnce(secondDiscardFailure)
+          .mockImplementationOnce(async () => { rejectionProof = true; });
+        const runtime = {
+          adsPowerProfileId: "recovered-profile",
+          openRun: vi.fn(async () => ({})),
+          resetForReuse: vi.fn(async () => undefined),
+          close: vi.fn(async () => undefined),
+          discardForRejection,
+          get rejectionCleanupComplete() { return rejectionProof; },
+        };
+        await dependencies.slot.run(
+          { caseId: "case-recovered-cleanup", runId: "run-recovered-cleanup" },
+          async () => ({ session: {}, runtime }),
+        );
+        await expect(dependencies.slot.runtime?.discardForRejection?.())
+          .rejects.toBe(firstDiscardFailure);
+        await expect(dependencies.slot.runtime?.discardForRejection?.())
+          .rejects.toBe(secondDiscardFailure);
+        return {
+          outcome: "SHADOW_BAN" as const,
+          cleanupUncertain: true,
+          cleanupFailure: "PROFILE_DISCARD_RETRY_FAILED",
+        };
+      }
+      process.emit("SIGINT");
+      return { outcome: "STOPPED_AT_CHECKPOINT" as const };
+    });
+    const settings = {
+      schemaVersion: 2,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
+      profiles: { maxProfiles: 15, protectedIds: [] },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    } as const;
+    try {
+      await runBatch(
+        new ApplicantStatusStore(join(directory, "applicants.json")),
+        new AppointmentStatusStore(join(directory, "appointments")),
+        null,
+        directory,
+        {
+          loadSettings: async () => settings,
+          readApplicants: async () => ({ applicants: [applicant] }),
+          buildWork: async () => [{
+            id: applicant.id,
+            applicant,
+            applicantFingerprint: fingerprintValue,
+            appointmentStatus: null,
+            documentNumber: applicant.documentNumber,
+            routing: { mode: "CREATE_NEW" as const },
+            confirmationPending: false,
+            targetIndex: 0,
+          }],
+          createDiscord: () => discord as never,
+          runOne: runOneStub,
+          readProxyEntries: async () => [
+            "http://recovered-cleanup-a.test:8080",
+            "http://recovered-cleanup-b.test:8080",
+          ],
+          writeComplete: (value: { readonly routes?: readonly Record<string, unknown>[] }) => {
+            completed.push(value);
+          },
+        } as never,
+      );
+
+      expect(runOneStub).toHaveBeenCalledTimes(2);
+      const firstRoute = completed.at(-1)?.routes?.find(({ id }) => id === "PROXY_1");
+      expect(firstRoute).toMatchObject({
+        state: "COOLDOWN",
+        cooldownUntil: expect.any(String),
+      });
+      expect(firstRoute).not.toHaveProperty("cleanupUncertain");
+      expect(cleanupNotices).toContain("清理重试已恢复。");
+      expect(cleanupNotices.join(" ")).not.toContain("PROFILE_DISCARD");
+
+      const routes = createLiveNetworkRoutes([
+        "http://recovered-cleanup-a.test:8080",
+        "http://recovered-cleanup-b.test:8080",
+      ], { includeDirect: false });
+      const store = new LiveNetworkRouteStateStore(join(
+        directory,
+        "cita-huellas-assistant",
+        "network",
+        "route-state.json",
+      ));
+      const restored = await store.restore(routes, async () => "UNKNOWN");
+      expect(restored.find(({ id }) => id === "PROXY_1")).not.toHaveProperty("cleanupUncertain");
+      expect(restored.find(({ id }) => id === "PROXY_1")).toMatchObject({
+        state: "AVAILABLE", cooldownUntil: null,
+      });
+      expect(new LiveNetworkRoutePool(routes, {
+        initialState: restored,
+      }).acquire()?.route.id).toBe("PROXY_1");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("maps integrations and debug only from the unified batch snapshot", () => {
     const secret = "snapshot-secret";
     const integrations = integrationSettingsFromUnifiedSettings({
@@ -88,6 +1441,7 @@ describe("live batch active identity wiring", () => {
 
     expect(settings).toEqual({
       networkMode: "DIRECT_THEN_PROXY",
+      headless: false,
       proxyFile: "proxies.local.txt",
       threads: 4,
       routeCooldownSeconds: 420,
@@ -118,6 +1472,99 @@ describe("live batch active identity wiring", () => {
       protectedIds: ["k1578wth", "custom-profile", "worker-owned_3"],
     });
     expect(settings).not.toHaveProperty("proxyType");
+  });
+
+  it("maps configured desktop systems into the live profile settings", () => {
+    const settings = liveNetworkSettingsFromUnifiedSettings({
+      schemaVersion: 2,
+      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
+      network: { mode: "proxy-only", routeCooldownSeconds: 300 },
+      profiles: {
+        maxProfiles: 15,
+        protectedIds: ["k1578wth"],
+        browserSystems: ["macos", "linux"],
+        headless: true,
+      },
+      autoVerification: { username: "", apiKey: "" },
+      discordWebhook: "",
+      debug: false,
+    });
+
+    expect(settings).toMatchObject({
+      browserSystems: ["macos", "linux"],
+      headless: true,
+    });
+  });
+
+  it("passes every configured protection ID from runOne to the attempt boundary", async () => {
+    const captured: Array<{ readonly profileSettings?: unknown }> = [];
+    const runApplicant = vi.fn(async (
+      _applicant: unknown,
+      _target: unknown,
+      _route: unknown,
+      options: { readonly profileSettings?: unknown },
+    ) => {
+      captured.push(options);
+      return { outcome: "NO_SLOTS" as const };
+    });
+    const applicant = localApplicant("protected-boundary", "X1234567L", true);
+    const record = {
+      id: applicant.id,
+      applicant,
+      applicantFingerprint: fingerprint,
+      activeDocument: {
+        current: applicant.documentNumber,
+        forAttempt: (value: LocalApplicant) => value,
+      },
+      targets: [{ province: "MADRID", acceptableOffices: [] }],
+      targetIndex: 0,
+      targetCount: 1,
+      targetEligibleAt: [0],
+      durableConfirmation: runtimeState(),
+      routing: { mode: "CREATE_NEW" },
+    };
+    const route = {
+      id: "DIRECT",
+      kind: "DIRECT",
+      fingerprint: () => "DIRECT",
+      environment: (environment: NodeJS.ProcessEnv) => ({ ...environment }),
+    };
+    const settings = {
+      networkMode: "DIRECT_ONLY",
+      proxyFile: null,
+      threads: 1,
+      routeCooldownSeconds: 300,
+      cycleDelaySeconds: 15,
+      protectedIds: ["custom-protected-a", "custom-protected-b"],
+      headless: true,
+      persistentProfiles: true,
+      maxPersistentProfiles: 15,
+      onExitIpChange: "switch-profile",
+    };
+
+    await expect(runOne(
+      record as never,
+      { leaseId: "lease", route } as never,
+      new AbortController().signal,
+      null,
+      settings as never,
+      { disable: vi.fn(async () => undefined) } as never,
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      1,
+      { runApplicantAttempt: runApplicant as never },
+    )).resolves.toEqual({ outcome: "NO_SLOTS" });
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.profileSettings).toEqual({
+      headless: true,
+      persistentProfiles: true,
+      maxPersistentProfiles: 15,
+      protectedIds: ["custom-protected-a", "custom-protected-b"],
+      onExitIpChange: "switch-profile",
+    });
   });
 
   it("limits only new work while always including recovery work", () => {
@@ -186,26 +1633,26 @@ describe("live batch active identity wiring", () => {
     });
     expect(active.forAttempt(applicant)).toEqual(applicant);
   });
-  it("maps configured desktop systems into the live profile settings", () => {
-    const settings = liveNetworkSettingsFromUnifiedSettings({
-      schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
-      network: { mode: "proxy-only", routeCooldownSeconds: 300 },
-      profiles: {
-        maxProfiles: 15,
-        protectedIds: ["k1578wth"],
-        browserSystems: ["macos", "linux"],
-      },
-      autoVerification: { username: "", apiKey: "" },
-      discordWebhook: "",
-      debug: false,
-    });
 
-    expect(settings).toMatchObject({
-      browserSystems: ["macos", "linux"],
+  it("rotates NIE before phone only after a shadow-ban result", () => {
+    const applicant = localApplicant("identity-order", "X1234567L", true);
+    const calls: string[] = [];
+    const active = createActiveApplicantIdentity(
+      { documentNumber: applicant.documentNumber, applicant } as never,
+      () => { calls.push("nie"); return "Y7654321G"; },
+      () => { calls.push("phone"); return "712345678"; },
+    );
+    const noSlots = { outcome: "NO_SLOTS" as const };
+    expect(preserveShadowBanOnRotationFailure(active, noSlots)).toBe(noSlots);
+    expect(calls).toEqual([]);
+    const shadowBan = { outcome: "SHADOW_BAN" as const };
+    expect(preserveShadowBanOnRotationFailure(active, shadowBan)).toBe(shadowBan);
+    expect(calls).toEqual(["nie", "phone"]);
+    expect(active.forAttempt(applicant)).toMatchObject({
+      documentNumber: "Y7654321G",
+      phone: "712345678",
     });
   });
-
 });
 
 describe("durable confirmation handlers", () => {
@@ -598,6 +2045,196 @@ describe("durable confirmation handlers", () => {
     }
   });
 
+  it("allows both parallel workers to submit for an applicant", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "parallel-submit-claim-"));
+    const store = new AppointmentStatusStore(directory);
+    try {
+      const first = createDurableConfirmationHandlers({
+        applicantId: "applicant-parallel-claim",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state: runtimeState(),
+        statusStore: store,
+      });
+      const second = createDurableConfirmationHandlers({
+        applicantId: "applicant-parallel-claim",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state: runtimeState(),
+        statusStore: store,
+      });
+
+      const results = await Promise.allSettled([
+        first.onBeforeFinalSubmit(),
+        second.onBeforeFinalSubmit(),
+      ]);
+
+      expect(results.every(({ status }) => status === "fulfilled")).toBe(true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("allows another submit while the first result is unknown", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "parallel-submit-claim-state-"));
+    const store = new AppointmentStatusStore(directory);
+    const firstState = runtimeState();
+    const secondState = runtimeState();
+    try {
+      const first = createDurableConfirmationHandlers({
+        applicantId: "applicant-claim-state",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state: firstState,
+        statusStore: store,
+      });
+      const second = createDurableConfirmationHandlers({
+        applicantId: "applicant-claim-state",
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state: secondState,
+        statusStore: store,
+      });
+
+      await first.onBeforeFinalSubmit();
+      await expect(second.onBeforeFinalSubmit()).resolves.toBeUndefined();
+
+      expect(secondState.persistenceFailed).toBe(false);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("allows an in-flight worker to submit without overwriting a confirmed record", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "persisted-confirmed-claim-"));
+    const store = new AppointmentStatusStore(directory);
+    const persisted = withAppointmentConfirmation(
+      createAppointmentStatusRecord({
+        applicantId: "applicant-persisted-confirmed",
+        fingerprint,
+        updatedAt: "2026-08-27T12:00:00.000Z",
+      }),
+      storedConfirmation("LOC-PERSISTED", "Y1234567X"),
+    );
+    await store.save(persisted);
+    const statusFile = appointmentStatusFile(
+      directory,
+      persisted.applicantId,
+      fingerprint,
+    );
+    const before = await readFile(statusFile, "utf8");
+    const state = runtimeState();
+    try {
+      const handlers = createDurableConfirmationHandlers({
+        applicantId: persisted.applicantId,
+        applicantFingerprint: fingerprint,
+        province: "MADRID",
+        state,
+        statusStore: store,
+      });
+
+      await expect(handlers.onBeforeFinalSubmit()).resolves.toBeUndefined();
+      expect(state.persistenceFailed).toBe(false);
+      await expect(store.load(persisted.applicantId, fingerprint)).resolves.toEqual(persisted);
+      await expect(readFile(statusFile, "utf8")).resolves.toBe(before);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("lets both parallel runOne attempts reach final submit", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "parallel-submit-claim-run-one-"));
+    const applicant = localApplicant("parallel-run-one", "X1234567L", true);
+    const state = runtimeState();
+    const activeDocument = {
+      current: applicant.documentNumber,
+      currentPhone: applicant.phone,
+      replacementCount: 0,
+      rotateAfterShadowBan: vi.fn(),
+      recordAttemptOutcome: vi.fn(),
+      forAttempt: (value: LocalApplicant) => value,
+    };
+    const record = {
+      id: applicant.id,
+      applicant,
+      applicantFingerprint: applicantCaseFingerprint(applicant),
+      activeDocument,
+      targets: [{ province: "MADRID", acceptableOffices: [] }],
+      targetIndex: 0,
+      targetCount: 1,
+      targetEligibleAt: [0],
+      durableConfirmation: state,
+      routing: { mode: "CREATE_NEW" as const },
+    };
+    const route = {
+      id: "DIRECT",
+      kind: "DIRECT" as const,
+      fingerprint: () => "DIRECT",
+      environment: (environment: NodeJS.ProcessEnv) => ({ ...environment }),
+    };
+    const settings = {
+      networkMode: "DIRECT_ONLY" as const,
+      proxyFile: null,
+      threads: 2,
+      routeCooldownSeconds: 300,
+      cycleDelaySeconds: 0,
+      protectedIds: [],
+      persistentProfiles: true,
+      maxPersistentProfiles: 15,
+      onExitIpChange: "switch-profile" as const,
+    };
+    const runApplicant = vi.fn(async (
+      _attemptApplicant: unknown,
+      _target: unknown,
+      _route: unknown,
+      options: { readonly onBeforeFinalSubmit?: () => Promise<void> },
+    ) => {
+      await options.onBeforeFinalSubmit?.();
+      return { outcome: "NO_SLOTS" as const };
+    });
+    try {
+      const results = await Promise.all([
+        runOne(
+          record as never,
+          { leaseId: "lease-1", route } as never,
+          new AbortController().signal,
+          null,
+          settings as never,
+          { disable: vi.fn(async () => undefined) } as never,
+          new AppointmentStatusStore(directory),
+          undefined,
+          undefined,
+          undefined,
+          1,
+          { runApplicantAttempt: runApplicant as never },
+        ),
+        runOne(
+          record as never,
+          { leaseId: "lease-2", route } as never,
+          new AbortController().signal,
+          null,
+          settings as never,
+          { disable: vi.fn(async () => undefined) } as never,
+          new AppointmentStatusStore(directory),
+          undefined,
+          undefined,
+          undefined,
+          2,
+          { runApplicantAttempt: runApplicant as never },
+        ),
+      ]);
+
+      expect(results.map(({ outcome }) => outcome).sort()).toEqual([
+        "NO_SLOTS",
+        "NO_SLOTS",
+      ]);
+      expect(state.persistenceFailed).toBe(false);
+      expect(record.routing).toEqual({ mode: "RECONCILE_UNKNOWN" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("clears RESULT_UNKNOWN only through the authoritative-empty transition", async () => {
     const directory = await mkdtemp(join(tmpdir(), "authoritative-empty-"));
     const store = new AppointmentStatusStore(directory);
@@ -948,6 +2585,23 @@ describe("durable confirmation handlers", () => {
     ).rejects.toThrow("disk full");
     expect(state.persistenceFailed).toBe(true);
     expect(handlers.canDisableApplicant()).toBe(false);
+  });
+
+  it("marks a genuine atomic update failure as a persistence failure", async () => {
+    const state = runtimeState();
+    const handlers = createDurableConfirmationHandlers({
+      applicantId: "applicant-update-failure",
+      applicantFingerprint: fingerprint,
+      province: "MADRID",
+      state,
+      statusStore: {
+        save: vi.fn(async () => undefined),
+        update: vi.fn(async () => { throw new Error("update disk full"); }),
+      } as never,
+    });
+
+    await expect(handlers.onBeforeFinalSubmit()).rejects.toThrow("update disk full");
+    expect(state.persistenceFailed).toBe(true);
   });
 });
 

@@ -2,154 +2,254 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   openLiveBrowserRuntime,
-  parseWindowsCommandLine,
-  windowsCommandLineUsesProfile,
-  resolveLiveBrowserLaunchOptions,
+  type LiveBrowserProfileSelection,
 } from "../../src/app/live-browser.js";
 import type { LiveNetworkRoute } from "../../src/network/index.js";
-import { PersistentLaunchCleanupUnprovenError } from "../../src/browser/profile/persistent-live-context.js";
 
-const WEBRTC_PROXY_ONLY_POLICY =
-  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+const proxy = {
+  protocol: "socks5" as const,
+  host: "provider.invalid",
+  port: 10029,
+  username: "username",
+  password: "password",
+};
 
-describe("live Chrome network isolation", () => {
-  it("parses quoted Windows profile arguments without substring matches", () => {
-    expect(parseWindowsCommandLine(
-      'chrome.exe "--user-data-dir=C:\\Profiles\\Slot One" --flag',
-    )).toEqual([
-      "chrome.exe",
-      "--user-data-dir=C:\\Profiles\\Slot One",
-      "--flag",
-    ]);
-    expect(parseWindowsCommandLine(
-      'chrome.exe --other=prefix--user-data-dir=C:\\Profiles\\Slot',
-    )).toEqual([
-      "chrome.exe",
-      "--other=prefix--user-data-dir=C:\\Profiles\\Slot",
-    ]);
+function route(kind: "DIRECT" | "PROXY"): LiveNetworkRoute {
+  const base = {
+    id: kind === "DIRECT" ? "DIRECT" : "PROXY_1",
+    kind,
+    fingerprint: () => kind,
+    environment: (environment: NodeJS.ProcessEnv) => ({ ...environment }),
+  } as LiveNetworkRoute;
+  if (kind === "DIRECT") return base;
+  Object.defineProperties(base, {
+    proxy: { value: proxy, enumerable: false },
+    originalProxy: { value: proxy, enumerable: false },
   });
+  return base;
+}
 
-  it("matches Windows profile arguments case-insensitively but not by substring", async () => {
-    await expect(windowsCommandLineUsesProfile(
-      'chrome.exe "--user-data-dir=C:\\Profiles\\Slot One"',
-      "c:\\profiles\\slot one",
-    )).resolves.toBe(true);
-    await expect(windowsCommandLineUsesProfile(
-      'chrome.exe --other=prefix--user-data-dir=C:\\Profiles\\Slot',
-      "C:\\Profiles\\Slot",
-    )).resolves.toBe(false);
+function lease(action: "CREATED" | "REUSED" = "REUSED") {
+  return {
+    logicalProfileId: "logical-profile-1",
+    profileId: "logical-profile-1",
+    adsPowerProfileId: "ads-profile-1",
+    exitIpHash: `sha256:${"a".repeat(64)}`,
+    profileAction: action,
+    phase: "ready" as const,
+    requiresReset: false as const,
+    lifecycle: "ready" as const,
+    state: "ready" as const,
+    start: vi.fn(async () => ({
+      profileId: "ads-profile-1",
+      cdpUrl: "ws://ads-power",
+    })),
+    stop: vi.fn(async () => undefined),
+    release: vi.fn(async () => undefined),
+    close: vi.fn(async () => undefined),
+  };
+}
+
+function openedRuntime(order: string[] = []) {
+  let connected = true;
+  const browser = {
+    isConnected: vi.fn(() => connected),
+    close: vi.fn(async () => {
+      order.push("cdp");
+      connected = false;
+    }),
+  };
+  const session = {
+    close: vi.fn(async () => { order.push("session"); }),
+    browserContext: {},
+  };
+  return { browser, session };
+}
+
+function transportFor(
+  identity = "83.58.125.236",
+  close = vi.fn(async () => undefined),
+) {
+  return {
+    route: { kind: "PROXY" as const, proxy: { server: "http://127.0.0.1:30123" } },
+    request: vi.fn(),
+    resolveExitIdentity: vi.fn(async () => ({ address: identity })),
+    resolveExitIdentityInContext: vi.fn(async () => ({
+      address: identity,
+      samples: [identity, identity, identity],
+      stable: true as const,
+    })),
+    close,
+  };
+}
+
+describe("AdsPower live browser runtime", () => {
+  it.each([false, true])("passes headless=%s from settings to AdsPower launch", async (headless) => {
+    const runtime = openedRuntime();
+    const launch = vi.fn(async () => ({
+      browser: runtime.browser, context: {} as never, page: {} as never, session: runtime.session,
+    }));
+    const opened = await openLiveBrowserRuntime({
+      route: route("DIRECT"), environment: {}, profileSettings: { headless },
+      binding: { caseId: "case", runId: "run" }, identityKey: "identity", contextOptions: {},
+    }, {
+      prepareTransport: vi.fn(async () => transportFor() as never),
+      acquireReadyProfile: vi.fn(async () => lease()),
+      launchAdsPowerSession: launch as never,
+    });
+    expect(launch).toHaveBeenCalledWith(expect.objectContaining({ headless }));
+    await opened.runtime.close();
   });
-  it("blocks WebRTC from using non-proxied UDP on every live route", () => {
-    const direct = resolveLiveBrowserLaunchOptions({ CITA_FORCE_DIRECT: "1" });
-    const proxy = resolveLiveBrowserLaunchOptions({
-      CITA_PROXY_URL: "http://127.0.0.1:30001",
-      CITA_REQUIRE_PROXY: "1",
+  it("reports the profile after browser identity verification and passes the original proxy to profile acquisition", async () => {
+    const order: string[] = [];
+    const selected = vi.fn((value: LiveBrowserProfileSelection) => {
+      order.push("reported");
+      expect(value.logicalProfileId).toBe("logical-profile-1");
+      expect(value.adsPowerProfileId).toBe("ads-profile-1");
+    });
+    const profileLease = lease("CREATED");
+    const transport = transportFor();
+    const runtime = openedRuntime(order);
+    const acquire = vi.fn(async (options: { proxy?: typeof proxy }) => {
+      expect(options.proxy).toEqual(proxy);
+      return profileLease;
+    });
+    const launch = vi.fn(async () => {
+      order.push("attached");
+      return {
+        browser: runtime.browser,
+        context: {} as never,
+        page: {} as never,
+        session: runtime.session,
+      };
     });
 
-    expect(direct.args).toContain(WEBRTC_PROXY_ONLY_POLICY);
-    expect(proxy.args).toContain(WEBRTC_PROXY_ONLY_POLICY);
-  });
-});
-
-describe("live browser runtime integration", () => {
-  const route: LiveNetworkRoute = {
-    id: "PROXY_1",
-    kind: "PROXY",
-    fingerprint: () => "opaque",
-    environment: (base) => ({ ...base, CITA_PROXY_URL: "http://unused.invalid:8080" }),
-  };
-
-  it("uses one prepared route for exit identity and persistent Chrome, including HAR", async () => {
-    const order: string[] = [];
-    const preparedRoute = {
-      kind: "PROXY" as const,
-      proxy: { server: "http://127.0.0.1:30123" },
-    };
-    const transport = {
-      route: preparedRoute,
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => ({
-        address: "80.24.1.2",
-        country: "ES" as const,
-      })),
-      resolveSpanishExitIdentityInContext: vi.fn(async () => ({
-        address: "80.24.1.2",
-        country: "ES" as const,
-      })),
-      close: vi.fn(async () => { order.push("transport"); }),
-    };
-    const lease = {
-      phase: "ready" as const,
-      profileId: "profile-ready",
-      requiresReset: false as const,
-      userDataDir: "C:\\opaque-slot",
-      release: vi.fn(async () => { order.push("lease"); }),
-    };
-    const session = {
-      close: vi.fn(async () => { order.push("session"); }),
-    };
-    const launchPersistentSession = vi.fn(async () => session as never);
-
     const opened = await openLiveBrowserRuntime({
-      route,
+      route: route("PROXY"),
       environment: {},
       profileSettings: {
-        persistentProfiles: true,
-        maxPersistentProfiles: 25,
+        maxProfiles: 15,
+        protectedIds: ["ads-profile-1"],
         onExitIpChange: "switch-profile",
       },
       binding: { caseId: "case", runId: "run" },
       identityKey: "identity",
-      contextOptions: { recordHar: { path: "run.har" } },
+      contextOptions: {},
+      onProfileSelected: selected,
     }, {
       prepareTransport: vi.fn(async () => transport as never),
-      acquireReadyProfile: vi.fn(async () => lease),
-      launchPersistentSession,
+      acquireReadyProfile: acquire as never,
+      launchAdsPowerSession: launch as never,
     });
 
-    expect(transport.resolveExitIdentity).toHaveBeenCalledOnce();
-    expect(transport.resolveSpanishExitIdentityInContext).not.toHaveBeenCalled();
-    expect(launchPersistentSession).toHaveBeenCalledWith(expect.objectContaining({
-      userDataDir: lease.userDataDir,
-      contextOptions: { recordHar: { path: "run.har" } },
-      launchOptions: expect.objectContaining({ proxy: preparedRoute.proxy }),
+    expect(selected).toHaveBeenCalledWith(expect.objectContaining({
+      route: "PROXY_1",
+      proxyPort: 10029,
+      exitIp: "83.58.125.236",
+      exitIpHash: profileLease.exitIpHash,
+      logicalProfileId: "logical-profile-1",
+      adsPowerProfileId: "ads-profile-1",
+      profileId: "logical-profile-1",
+      profileAction: "CREATED",
     }));
+    expect(order).toEqual(["attached", "reported"]);
+    expect(JSON.stringify(selected.mock.calls)).not.toMatch(/username|password/);
     await opened.runtime.close();
-    expect(order).toEqual(["session", "lease", "transport"]);
   });
 
-  it("closes the prepared transport and starts no Chrome when exit observation aborts", async () => {
-    const abort = new AbortController();
-    const close = vi.fn(async () => undefined);
-    const launch = vi.fn();
-    const acquire = vi.fn();
-    const transport = {
-      route: { kind: "PROXY" as const, proxy: { server: "http://127.0.0.1:30123" } },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => {
-        abort.abort();
-        throw new Error("observer aborted");
-      }),
-      resolveSpanishExitIdentityInContext: vi.fn(),
-      close,
-    };
+  it("passes configured desktop systems through to profile acquisition", async () => {
+    const transport = transportFor();
+    const profileLease = lease("CREATED");
+    const runtime = openedRuntime();
+    const acquire = vi.fn(async (options: { browserSystems?: readonly string[] }) => {
+      expect(options.browserSystems).toEqual(["macos", "linux"]);
+      return profileLease;
+    });
 
-    await expect(openLiveBrowserRuntime({
-      route,
+    const opened = await openLiveBrowserRuntime({
+      route: route("DIRECT"),
       environment: {},
       profileSettings: {
-        persistentProfiles: true,
-        maxPersistentProfiles: 25,
-        onExitIpChange: "switch-profile",
+        maxProfiles: 15,
+        browserSystems: ["macos", "linux"],
       },
+      binding: { caseId: "case", runId: "run" },
+      identityKey: "identity",
+      contextOptions: {},
+    }, {
+       prepareTransport: vi.fn(async () => transport as never),
+       acquireReadyProfile: acquire as never,
+       launchAdsPowerSession: vi.fn(async () => ({
+         browser: runtime.browser,
+         context: {} as never,
+         page: {} as never,
+         session: runtime.session,
+       })) as never,
+    });
+
+    await opened.runtime.close();
+  });
+
+  it("keeps the browser flow alive when the profile observer fails", async () => {
+    const order: string[] = [];
+    const warning = vi.fn(() => { order.push("warning"); });
+    const transport = transportFor();
+    const profileLease = lease();
+    const runtime = openedRuntime(order);
+    const opened = await openLiveBrowserRuntime({
+      route: route("DIRECT"),
+      environment: {},
+      profileSettings: { maxProfiles: 15 },
+      binding: { caseId: "case", runId: "run" },
+      identityKey: "identity",
+      contextOptions: {},
+      onProfileSelected: () => {
+        order.push("observer");
+        throw new Error("observer contained credentials");
+      },
+      onProfileSelectionError: warning,
+    }, {
+      prepareTransport: vi.fn(async () => transport as never),
+      acquireReadyProfile: vi.fn(async () => profileLease) as never,
+      launchAdsPowerSession: vi.fn(async () => {
+        order.push("attached");
+        return {
+          browser: runtime.browser,
+          context: {} as never,
+          page: {} as never,
+          session: runtime.session,
+        };
+      }) as never,
+    });
+
+    expect(order).toEqual(["attached", "observer", "warning"]);
+    expect(warning).toHaveBeenCalledWith();
+    await opened.runtime.close();
+  });
+
+  it("closes the prepared transport when exit observation aborts before profile acquisition", async () => {
+    const abort = new AbortController();
+    const close = vi.fn(async () => undefined);
+    const transport = transportFor("80.24.1.2", close);
+    transport.resolveExitIdentity.mockImplementation(async () => {
+      abort.abort();
+      throw new Error("observer aborted");
+    });
+    const acquire = vi.fn();
+    const launch = vi.fn();
+
+    await expect(openLiveBrowserRuntime({
+      route: route("PROXY"),
+      environment: {},
+      profileSettings: { maxProfiles: 15 },
       binding: { caseId: "case", runId: "run" },
       identityKey: "identity",
       contextOptions: {},
       signal: abort.signal,
     }, {
       prepareTransport: vi.fn(async () => transport as never),
-      acquireReadyProfile: acquire,
-      launchPersistentSession: launch,
+      acquireReadyProfile: acquire as never,
+      launchAdsPowerSession: launch as never,
     })).rejects.toThrow("LIVE_BROWSER_OPEN_ABORTED");
 
     expect(close).toHaveBeenCalledOnce();
@@ -157,365 +257,309 @@ describe("live browser runtime integration", () => {
     expect(launch).not.toHaveBeenCalled();
   });
 
-  it("registers failed-open cleanup when transport close rejects and retries it", async () => {
-    const close = vi.fn()
-      .mockRejectedValueOnce(new Error("bridge busy"))
-      .mockResolvedValueOnce(undefined);
-    let pending: { close(): Promise<void> } | undefined;
-    const transport = {
-      route: { kind: "DIRECT" as const },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => { throw new Error("observer failed"); }),
-      resolveSpanishExitIdentityInContext: vi.fn(),
-      close,
-    };
-    await expect(openLiveBrowserRuntime({
-      route: { ...route, kind: "DIRECT" },
-      environment: {},
-      profileSettings: { persistentProfiles: false, maxPersistentProfiles: 25, onExitIpChange: "switch-profile" },
-      binding: { caseId: "case", runId: "run" },
-      identityKey: "identity",
-      contextOptions: {},
-    }, {
-      prepareTransport: vi.fn(async () => transport as never),
-      registerPendingCleanup: vi.fn(async (owner) => { pending = owner; }),
-    })).rejects.toThrow("observer failed");
-    expect(pending).toBeDefined();
-    await expect(pending!.close()).resolves.toBeUndefined();
-    expect(close).toHaveBeenCalledTimes(2);
-  });
-
-  it("keeps the isolated path fresh and closes context before browser and transport", async () => {
+  it("lets the runtime owner finish an aborted AdsPower open", async () => {
+    const abort = new AbortController();
     const order: string[] = [];
-    const transport = {
-      route: { kind: "DIRECT" as const },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => ({
-        address: "80.24.1.2",
-        country: "ES" as const,
-      })),
-      resolveSpanishExitIdentityInContext: vi.fn(async () => ({
-        address: "80.24.1.2",
-        country: "ES" as const,
-      })),
-      close: vi.fn(async () => { order.push("transport"); }),
-    };
-    const browser = { close: vi.fn(async () => { order.push("browser"); }) };
-    const session = { close: vi.fn(async () => { order.push("session"); }) };
-    const createSession = vi.fn(async () => session as never);
-
-    const opened = await openLiveBrowserRuntime({
-      route: { ...route, kind: "DIRECT" },
-      environment: {},
-      profileSettings: {
-        persistentProfiles: false,
-        maxPersistentProfiles: 25,
-        onExitIpChange: "switch-profile",
-      },
-      binding: { caseId: "case", runId: "run" },
-      identityKey: "identity",
-      contextOptions: {},
-    }, {
-      prepareTransport: vi.fn(async () => transport as never),
-      launchEphemeralBrowser: vi.fn(async () => browser as never),
-      createEphemeralSession: createSession,
-    });
-
-    expect(transport.resolveExitIdentity).toHaveBeenCalledOnce();
-    expect(transport.resolveSpanishExitIdentityInContext).not.toHaveBeenCalled();
-    expect(createSession).toHaveBeenCalledOnce();
-    await opened.runtime.close();
-    expect(order).toEqual(["session", "browser", "transport"]);
-  });
-
-  it("holds the lease and prepared route when persistent launch cleanup is unproven", async () => {
-    const release = vi.fn(async () => undefined);
-    const close = vi.fn(async () => undefined);
-    const transport = {
-      route: { kind: "DIRECT" as const },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => ({ address: "80.24.1.2" })),
-      resolveSpanishExitIdentityInContext: vi.fn(),
-      close,
-    };
-    let pendingOwner: { close(): Promise<void> } | undefined;
-    const disconnected = vi.fn()
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
-    await expect(openLiveBrowserRuntime({
-      route: { ...route, kind: "DIRECT" },
-      environment: {},
-      profileSettings: { persistentProfiles: true, maxPersistentProfiles: 25, onExitIpChange: "switch-profile" },
-      binding: { caseId: "case", runId: "run" },
-      identityKey: "identity",
-      contextOptions: {},
-    }, {
-      prepareTransport: vi.fn(async () => transport as never),
-      acquireReadyProfile: vi.fn(async () => ({
-        phase: "ready" as const,
-        profileId: "profile",
-        requiresReset: false as const,
-        userDataDir: "C:\\opaque-slot",
-        release,
-      })),
-      launchPersistentSession: vi.fn(async () => {
-        throw new PersistentLaunchCleanupUnprovenError(new Error("launch"));
-      }),
-      registerPendingCleanup: vi.fn(async (owner) => { pendingOwner = owner; }),
-      confirmProfileDisconnected: disconnected,
-    })).rejects.toThrow("PERSISTENT_CHROMIUM_LAUNCH_CLEANUP_UNPROVEN");
-    expect(release).not.toHaveBeenCalled();
-    expect(close).not.toHaveBeenCalled();
-    await expect(pendingOwner!.close()).rejects.toThrow("CLEANUP_STILL_UNPROVEN");
-    expect(release).not.toHaveBeenCalled();
-    await expect(pendingOwner!.close()).resolves.toBeUndefined();
-    expect(release).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalledOnce();
-  });
-
-  it("keeps an opened handle-less persistent runtime pending until its exact profile is absent", async () => {
-    const userDataDir = "C:\\profiles\\opened-exact";
-    const release = vi.fn(async () => undefined);
-    const closeTransport = vi.fn(async () => undefined);
-    const confirmProfileDisconnected = vi.fn()
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
-    const transport = {
-      route: { kind: "DIRECT" as const },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => ({ address: "80.24.1.2" })),
-      resolveSpanishExitIdentityInContext: vi.fn(async () => ({ address: "80.24.1.2", country: "ES" as const })),
-      close: closeTransport,
-    };
-    const session = {
-      browserContext: { browser: () => null },
-      close: vi.fn(async () => { throw new Error("context close failed"); }),
-    };
-    const opened = await openLiveBrowserRuntime({
-      route: { ...route, kind: "DIRECT" },
-      environment: {},
-      profileSettings: { persistentProfiles: true, maxPersistentProfiles: 25, onExitIpChange: "switch-profile" },
-      binding: { caseId: "case", runId: "run" },
-      identityKey: "identity",
-      contextOptions: {},
-    }, {
-      prepareTransport: vi.fn(async () => transport as never),
-      acquireReadyProfile: vi.fn(async () => ({
-        phase: "ready" as const,
-        profileId: "profile",
-        requiresReset: false as const,
-        userDataDir,
-        release,
-      })),
-      launchPersistentSession: vi.fn(async () => session as never),
-      confirmProfileDisconnected,
-    });
-
-    await expect(opened.runtime.close()).rejects.toThrow("PERSISTENT_BROWSER_CLEANUP_UNPROVEN");
-    expect(release).not.toHaveBeenCalled();
-    expect(closeTransport).not.toHaveBeenCalled();
-    await expect(opened.runtime.close()).resolves.toBeUndefined();
-    expect(confirmProfileDisconnected).toHaveBeenNthCalledWith(1, userDataDir);
-    expect(confirmProfileDisconnected).toHaveBeenNthCalledWith(2, userDataDir);
-    expect(release).toHaveBeenCalledOnce();
-    expect(closeTransport).toHaveBeenCalledOnce();
-  });
-
-  it("retains aborted-open resources while a handle-less profile process may remain", async () => {
-    const abort = new AbortController();
-    const userDataDir = "C:\\profiles\\partial-exact";
-    const release = vi.fn(async () => undefined);
-    const closeTransport = vi.fn(async () => undefined);
-    const confirmProfileDisconnected = vi.fn()
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
-    let pending: { close(): Promise<void> } | undefined;
-    const transport = {
-      route: { kind: "DIRECT" as const },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => ({ address: "80.24.1.2" })),
-      resolveSpanishExitIdentityInContext: vi.fn(async () => { throw new Error("browser observer failed"); }),
-      close: closeTransport,
-    };
-    const session = {
-      browserContext: { browser: () => null },
-      close: vi.fn(async () => { throw new Error("context close failed"); }),
-    };
+    const transport = transportFor("80.24.1.2", vi.fn(async () => { order.push("transport"); }));
+    const profileLease = lease();
+    profileLease.stop.mockImplementation(async () => { order.push("stop"); });
+    profileLease.release.mockImplementation(async () => { order.push("release"); });
+    const runtime = openedRuntime(order);
 
     await expect(openLiveBrowserRuntime({
-      route: { ...route, kind: "DIRECT" },
+      route: route("DIRECT"),
       environment: {},
-      profileSettings: { persistentProfiles: true, maxPersistentProfiles: 25, onExitIpChange: "switch-profile" },
+      profileSettings: { maxProfiles: 15 },
       binding: { caseId: "case", runId: "run" },
       identityKey: "identity",
       contextOptions: {},
       signal: abort.signal,
     }, {
       prepareTransport: vi.fn(async () => transport as never),
-      acquireReadyProfile: vi.fn(async () => ({
-        phase: "ready" as const,
-        profileId: "profile",
-        requiresReset: false as const,
-        userDataDir,
-        release,
-      })),
-      launchPersistentSession: vi.fn(async () => {
+      acquireReadyProfile: vi.fn(async () => profileLease) as never,
+      launchAdsPowerSession: vi.fn(async () => {
         abort.abort();
-        return session as never;
-      }),
-      confirmProfileDisconnected,
-      registerPendingCleanup: vi.fn(async (owner) => { pending = owner; }),
+        return {
+          browser: runtime.browser,
+          context: {} as never,
+          page: {} as never,
+          session: runtime.session,
+        };
+      }) as never,
     })).rejects.toThrow("LIVE_BROWSER_OPEN_ABORTED");
 
-    expect(pending).toBeDefined();
-    expect(release).not.toHaveBeenCalled();
-    expect(closeTransport).not.toHaveBeenCalled();
-    await expect(pending!.close()).resolves.toBeUndefined();
-    expect(confirmProfileDisconnected).toHaveBeenNthCalledWith(1, userDataDir);
-    expect(confirmProfileDisconnected).toHaveBeenNthCalledWith(2, userDataDir);
-    expect(release).toHaveBeenCalledOnce();
-    expect(closeTransport).toHaveBeenCalledOnce();
+    expect(order).toEqual(["session", "cdp", "stop", "release", "transport"]);
   });
 
-  it("finishes aborted-open cleanup when browser close rejects after disconnecting", async () => {
+  it("keeps a pending owner attached to an aborted open when partial cleanup fails", async () => {
     const abort = new AbortController();
-    let connected = true;
-    const release = vi.fn(async () => undefined);
-    const closeTransport = vi.fn(async () => undefined);
-    const registerPendingCleanup = vi.fn();
-    const browser = {
-      isConnected: () => connected,
+    const transport = transportFor();
+    const profileLease = lease();
+    const runtime = openedRuntime();
+    const pendingOwners: unknown[] = [];
+    runtime.session.close.mockRejectedValueOnce(new Error("SESSION_CLOSE_UNPROVEN"));
+
+    await expect(openLiveBrowserRuntime({
+      route: route("DIRECT"),
+      environment: {},
+      profileSettings: { maxProfiles: 15 },
+      binding: { caseId: "case", runId: "run" },
+      identityKey: "identity",
+      contextOptions: {},
+      signal: abort.signal,
+    }, {
+      prepareTransport: vi.fn(async () => transport as never),
+      acquireReadyProfile: vi.fn(async () => profileLease) as never,
+      launchAdsPowerSession: vi.fn(async () => {
+        abort.abort();
+        return {
+          browser: runtime.browser,
+          context: {} as never,
+          page: {} as never,
+          session: runtime.session,
+        };
+      }) as never,
+      registerPendingCleanup: vi.fn(async (owner) => {
+        pendingOwners.push(owner);
+      }),
+    })).rejects.toMatchObject({
+      message: "LIVE_BROWSER_OPEN_ABORTED",
+      pendingCleanupOwner: expect.anything(),
+    });
+
+    expect(pendingOwners).toHaveLength(1);
+  });
+
+  it("stops and releases the profile when CDP attach fails", async () => {
+    const transport = transportFor();
+    const profileLease = lease();
+    const launch = vi.fn(async () => {
+      throw new Error("ADSPOWER_CDP_ATTACH_FAILED");
+    });
+
+    await expect(openLiveBrowserRuntime({
+      route: route("DIRECT"),
+      environment: {},
+      profileSettings: { maxProfiles: 15 },
+      binding: { caseId: "case", runId: "run" },
+      identityKey: "identity",
+      contextOptions: {},
+    }, {
+      prepareTransport: vi.fn(async () => transport as never),
+      acquireReadyProfile: vi.fn(async () => profileLease) as never,
+      launchAdsPowerSession: launch as never,
+    })).rejects.toThrow("ADSPOWER_CDP_ATTACH_FAILED");
+
+    expect(profileLease.stop).toHaveBeenCalledOnce();
+    expect(profileLease.release).toHaveBeenCalledOnce();
+    expect(transport.close).toHaveBeenCalledOnce();
+  });
+
+  it("does not rebuild or release a launch owner whose CDP cleanup is uncertain", async () => {
+    const transport = transportFor();
+    const profileLease = lease();
+    const pendingOwner = {
       close: vi.fn(async () => {
-        connected = false;
-        throw new Error("browser channel closed during close");
+        throw new Error("ADSPOWER_CDP_STILL_CONNECTED");
       }),
     };
-    const transport = {
-      route: { kind: "DIRECT" as const },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => ({ address: "80.24.1.2" })),
-      resolveSpanishExitIdentityInContext: vi.fn(async () => { throw new Error("browser observer failed"); }),
-      close: closeTransport,
-    };
-    const session = {
-      browserContext: { browser: () => browser },
-      close: vi.fn(async () => { throw new Error("context close failed"); }),
-    };
+    const launchError = new Error("ADSPOWER_PARKING_FAILED");
+    Object.defineProperty(launchError, "pendingCleanupOwner", {
+      value: pendingOwner,
+      configurable: true,
+    });
+    const pendingOwners: unknown[] = [];
 
     await expect(openLiveBrowserRuntime({
-      route: { ...route, kind: "DIRECT" },
+      route: route("DIRECT"),
       environment: {},
-      profileSettings: { persistentProfiles: true, maxPersistentProfiles: 25, onExitIpChange: "switch-profile" },
+      profileSettings: { maxProfiles: 15 },
       binding: { caseId: "case", runId: "run" },
       identityKey: "identity",
       contextOptions: {},
-      signal: abort.signal,
     }, {
       prepareTransport: vi.fn(async () => transport as never),
-      acquireReadyProfile: vi.fn(async () => ({
-        phase: "ready" as const,
-        profileId: "profile",
-        requiresReset: false as const,
-        userDataDir: "C:\\profiles\\partial-reject-after-disconnect",
-        release,
-      })),
-      launchPersistentSession: vi.fn(async () => {
-        abort.abort();
-        return session as never;
-      }),
-      registerPendingCleanup,
-    })).rejects.toThrow("LIVE_BROWSER_OPEN_ABORTED");
+      acquireReadyProfile: vi.fn(async () => profileLease) as never,
+      launchAdsPowerSession: vi.fn(async () => { throw launchError; }) as never,
+      registerPendingCleanup: vi.fn(async (owner) => { pendingOwners.push(owner); }),
+    })).rejects.toMatchObject({
+      message: "ADSPOWER_PARKING_FAILED",
+      cleanupUncertain: true,
+      pendingCleanupOwner: expect.objectContaining({ close: expect.any(Function) }),
+    });
 
-    expect(registerPendingCleanup).not.toHaveBeenCalled();
-    expect(browser.close).toHaveBeenCalledOnce();
-    expect(release).toHaveBeenCalledOnce();
-    expect(closeTransport).toHaveBeenCalledOnce();
+    expect(pendingOwner.close).toHaveBeenCalledOnce();
+    expect(profileLease.stop).not.toHaveBeenCalled();
+    expect(profileLease.release).not.toHaveBeenCalled();
+    expect(transport.close).not.toHaveBeenCalled();
+    expect(pendingOwners).toHaveLength(1);
   });
 
-  it("acquires exactly one profile from the single background observation", async () => {
-    const released: string[] = [];
-    const firstSession = { browserContext: {}, close: vi.fn(async () => undefined) };
-    const secondSession = { browserContext: {}, close: vi.fn(async () => undefined) };
-    const transport = {
-      route: { kind: "DIRECT" as const },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => ({ address: "80.24.1.2" })),
-      resolveSpanishExitIdentityInContext: vi.fn()
-        .mockResolvedValueOnce({ address: "80.24.1.3", country: "ES" as const })
-        .mockResolvedValueOnce({ address: "80.24.1.3", country: "ES" as const }),
-      close: vi.fn(async () => undefined),
-    };
-    const acquire = vi.fn(async ({ exitAddress }: { exitAddress: string }) => ({
-      phase: "ready" as const,
-      profileId: exitAddress,
-      requiresReset: false as const,
-      userDataDir: `C:\\${exitAddress}`,
-      release: async () => { released.push(exitAddress); },
+  it("keeps the original open failure and exposes a pending owner when retention registration fails", async () => {
+    const transport = transportFor();
+    const profileLease = lease();
+    const runtime = openedRuntime();
+    runtime.session.close.mockRejectedValueOnce(new Error("SESSION_CLOSE_UNPROVEN"));
+    const registerPendingCleanup = vi.fn(async () => {
+      throw new Error("RETENTION_REGISTRY_UNAVAILABLE");
+    });
+    const launch = vi.fn(async () => ({
+      browser: runtime.browser,
+      context: {} as never,
+      page: {} as never,
+      session: runtime.session,
     }));
-    const launch = vi.fn()
-      .mockResolvedValueOnce(firstSession)
-      .mockResolvedValueOnce(secondSession);
+    transport.resolveExitIdentityInContext.mockRejectedValueOnce(
+      new Error("EXIT_IDENTITY_OBSERVER_FAILED"),
+    );
 
-    const opened = await openLiveBrowserRuntime({
-      route: { ...route, kind: "DIRECT" },
+    let thrown: unknown;
+    try {
+      await openLiveBrowserRuntime({
+        route: route("DIRECT"),
+        environment: {},
+        profileSettings: { maxProfiles: 15 },
+        binding: { caseId: "case", runId: "run" },
+        identityKey: "identity",
+        contextOptions: {},
+      }, {
+        prepareTransport: vi.fn(async () => transport as never),
+        acquireReadyProfile: vi.fn(async () => profileLease) as never,
+        launchAdsPowerSession: launch as never,
+        registerPendingCleanup,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toBe("ADSPOWER_BROWSER_EXIT_UNSTABLE");
+    expect((thrown as Error & { readonly pendingCleanupOwner?: unknown })
+      .pendingCleanupOwner).toBeDefined();
+    expect(registerPendingCleanup).toHaveBeenCalledOnce();
+  });
+
+  it("wraps a sealed open failure when partial-owner cleanup and registration both fail", async () => {
+    const transport = transportFor("83.58.125.236");
+    transport.resolveExitIdentityInContext.mockResolvedValueOnce({
+      address: "80.24.1.2",
+      samples: ["80.24.1.2", "80.24.1.2", "80.24.1.2"],
+      stable: true as const,
+    });
+    const profileLease = lease();
+    const sealedOpenError = new Error("ADSPOWER_PROFILE_STOP_UNPROVEN");
+    Object.preventExtensions(sealedOpenError);
+    profileLease.stop.mockRejectedValueOnce(sealedOpenError);
+    const runtime = openedRuntime();
+    runtime.session.close
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error("SESSION_CLOSE_UNPROVEN"));
+    const registerPendingCleanup = vi.fn(async () => {
+      throw new Error("RETENTION_REGISTRY_UNAVAILABLE");
+    });
+
+    let thrown: unknown;
+    try {
+      await openLiveBrowserRuntime({
+        route: route("DIRECT"),
+        environment: {},
+        profileSettings: { maxProfiles: 15 },
+        binding: { caseId: "case", runId: "run" },
+        identityKey: "identity",
+        contextOptions: {},
+      }, {
+        prepareTransport: vi.fn(async () => transport as never),
+        acquireReadyProfile: vi.fn(async () => profileLease) as never,
+         launchAdsPowerSession: vi.fn(async () => {
+           throw sealedOpenError;
+         }) as never,
+        registerPendingCleanup,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toMatchObject({
+      message: "ADSPOWER_PROFILE_STOP_UNPROVEN",
+      cleanupUncertain: true,
+      pendingCleanupOwner: expect.objectContaining({ close: expect.any(Function) }),
+      cleanupCause: expect.any(Error),
+      pendingCleanupRegistrationError: expect.objectContaining({
+        message: "RETENTION_REGISTRY_UNAVAILABLE",
+      }),
+    });
+    expect((thrown as Error).cause).toBe(sealedOpenError);
+    expect(registerPendingCleanup).toHaveBeenCalledOnce();
+  });
+
+  it("does not stop or release a partial profile when the browser close is unproven", async () => {
+    const transport = transportFor();
+    const profileLease = lease();
+    const runtime = openedRuntime();
+    runtime.browser.close.mockRejectedValueOnce(new Error("CDP_CLOSE_FAILED"));
+    transport.resolveExitIdentityInContext.mockRejectedValueOnce(
+      new Error("ADSPOWER_BROWSER_EXIT_UNSTABLE"),
+    );
+
+    await expect(openLiveBrowserRuntime({
+      route: route("DIRECT"),
       environment: {},
-      profileSettings: { persistentProfiles: true, maxPersistentProfiles: 25, onExitIpChange: "switch-profile" },
+      profileSettings: { maxProfiles: 15 },
       binding: { caseId: "case", runId: "run" },
       identityKey: "identity",
       contextOptions: {},
     }, {
       prepareTransport: vi.fn(async () => transport as never),
-      acquireReadyProfile: acquire as never,
-      launchPersistentSession: launch,
+      acquireReadyProfile: vi.fn(async () => profileLease) as never,
+      // Deliberately return a partial launch result so the open boundary must
+      // use its fail-closed partial-owner cleanup path.
+      launchAdsPowerSession: vi.fn(async () => ({
+        browser: runtime.browser,
+        context: {} as never,
+        page: {} as never,
+        session: null,
+      })) as never,
+    })).rejects.toMatchObject({
+      cleanupUncertain: true,
+      pendingCleanupOwner: expect.anything(),
     });
 
-    expect(acquire.mock.calls.map(([input]) => input.exitAddress)).toEqual(["80.24.1.2"]);
-    expect(firstSession.close).not.toHaveBeenCalled();
-    expect(released).toEqual([]);
-    expect(opened.session).toBe(firstSession);
-    await opened.runtime.close();
+    expect(profileLease.stop).not.toHaveBeenCalled();
+    expect(profileLease.release).not.toHaveBeenCalled();
+    expect(transport.close).not.toHaveBeenCalled();
   });
-  it("passes configured desktop systems through to persistent profile acquisition", async () => {
-    const transport = {
-      route: { kind: "DIRECT" as const },
-      request: vi.fn(),
-      resolveExitIdentity: vi.fn(async () => ({ address: "80.24.1.2" })),
-      resolveSpanishExitIdentityInContext: vi.fn(),
-      close: vi.fn(async () => undefined),
-    };
-    const release = vi.fn(async () => undefined);
-    const acquire = vi.fn(async (input: { readonly browserSystems?: readonly string[] }) => {
-      expect(input.browserSystems).toEqual(["macos", "linux"]);
-      return {
-        phase: "ready" as const,
-        profileId: "profile",
-        requiresReset: false as const,
-        userDataDir: "C:\\profiles\\browser-systems",
-        release,
-      };
-    });
-    const session = { close: vi.fn(async () => undefined) };
 
-    const opened = await openLiveBrowserRuntime({
-      route: { ...route, kind: "DIRECT" },
+  it("does not release a protected partial profile while CDP is still connected", async () => {
+    const transport = transportFor();
+    const profileLease = lease();
+    const runtime = openedRuntime();
+    runtime.browser.close.mockImplementation(async () => undefined);
+    transport.resolveExitIdentityInContext.mockRejectedValueOnce(
+      new Error("ADSPOWER_PROFILE_DISCARD_PROTECTED"),
+    );
+
+    await expect(openLiveBrowserRuntime({
+      route: route("DIRECT"),
       environment: {},
-      profileSettings: {
-        persistentProfiles: true,
-        maxPersistentProfiles: 25,
-        onExitIpChange: "switch-profile",
-        browserSystems: ["macos", "linux"],
-      },
+      profileSettings: { maxProfiles: 15 },
       binding: { caseId: "case", runId: "run" },
       identityKey: "identity",
       contextOptions: {},
     }, {
       prepareTransport: vi.fn(async () => transport as never),
-      acquireReadyProfile: acquire as never,
-      launchPersistentSession: vi.fn(async () => session as never),
+      acquireReadyProfile: vi.fn(async () => profileLease) as never,
+      launchAdsPowerSession: vi.fn(async () => ({
+        browser: runtime.browser,
+        context: {} as never,
+        page: {} as never,
+        session: null,
+      })) as never,
+    })).rejects.toMatchObject({
+      cleanupUncertain: true,
+      pendingCleanupOwner: expect.anything(),
     });
 
-    expect(acquire).toHaveBeenCalledOnce();
-    await opened.runtime.close();
+    expect(profileLease.release).not.toHaveBeenCalled();
+    expect(transport.close).not.toHaveBeenCalled();
   });
-
 });

@@ -1,60 +1,54 @@
-import type { Browser, BrowserContextOptions, LaunchOptions } from "playwright";
-import { execFile } from "node:child_process";
-import { readdir, readFile, realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import type { BrowserContextOptions } from "playwright";
 
 import {
-  createStableLiveBrowserContextOptions,
-  createStableLiveBrowserLaunchOptions,
-} from "../browser/profile/stable-live-profile.js";
-import {
-  launchInteractiveChromium,
-  type InteractiveChromiumOptions,
-} from "../browser/profile/interactive-chromium.js";
-import {
-  parsePreparedRouteDescriptor,
   prepareLiveRouteTransport,
-  type PreparedLiveRouteDescriptor,
   type PreparedLiveRouteTransport,
 } from "../network/prepared-live-route-transport.js";
 import type { LiveNetworkRoute } from "../network/live-network-route.js";
-import type { LiveNetworkSettings } from "../network/live-network-settings.js";
 import {
-  acquireReadyPersistentProfile,
-  createLiveBrowserRuntimeOwner,
-  launchPersistentLiveRunContext,
-  PersistentLaunchCleanupUnprovenError,
-  type LiveBrowserRuntimeOwner,
-} from "../browser/profile/persistent-live-context.js";
+  canonicalizePublicIpAddress,
+  type ExitIpSampleResolution,
+} from "../browser/persistence/exit-ip-resolver.js";
+import {
+  adsPowerLaunchLeaseCleanupComplete,
+  adsPowerLaunchPendingCleanupOwner,
+  createAdsPowerLiveRuntimeOwner,
+  launchAdsPowerLiveRunContext,
+  type AdsPowerPendingCleanupOwner,
+  type AdsPowerLiveRuntimeOwner,
+} from "../browser/adspower/adspower-live-context.js";
 import type { ReadyPersistentProfileLease } from "../browser/persistence/index.js";
 import type { AdsPowerBrowserSystem } from "../browser/adspower/adspower-types.js";
 import {
-  createIsolatedLiveRunContext,
-  type RunBoundBrowserContext,
-  type RunContextBinding,
+  acquirePersistentProfile,
+  type AcquirePersistentProfileOptions,
+} from "../browser/persistence/persistent-profile-registry.js";
+import type {
+  RunBoundBrowserContext,
+  RunContextBinding,
+  RunContextCloseOptions,
 } from "../runtime/run-browser-context.js";
-import { createContextWithHarFallback } from "../observability/live-har-capture.js";
 import {
   latestLiveBrowserRetention,
   type RetainedLiveBrowser,
 } from "./live-browser-retention.js";
 
-export const DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS = Object.freeze(
-  createStableLiveBrowserLaunchOptions(),
-);
+/** AdsPower owns launch, fingerprint, locale, timezone, and profile storage. */
+export const DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS: BrowserContextOptions = Object.freeze({});
 
-export const DEFAULT_LIVE_BROWSER_CONTEXT_OPTIONS: BrowserContextOptions =
-  Object.freeze(createStableLiveBrowserContextOptions());
-
-export const LIVE_WEBRTC_IP_ISOLATION_ARGUMENT =
-  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
-
-export type LiveBrowserPersistentProfileSettings = Pick<
-  LiveNetworkSettings,
-  "persistentProfiles" | "maxPersistentProfiles" | "onExitIpChange"
-> & {
+export interface LiveBrowserPersistentProfileSettings {
+  readonly headless?: boolean;
+  /** Schema-v2 AdsPower profile settings. */
+  readonly maxProfiles?: number;
+  readonly protectedIds?: readonly string[];
+  /** Desktop systems eligible when AdsPower creates a new profile. */
   readonly browserSystems?: readonly AdsPowerBrowserSystem[];
-};
+  /** Transitional aliases accepted while the batch adapter is migrated. */
+  readonly persistentProfiles?: boolean;
+  readonly maxPersistentProfiles?: number;
+  readonly onExitIpChange?: "switch-profile" | "stop";
+}
 
 export interface OpenLiveBrowserRuntimeInput {
   readonly route: LiveNetworkRoute;
@@ -63,423 +57,399 @@ export interface OpenLiveBrowserRuntimeInput {
   readonly binding: RunContextBinding;
   readonly identityKey: string;
   readonly contextOptions: BrowserContextOptions;
+  readonly closeOptions?: RunContextCloseOptions;
   readonly signal?: AbortSignal;
+  readonly onProfileSelected?: (selection: LiveBrowserProfileSelection) => void | Promise<void>;
+  readonly onProfileSelectionError?: () => void | Promise<void>;
+}
+
+export interface LiveBrowserProfileSelection {
+  readonly route: string;
+  readonly proxyPort: number | null;
+  readonly exitIp: string;
+  readonly exitIpHash: string;
+  readonly logicalProfileId: string;
+  readonly adsPowerProfileId: string;
+  /** Transitional logical alias; never use this as the remote AdsPower ID. */
+  readonly profileId: string;
+  readonly profileAction: "CREATED" | "REUSED";
+  /** Hash of the Node-side candidate observation; never used as final identity. */
+  readonly preflightExitIpHash: string;
+  /** Canonical samples observed through the final AdsPower BrowserContext. */
+  readonly browserExitSamples: readonly string[];
+  readonly browserExitStable: true;
+  readonly mappingIdentitySource: "browser";
 }
 
 export interface OpenLiveBrowserRuntimeDependencies {
   readonly prepareTransport?: typeof prepareLiveRouteTransport;
-  readonly acquireReadyProfile?: typeof acquireReadyPersistentProfile;
-  readonly launchPersistentSession?: typeof launchPersistentLiveRunContext;
-  readonly launchEphemeralBrowser?: (
-    route: PreparedLiveRouteDescriptor,
-  ) => Promise<Browser>;
-  readonly createEphemeralSession?: typeof createIsolatedLiveRunContext;
+  readonly acquireReadyProfile?: typeof acquirePersistentProfile;
+  readonly launchAdsPowerSession?: typeof launchAdsPowerLiveRunContext;
   readonly registerPendingCleanup?: (owner: RetainedLiveBrowser) => Promise<void>;
-  readonly confirmProfileDisconnected?: (userDataDir: string) => Promise<boolean>;
 }
 
 export interface OpenedLiveBrowserRuntime {
   readonly session: RunBoundBrowserContext;
-  readonly runtime: LiveBrowserRuntimeOwner;
+  readonly runtime: AdsPowerLiveRuntimeOwner;
 }
 
-function liveBrowserArguments(...additional: string[]): string[] {
-  return [...new Set([
-    ...(DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS.args ?? []),
-    LIVE_WEBRTC_IP_ISOLATION_ARGUMENT,
-    ...additional,
-  ])];
-}
+const REQUIRED_BROWSER_EXIT_SAMPLES = 3;
 
-function liveBrowserLaunchOptions(...additionalArguments: string[]): LaunchOptions {
-  const ignored = DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS.ignoreDefaultArgs;
-  return {
-    ...DEFAULT_LIVE_BROWSER_LAUNCH_OPTIONS,
-    args: liveBrowserArguments(...additionalArguments),
-    ...(Array.isArray(ignored)
-      ? { ignoreDefaultArgs: [...ignored] }
-      : ignored === undefined ? {} : { ignoreDefaultArgs: ignored }),
-  };
-}
-
-export function resolveLiveBrowserLaunchOptions(
-  environment: NodeJS.ProcessEnv = process.env,
-): LaunchOptions {
-  return resolveLiveBrowserLaunchOptionsForRoute(
-    parsePreparedRouteDescriptor(environment),
-  );
-}
-
-export function resolveLiveBrowserLaunchOptionsForRoute(
-  route: PreparedLiveRouteDescriptor,
-): LaunchOptions {
-  if (route.kind === "DIRECT") {
-    return liveBrowserLaunchOptions("--no-proxy-server");
-  }
-  return {
-    ...liveBrowserLaunchOptions(),
-    proxy: { ...route.proxy },
-  };
-}
-
-export async function launchHeadedChromium(
-  interactive: InteractiveChromiumOptions = {},
-  environment: NodeJS.ProcessEnv = process.env,
-): Promise<Browser> {
-  return launchInteractiveChromium(
-    resolveLiveBrowserLaunchOptions(environment),
-    interactive,
-  );
-}
-
-export async function launchHeadedChromiumForRoute(
-  route: PreparedLiveRouteDescriptor,
-  interactive: InteractiveChromiumOptions = {},
-): Promise<Browser> {
-  return launchInteractiveChromium(
-    resolveLiveBrowserLaunchOptionsForRoute(route),
-    interactive,
-  );
-}
-
-/**
- * Opens either persistent or isolated Chromium from one prepared route and
- * transfers all resources to one idempotent runtime owner.
- */
+/** Opens one exclusive AdsPower profile from one prepared route. */
 export async function openLiveBrowserRuntime(
   input: OpenLiveBrowserRuntimeInput,
   dependencies: OpenLiveBrowserRuntimeDependencies = {},
 ): Promise<OpenedLiveBrowserRuntime> {
   const prepareTransport = dependencies.prepareTransport ?? prepareLiveRouteTransport;
   const acquireReadyProfile = dependencies.acquireReadyProfile ??
-    acquireReadyPersistentProfile;
-  const launchPersistentSession = dependencies.launchPersistentSession ??
-    launchPersistentLiveRunContext;
-  const launchEphemeralBrowser = dependencies.launchEphemeralBrowser ??
-    ((route) => launchHeadedChromiumForRoute(route));
-  const createEphemeralSession = dependencies.createEphemeralSession ??
-    createIsolatedLiveRunContext;
+    acquirePersistentProfile;
+  const launchAdsPowerSession = dependencies.launchAdsPowerSession ??
+    launchAdsPowerLiveRunContext;
   const registerPendingCleanup = dependencies.registerPendingCleanup ??
     ((owner: RetainedLiveBrowser) => latestLiveBrowserRetention.adoptPending(owner));
-  const confirmProfileDisconnected = dependencies.confirmProfileDisconnected ??
-    confirmPersistentProfileDisconnected;
 
   let transport: PreparedLiveRouteTransport | null = null;
   let profileLease: ReadyPersistentProfileLease | null = null;
-  let browser: Browser | null = null;
   let session: RunBoundBrowserContext | null = null;
+  let browser: import("playwright").Browser | null = null;
   try {
     throwIfOpenAborted(input.signal);
     transport = await prepareTransport(input.route, input.environment);
     throwIfOpenAborted(input.signal);
-    const identity = await transport.resolveExitIdentity({
+    const preflightIdentity = await transport.resolveExitIdentity({
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     throwIfOpenAborted(input.signal);
 
-    if (input.profileSettings.persistentProfiles) {
-      profileLease = await acquireReadyProfile({
-          exitAddress: identity.address,
-          maxPersistentProfiles: input.profileSettings.maxPersistentProfiles,
-          ...(input.profileSettings.browserSystems === undefined
-            ? {}
-            : { browserSystems: input.profileSettings.browserSystems }),
-          onExitIpChange: input.profileSettings.onExitIpChange,
-      }, {}, input.signal);
-      throwIfOpenAborted(input.signal);
-      session = await launchPersistentSession({
-          userDataDir: profileLease.userDataDir,
-          binding: input.binding,
-          launchOptions: resolveLiveBrowserLaunchOptionsForRoute(transport.route),
-          contextOptions: input.contextOptions,
-      });
-      throwIfOpenAborted(input.signal);
-      const runtime = createLiveBrowserRuntimeOwner({
-        session,
-        profileLease,
-        transport,
-        confirmProfileDisconnected,
-      });
-      profileLease = null;
-      transport = null;
-      return Object.freeze({ session, runtime });
-    }
-
-    browser = await launchEphemeralBrowser(transport.route);
+    const maxProfiles = input.profileSettings.maxProfiles ??
+      input.profileSettings.maxPersistentProfiles;
+    const proxy = input.route.originalProxy ?? input.route.proxy;
+    const acquireOptions: AcquirePersistentProfileOptions = {
+      // The preflight address is observation metadata only. Profile identity
+      // is selected by the route/proxy fingerprint inside the registry.
+      exitAddress: preflightIdentity.address,
+      ...(maxProfiles === undefined ? {} : { maxProfiles }),
+      ...(input.profileSettings.protectedIds === undefined
+        ? {}
+        : { protectedIds: input.profileSettings.protectedIds }),
+      ...(input.profileSettings.browserSystems === undefined
+        ? {}
+        : { browserSystems: input.profileSettings.browserSystems }),
+      ...(proxy === undefined ? {} : { proxy }),
+      ...(input.profileSettings.onExitIpChange === undefined
+        ? {}
+        : { onExitIpChange: input.profileSettings.onExitIpChange }),
+    };
+    profileLease = await acquireReadyProfile(acquireOptions);
     throwIfOpenAborted(input.signal);
-    session = await createContextWithHarFallback(
-      input.contextOptions,
-      (contextOptions) => createEphemeralSession(
-        browser!,
-        input.binding,
-        contextOptions,
-        { identityKey: input.identityKey },
-      ),
+    const opened = await launchAdsPowerSession({
+      headless: input.profileSettings.headless ?? false,
+      lease: profileLease,
+      binding: input.binding,
+      ...(input.closeOptions === undefined ? {} : { closeOptions: input.closeOptions }),
+    });
+    session = opened.session;
+    browser = opened.browser;
+    throwIfOpenAborted(input.signal);
+
+    const browserIdentity = await resolveBrowserExitIdentity(
+      transport,
+      opened.context,
+      input.signal,
     );
     throwIfOpenAborted(input.signal);
-    const ownedBrowser = browser;
-    const ownedTransport = transport;
-    const runtime = createLiveBrowserRuntimeOwner({
+    const actualAddress = browserIdentity.address;
+    // A stable browser exit observation is useful evidence, but it is not a
+    // profile identity. A proxy can legitimately rotate its egress address;
+    // never rekey, discard, or replace the route's resident Profile here.
+    const selection = Object.freeze({
+      route: input.route.id,
+      proxyPort: selectedProxyPort(input.route),
+      exitIp: actualAddress,
+      exitIpHash: profileLease.exitIpHash,
+      logicalProfileId: profileLease.logicalProfileId,
+      adsPowerProfileId: profileLease.adsPowerProfileId,
+      profileId: profileLease.logicalProfileId,
+      profileAction: profileLease.profileAction,
+      preflightExitIpHash: publicExitAddressHash(preflightIdentity.address),
+      browserExitSamples: browserIdentity.samples,
+      browserExitStable: true as const,
+      mappingIdentitySource: "browser" as const,
+    });
+    try {
+      await input.onProfileSelected?.(selection);
+    } catch {
+      try {
+        await input.onProfileSelectionError?.();
+      } catch {
+        // Observability failures must not change the booking flow.
+      }
+    }
+    const runtime = createAdsPowerLiveRuntimeOwner({
       session,
-      closeBrowser: () => ownedBrowser.close(),
-      transport: ownedTransport,
+      browser,
+      profileLease,
+      transport,
     });
     browser = null;
+    profileLease = null;
     transport = null;
     return Object.freeze({ session, runtime });
   } catch (error) {
-    if (error instanceof PersistentLaunchCleanupUnprovenError &&
-        profileLease !== null && transport !== null) {
-      const strandedLease = profileLease;
-      const strandedTransport = transport;
-      await registerPendingCleanup(createUnprovenLaunchCleanupOwner(
-        strandedLease,
-        strandedTransport,
-        confirmProfileDisconnected,
-      ));
+    let failure = error;
+    const launchPendingOwner = adsPowerLaunchPendingCleanupOwner(error);
+    if (adsPowerLaunchLeaseCleanupComplete(error)) {
+      // The AdsPower attach boundary already stopped and released the lease;
+      // retain only the remaining transport cleanup here.
       profileLease = null;
-      transport = null;
-    } else {
-      const partialOwner = createPartialRuntimeOwner(
-        session,
-        browser,
-        profileLease,
-        transport,
-        confirmProfileDisconnected,
-      );
-      try {
-        await partialOwner.close();
-      } catch {
-        await registerPendingCleanup(partialOwner);
-      }
+    }
+    // A failed AdsPower attach may already own a browser/CDP channel that the
+    // launch boundary could not prove closed.  Transfer that owner intact;
+    // rebuilding a second partial owner here would bypass its fail-closed
+    // CDP check and could stop/release a still-live Profile.
+    if (launchPendingOwner !== null) {
       session = null;
       browser = null;
       profileLease = null;
-      transport = null;
     }
-    if (input.signal?.aborted) throw new Error("LIVE_BROWSER_OPEN_ABORTED");
-    throw error;
+    const partialOwner = launchPendingOwner !== null
+      ? createLaunchPendingRuntimeOwner(launchPendingOwner, transport)
+      : isProtectedDiscardError(error)
+        ? createProtectedPartialRuntimeOwner(session, browser, profileLease, transport)
+        : createPartialRuntimeOwner(session, browser, profileLease, transport);
+    try {
+      await partialOwner.close();
+    } catch (cleanupError) {
+      // The caller must keep the route lease while this owner is uncertain.
+      // If the pending registry itself is unavailable, carry the owner on the
+      // original open error so a worker slot can close it before releasing the
+      // route instead of treating an empty runtime as fully cleaned up.
+      const cleanupAttached = attachFailureDetail(
+        failure,
+        "cleanupCause",
+        cleanupError,
+      );
+      const ownerAttached = attachFailureDetail(
+        failure,
+        "pendingCleanupOwner",
+        partialOwner,
+      );
+      let registrationError: unknown;
+      try {
+        await registerPendingCleanup(partialOwner);
+      } catch (caughtRegistrationError) {
+        registrationError = caughtRegistrationError;
+        attachFailureDetail(
+          failure,
+          "pendingCleanupRegistrationError",
+          registrationError,
+        );
+      }
+      if (!cleanupAttached || !ownerAttached || registrationError !== undefined ||
+        !attachFailureDetail(failure, "cleanupUncertain", true)) {
+        failure = createUncertainOpenFailure(
+          failure,
+          partialOwner,
+          cleanupError,
+          registrationError,
+        );
+      }
+    }
+    session = null;
+    browser = null;
+    profileLease = null;
+    transport = null;
+    if (input.signal?.aborted) {
+      // Keep the stable abort category for callers, but carry the original
+      // open failure and any uncertain owner along with it.  Otherwise a
+      // partially cleaned AdsPower owner registered above becomes invisible
+      // to a worker slot, which could release its route while the profile is
+      // still alive.
+      const aborted = new Error("LIVE_BROWSER_OPEN_ABORTED", { cause: failure });
+      for (const property of [
+        "cleanupCause",
+        "pendingCleanupOwner",
+        "pendingCleanupRegistrationError",
+        "cleanupUncertain",
+      ]) {
+        copyFailureDetail(failure, aborted, property);
+      }
+      throw aborted;
+    }
+    throw failure;
   }
 }
 
-function createUnprovenLaunchCleanupOwner(
-  lease: ReadyPersistentProfileLease,
+async function resolveBrowserExitIdentity(
   transport: PreparedLiveRouteTransport,
-  confirmDisconnected: (userDataDir: string) => Promise<boolean>,
+  context: import("playwright").BrowserContext,
+  signal: AbortSignal | undefined,
+): Promise<ExitIpSampleResolution> {
+  const resolver = transport.resolveExitIdentityInContext;
+  if (typeof resolver !== "function") {
+    throw browserExitIdentityUnstable(
+      new Error("ADSPOWER_BROWSER_EXIT_OBSERVER_UNAVAILABLE"),
+    );
+  }
+  try {
+    const observed = await resolver(context, {
+      sampleCount: REQUIRED_BROWSER_EXIT_SAMPLES,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    if (
+      observed.stable !== true ||
+      observed.samples.length < REQUIRED_BROWSER_EXIT_SAMPLES
+    ) throw new Error("ADSPOWER_BROWSER_EXIT_SAMPLES_INCOMPLETE");
+    const samples = observed.samples.map((sample) =>
+      canonicalizePublicIpAddress(sample));
+    if (new Set(samples).size !== 1 ||
+      canonicalizePublicIpAddress(observed.address) !== samples[0]) {
+      throw new Error("ADSPOWER_BROWSER_EXIT_SAMPLES_UNSTABLE");
+    }
+    return Object.freeze({
+      address: samples[0]!,
+      samples: Object.freeze(samples),
+      stable: true as const,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === "LIVE_BROWSER_OPEN_ABORTED") {
+      throw error;
+    }
+    if (signal?.aborted) throw new Error("LIVE_BROWSER_OPEN_ABORTED");
+    throw browserExitIdentityUnstable(error);
+  }
+}
+
+function browserExitIdentityUnstable(cause: unknown): Error {
+  return new Error("ADSPOWER_BROWSER_EXIT_UNSTABLE", { cause });
+}
+
+function publicExitAddressHash(address: string): string {
+  const canonical = canonicalizePublicIpAddress(address);
+  return `sha256:${createHash("sha256")
+    .update("cita-huellas-browser-exit-v1\0", "utf8")
+    .update(canonical, "utf8")
+    .digest("hex")}`;
+}
+
+function isProtectedDiscardError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.message === "ADSPOWER_PROFILE_DISCARD_PROTECTED") return true;
+  return isProtectedDiscardError(error.cause);
+}
+
+function selectedProxyPort(
+  route: LiveNetworkRoute,
+): number | null {
+  if (route.kind === "DIRECT") return null;
+  const port = route.originalProxy?.port ?? route.proxy?.port;
+  if (port === undefined) throw new Error("LIVE_PROXY_PORT_UNAVAILABLE");
+  return port;
+}
+
+function createPartialRuntimeOwner(
+  session: RunBoundBrowserContext | null,
+  browser: import("playwright").Browser | null,
+  profileLease: ReadyPersistentProfileLease | null,
+  transport: PreparedLiveRouteTransport | null,
 ): RetainedLiveBrowser {
-  let leaseReleased = false;
-  let closed = false;
   let closePromise: Promise<void> | null = null;
+  const runtimeOwner = session !== null && browser !== null && profileLease !== null
+    ? createAdsPowerLiveRuntimeOwner({
+        session,
+        browser,
+        profileLease,
+        ...(transport === null ? {} : { transport }),
+      })
+    : null;
+  let profileStopped = profileLease === null;
+  let leaseReleased = profileLease === null;
+  let transportClosed = transport === null;
+  // A profile lease is an exclusive remote owner.  It is safe to stop or
+  // release it only after the CDP channel has been observed disconnected.
+  // Keep this proof across retries when close() fails or the browser remains
+  // connected.
+  let cdpDisconnected = browser === null;
   return Object.freeze({
     close: (): Promise<void> => {
-      if (closed) return Promise.resolve();
       closePromise ??= (async () => {
-        if (!await confirmDisconnected(lease.userDataDir)) {
-          throw new Error("PERSISTENT_CHROMIUM_CLEANUP_STILL_UNPROVEN");
+        if (runtimeOwner !== null) {
+          await runtimeOwner.close();
+          return;
         }
-        if (!leaseReleased) {
-          await lease.release();
-          leaseReleased = true;
+        let firstError: unknown;
+        if (session !== null) {
+          try {
+            await session.close();
+          } catch (error) {
+            firstError = error;
+          }
         }
-        await transport.close();
-        closed = true;
-      })().catch((cleanupError) => {
+        if (browser !== null && !cdpDisconnected) {
+          try {
+            if (browser.isConnected()) await browser.close();
+            if (browser.isConnected()) {
+              throw new Error("ADSPOWER_CDP_STILL_CONNECTED");
+            }
+            cdpDisconnected = true;
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+        if (!cdpDisconnected) {
+          throw firstError ?? new Error("ADSPOWER_CDP_STILL_CONNECTED");
+        }
+        if (profileLease !== null && !profileStopped) {
+          try {
+            await profileLease.stop();
+            profileStopped = true;
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+        if (profileLease !== null && profileStopped && !leaseReleased) {
+          try {
+            await profileLease.release();
+            leaseReleased = true;
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+        if (transport !== null && leaseReleased && !transportClosed) {
+          try {
+            await transport.close();
+            transportClosed = true;
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+        if (firstError !== undefined) throw firstError;
+      })().catch((error) => {
         closePromise = null;
-        throw cleanupError;
+        throw error;
       });
       return closePromise;
     },
   });
 }
 
-export async function confirmPersistentProfileDisconnected(
-  userDataDir: string,
-): Promise<boolean> {
-  const target = await canonicalProfilePath(userDataDir);
-  if (process.platform === "linux") {
-    try {
-      const entries = await readdir("/proc", { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
-        let command: Buffer;
-        try {
-          command = await readFile(`/proc/${entry.name}/cmdline`);
-        } catch (error) {
-          if (isMissingProcessError(error)) continue;
-          return false;
-        }
-        const arguments_ = command.toString("utf8").split("\0").filter(Boolean);
-        for (const argument of arguments_) {
-          if (!argument.startsWith("--user-data-dir=")) continue;
-          if (await profilePathsEqual(argument.slice("--user-data-dir=".length), target)) {
-            return false;
-          }
-        }
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  if (process.platform !== "win32") return false;
-  return new Promise((resolveProbe) => {
-    const script = [
-      "$commands=@(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.CommandLine } | ForEach-Object { $_.CommandLine })",
-      "$commands | ConvertTo-Json -Compress",
-    ].join("; ");
-    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-      timeout: 10_000,
-      windowsHide: true,
-    }, async (error, stdout) => {
-      if (error !== null) return resolveProbe(false);
-      try {
-        const parsed = JSON.parse(stdout) as string | string[] | null;
-        const commands = parsed === null ? [] : Array.isArray(parsed) ? parsed : [parsed];
-        for (const command of commands) {
-          if (await windowsCommandLineUsesProfile(command, target)) return resolveProbe(false);
-        }
-        resolveProbe(true);
-      } catch {
-        resolveProbe(false);
-      }
-    });
-  });
-}
-
-export function parseWindowsCommandLine(commandLine: string): string[] {
-  const arguments_: string[] = [];
-  let current = "";
-  let quoted = false;
-  for (let index = 0; index < commandLine.length; index += 1) {
-    const character = commandLine[index]!;
-    if (character === '"') {
-      quoted = !quoted;
-      continue;
-    }
-    if (/\s/.test(character) && !quoted) {
-      if (current !== "") arguments_.push(current);
-      current = "";
-      continue;
-    }
-    current += character;
-  }
-  if (current !== "") arguments_.push(current);
-  return arguments_;
-}
-
-export async function windowsCommandLineUsesProfile(
-  commandLine: string,
-  target: string,
-): Promise<boolean> {
-  const canonicalTarget = await canonicalProfilePath(target);
-  for (const argument of parseWindowsCommandLine(commandLine)) {
-    if (!argument.startsWith("--user-data-dir=")) continue;
-    if (await profilePathsEqual(argument.slice("--user-data-dir=".length), canonicalTarget)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function canonicalProfilePath(path: string): Promise<string> {
-  const absolute = resolve(path);
-  return realpath(absolute).catch(() => absolute);
-}
-
-async function profilePathsEqual(candidate: string, canonicalTarget: string): Promise<boolean> {
-  const canonicalCandidate = await canonicalProfilePath(candidate);
-  return process.platform === "win32"
-    ? canonicalCandidate.toLocaleLowerCase("en") === canonicalTarget.toLocaleLowerCase("en")
-    : canonicalCandidate === canonicalTarget;
-}
-
-function isMissingProcessError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error &&
-    ["ENOENT", "ESRCH"].includes(String((error as { code?: unknown }).code));
-}
-
-function createPartialRuntimeOwner(
-  session: RunBoundBrowserContext | null,
-  browser: Browser | null,
-  profileLease: ReadyPersistentProfileLease | null,
+/** Combines a retryable AdsPower launch owner with the route transport. */
+function createLaunchPendingRuntimeOwner(
+  launchOwner: AdsPowerPendingCleanupOwner,
   transport: PreparedLiveRouteTransport | null,
-  confirmProfileDisconnected: (userDataDir: string) => Promise<boolean>,
 ): RetainedLiveBrowser {
-  let sessionClosed = session === null;
-  let browserClosed = browser === null && profileLease === null;
-  let leaseReleased = profileLease === null;
+  let ownerClosed = false;
   let transportClosed = transport === null;
   let closePromise: Promise<void> | null = null;
   return Object.freeze({
     close: (): Promise<void> => {
       closePromise ??= (async () => {
-        let firstError: unknown;
-        if (!sessionClosed) {
-          try {
-            await session!.close();
-            sessionClosed = true;
-          } catch (error) {
-            firstError = error;
-          }
+        if (!ownerClosed) {
+          await launchOwner.close();
+          ownerClosed = true;
         }
-        if (!browserClosed) {
-          const persistentContext = session?.browserContext as ({
-            browser?: () => Browser | null;
-          }) | undefined;
-          const persistentBrowser = profileLease === null ||
-              typeof persistentContext?.browser !== "function"
-            ? null
-            : persistentContext.browser();
-          const ownedBrowser = browser ?? persistentBrowser ?? null;
-          try {
-            if (ownedBrowser !== null) {
-              const wasConnected = typeof ownedBrowser.isConnected === "function"
-                ? ownedBrowser.isConnected()
-                : true;
-              let browserCloseError: unknown;
-              if (wasConnected) {
-                try {
-                  await ownedBrowser.close();
-                } catch (error) {
-                  browserCloseError = error;
-                }
-              }
-              if (typeof ownedBrowser.isConnected === "function") {
-                let stillConnected: boolean;
-                try {
-                  stillConnected = ownedBrowser.isConnected();
-                } catch (error) {
-                  throw new Error("BROWSER_CLEANUP_UNPROVEN", {
-                    cause: browserCloseError ?? error,
-                  });
-                }
-                if (stillConnected) {
-                  throw browserCloseError ?? new Error("BROWSER_STILL_CONNECTED");
-                }
-              } else if (browserCloseError !== undefined) {
-                throw browserCloseError;
-              }
-              browserClosed = true;
-              sessionClosed = true;
-            } else if (sessionClosed || profileLease === null) {
-              browserClosed = true;
-            } else if (await confirmProfileDisconnected(profileLease.userDataDir)) {
-              browserClosed = true;
-              sessionClosed = true;
-            } else {
-              throw new Error("PERSISTENT_BROWSER_CLEANUP_UNPROVEN", { cause: firstError });
-            }
-          } catch (error) {
-            firstError ??= error;
-          }
-        }
-        if (!browserClosed || !sessionClosed) throw firstError ?? new Error("BROWSER_CLEANUP_UNPROVEN");
-        if (!leaseReleased) {
-          await profileLease!.release();
-          leaseReleased = true;
-        }
-        if (!transportClosed) {
-          await transport!.close();
+        if (transport !== null && !transportClosed) {
+          await transport.close();
           transportClosed = true;
         }
       })().catch((error) => {
@@ -491,6 +461,124 @@ function createPartialRuntimeOwner(
   });
 }
 
+/**
+ * Cleanup for a protected candidate is intentionally different from normal
+ * failure cleanup: protection forbids the automatic stop as well as delete.
+ * We close our CDP handles, release only when AdsPower already proves the
+ * profile inactive, and otherwise retain this owner for manual resolution.
+ */
+function createProtectedPartialRuntimeOwner(
+  session: RunBoundBrowserContext | null,
+  browser: import("playwright").Browser | null,
+  profileLease: ReadyPersistentProfileLease | null,
+  transport: PreparedLiveRouteTransport | null,
+): RetainedLiveBrowser {
+  let closePromise: Promise<void> | null = null;
+  let sessionClosed = session === null;
+  let browserClosed = browser === null;
+  let leaseReleased = profileLease === null;
+  let transportClosed = transport === null;
+  return Object.freeze({
+    close: (): Promise<void> => {
+      closePromise ??= (async () => {
+        let firstError: unknown;
+        if (session !== null && !sessionClosed) {
+          try {
+            await session.close();
+            sessionClosed = true;
+          } catch (error) {
+            firstError = error;
+          }
+        }
+        if (browser !== null && !browserClosed) {
+          try {
+            if (browser.isConnected()) await browser.close();
+            if (browser.isConnected()) throw new Error("ADSPOWER_CDP_STILL_CONNECTED");
+            browserClosed = true;
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+        // Never call stop() here: this owner exists only because the remote
+        // ID is protected. `release()` itself refuses active profiles.
+        // A protected profile cannot be stopped by this cleanup path.  It is
+        // still unsafe to release its lease while CDP remains connected.
+        if (profileLease !== null && browserClosed && !leaseReleased) {
+          try {
+            await profileLease.release();
+            leaseReleased = true;
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+        if (transport !== null && browserClosed && leaseReleased && !transportClosed) {
+          try {
+            await transport.close();
+            transportClosed = true;
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+        if (firstError !== undefined) throw firstError;
+      })().catch((error) => {
+        closePromise = null;
+        throw error;
+      });
+      return closePromise;
+    },
+  });
+}
+
 function throwIfOpenAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new Error("LIVE_BROWSER_OPEN_ABORTED");
+}
+
+function attachFailureDetail(
+  error: unknown,
+  property: string,
+  value: unknown,
+): boolean {
+  if (!(error instanceof Error)) return false;
+  try {
+    const existing = (error as Error & Record<string, unknown>)[property];
+    if (existing === value) return true;
+    Object.defineProperty(error, property, {
+      value,
+      configurable: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createUncertainOpenFailure(
+  primary: unknown,
+  owner: RetainedLiveBrowser,
+  cleanupError: unknown,
+  registrationError: unknown,
+): Error {
+  const failure = new Error(
+    primary instanceof Error ? primary.message : String(primary),
+    primary instanceof Error ? { cause: primary } : undefined,
+  );
+  Object.defineProperties(failure, {
+    cleanupUncertain: { value: true, configurable: true },
+    pendingCleanupOwner: { value: owner, configurable: true },
+    cleanupCause: { value: cleanupError, configurable: true },
+    ...(registrationError === undefined
+      ? {}
+      : { pendingCleanupRegistrationError: { value: registrationError, configurable: true } }),
+  });
+  return failure;
+}
+
+function copyFailureDetail(
+  source: unknown,
+  target: Error,
+  property: string,
+): void {
+  if (!(source instanceof Error)) return;
+  const value = (source as Error & Record<string, unknown>)[property];
+  if (value !== undefined) attachFailureDetail(target, property, value);
 }

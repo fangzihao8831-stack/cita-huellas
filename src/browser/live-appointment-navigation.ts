@@ -5,6 +5,7 @@ import type {
   APIResponse,
   CDPSession,
   Download,
+  Frame,
   Locator,
   Page,
   Request,
@@ -87,13 +88,13 @@ export type LiveNavigationErrorCode =
 export interface ShadowBanEvidence {
   readonly operationCode: string;
   readonly occurredAt: string;
+  /** The code/time pair came from the official structured appointment DOM. */
+  readonly provenance?: "OFFICIAL_STRUCTURED_DOM";
 }
 
 export interface ShadowBanDetection {
   readonly evidence?: ShadowBanEvidence;
 }
-
-const SHADOW_BAN_NOTICE = "en breve la oficina pondra a su disposicion nuevas citas";
 
 /** Contains a bounded category only; page text and URLs are deliberately excluded. */
 export class LiveNavigationError extends Error {
@@ -205,82 +206,272 @@ interface NavigationBudget {
   actionNavigationSequence: number;
 }
 
+const ICP_CANONICAL_ORIGIN = new URL(ICPPLUS_ENTRY_URL).origin;
+const ICP_RESULT_PATH_PATTERN =
+  /^\/(?:icpplus|icpplustieb|icpco)\/(?:accitar|acofertarcita|acverformulario)\/?$/i;
+const ICP_DOCUMENT_PATH_PATTERN =
+  /^\/(?:icpplus|icpplustieb|icpco)\/(?:index(?:\.html)?|citar|accitar|acofertarcita|acverformulario|acvalidarentrada|acentrada|acinfo|acgrabar(?:cita)?|acconfirmar(?:cita)?|acfinalizar|acguardar|acsolicitar)\/?$/i;
+const SHADOW_BAN_EVIDENCE_PROOFS = new WeakSet<object>();
+const EXPLICIT_PROXY_REJECTION_PROOFS = new WeakSet<object>();
+
+interface ShadowBanDomExtraction {
+  readonly operationCode: string;
+  readonly occurredAt: string;
+}
+
+function canonicalIcpDocument(rawUrl: string, pathPattern: RegExp): string | null {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (
+    url.origin !== ICP_CANONICAL_ORIGIN ||
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.hash !== "" ||
+    !pathPattern.test(url.pathname)
+  ) return null;
+  const path = url.pathname.replace(/\/+$/, "").toLocaleLowerCase("en") || "/";
+  return `${ICP_CANONICAL_ORIGIN}${path}`;
+}
+
+function trustedShadowBanResultUrl(pageUrl: string): boolean {
+  return canonicalIcpDocument(pageUrl, ICP_RESULT_PATH_PATTERN) !== null;
+}
+
+function mintShadowBanEvidence(
+  extraction: ShadowBanDomExtraction,
+): ShadowBanEvidence {
+  const evidence: ShadowBanEvidence = Object.freeze({
+    operationCode: extraction.operationCode,
+    occurredAt: extraction.occurredAt,
+    provenance: "OFFICIAL_STRUCTURED_DOM",
+  });
+  SHADOW_BAN_EVIDENCE_PROOFS.add(evidence);
+  return evidence;
+}
+
+/**
+ * Extracts operation evidence from the current page's visible, structured
+ * DOM. The legacy string overload below intentionally fails closed.
+ */
+export function extractShadowBanEvidence(page: Page): Promise<ShadowBanEvidence | null>;
+/** @deprecated Plain strings cannot produce destructive evidence. */
+export function extractShadowBanEvidence(pageUrl: string, bodyText: string): null;
 export function extractShadowBanEvidence(
-  pageUrl: string,
-  bodyText: string,
-): ShadowBanEvidence | null {
+  pageOrUrl: Page | string,
+  _bodyText?: string,
+): Promise<ShadowBanEvidence | null> | null {
+  if (typeof pageOrUrl === "string") return null;
+  return (async (): Promise<ShadowBanEvidence | null> => {
+    if (!trustedShadowBanResultUrl(pageOrUrl.url())) return null;
+    let extraction: ShadowBanDomExtraction | null;
+    try {
+      extraction = await pageOrUrl.evaluate(() => {
+        const normalizeLabel = (value: string): string => value
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .replace(/[.:：]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLocaleLowerCase("en");
+        const visible = (element: Element): boolean => {
+          if (!(element instanceof HTMLElement)) return false;
+          if (element.closest(
+            "[hidden], [aria-hidden=\"true\"], footer, header, nav, aside, " +
+            "[role=\"contentinfo\"], [role=\"complementary\"], " +
+            "[role=\"navigation\"], [id*=\"help\" i], [class*=\"help\" i], " +
+            "[id*=\"support\" i], [class*=\"support\" i], " +
+            "[id*=\"ayuda\" i], [class*=\"ayuda\" i], " +
+            "[id*=\"soporte\" i], [class*=\"soporte\" i], " +
+            "[id*=\"footer\" i], [class*=\"footer\" i]",
+          )) return false;
+          const style = getComputedStyle(element);
+          return element.getClientRects().length > 0 &&
+            style.display !== "none" &&
+            style.visibility !== "hidden" &&
+            style.opacity !== "0";
+        };
+        const pairPattern = /([A-F0-9]{32}mol[1-9]\d*)\s+(\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}:\d{2})(?!\d)/ig;
+        const pairs: ShadowBanDomExtraction[] = [];
+        const addPair = (label: Element, value: Element): void => {
+          if (!visible(label) || !visible(value)) return;
+          const labelText = label.getAttribute("aria-label") ?? label.textContent ?? "";
+          if (normalizeLabel(labelText) !== "cod oper") return;
+          const valueText = (value.textContent ?? "").replace(/\s+/g, " ").trim();
+          pairPattern.lastIndex = 0;
+          const matches = [...valueText.matchAll(pairPattern)];
+          if (matches.length !== 1) return;
+          const match = matches[0]!;
+          if (match[1] === undefined || match[2] === undefined) return;
+          pairs.push({ operationCode: match[1], occurredAt: match[2] });
+        };
+        for (const label of Array.from(document.querySelectorAll(
+          "label, dt, th, [role=\"term\"], [aria-label]",
+        ))) {
+          if (!visible(label)) continue;
+          const tag = label.tagName.toLowerCase();
+          if (tag === "dt") {
+            const value = label.nextElementSibling;
+            if (value?.tagName.toLowerCase() === "dd" &&
+                value.parentElement === label.parentElement) addPair(label, value);
+            continue;
+          }
+          if (tag === "th") {
+            const row = label.closest("tr");
+            const value = row === null
+              ? null
+              : Array.from(row.children).find((candidate) =>
+                candidate !== label &&
+                ["td", "th"].includes(candidate.tagName.toLowerCase()),
+              ) ?? null;
+            if (value !== null) addPair(label, value);
+            continue;
+          }
+          if (label.getAttribute("role") === "term") {
+            const value = label.nextElementSibling;
+            if (value !== null &&
+                (value.getAttribute("role") === "definition" ||
+                  value.parentElement === label.parentElement)) addPair(label, value);
+            continue;
+          }
+          const fieldId = label.getAttribute("for");
+          if (tag === "label" && fieldId !== null && fieldId !== "") {
+            const field = document.getElementById(fieldId);
+            if (field !== null) addPair(label, field);
+          }
+          const value = label.nextElementSibling;
+          if (value !== null) addPair(label, value);
+        }
+        const unique = new Map<string, ShadowBanDomExtraction>();
+        for (const pair of pairs) {
+          unique.set(`${pair.operationCode}\u0000${pair.occurredAt}`, pair);
+        }
+        return unique.size === 1 && pairs.length === 1
+          ? [...unique.values()][0] ?? null
+          : null;
+      });
+    } catch {
+      return null;
+    }
+    if (
+      extraction === null ||
+      typeof extraction !== "object" ||
+      typeof extraction.operationCode !== "string" ||
+      !/^[A-F0-9]{32}mol[1-9]\d*$/i.test(extraction.operationCode) ||
+      typeof extraction.occurredAt !== "string" ||
+      !validSpanishTimestamp(extraction.occurredAt)
+    ) return null;
+    if (!trustedShadowBanResultUrl(pageOrUrl.url())) return null;
+    return mintShadowBanEvidence(extraction);
+  })();
+}
+
+export function extractShadowBanDetection(page: Page): Promise<ShadowBanDetection | null>;
+export function extractShadowBanDetection(pageUrl: string, bodyText: string): ShadowBanDetection | null;
+export function extractShadowBanDetection(
+  pageOrUrl: Page | string,
+  bodyText?: string,
+): Promise<ShadowBanDetection | null> | ShadowBanDetection | null {
+  if (typeof pageOrUrl === "string") {
+    return legacyShadowBanDetection(pageOrUrl, bodyText ?? "");
+  }
+  return (async () => {
+    if (!trustedShadowBanResultUrl(pageOrUrl.url())) return null;
+    const evidence = await extractShadowBanEvidence(pageOrUrl);
+    if (evidence !== null) return { evidence };
+    // Restore the committed detector's visible-text rules. Inline Cod. Oper.
+    // text on the real result page is not necessarily a semantic label/value
+    // pair. Classification does not itself authorize profile deletion.
+    for (const read of [
+      () => pageOrUrl.locator("body").innerText({ timeout: 1_000 }),
+      () => pageOrUrl.evaluate(() => document.body?.innerText ?? ""),
+    ]) {
+      try {
+        const text = await read();
+        const detection = legacyShadowBanDetection(pageOrUrl.url(), text);
+        if (detection !== null) return detection;
+      } catch {
+        // Preserve the previous second DOM-reading strategy.
+      }
+    }
+    return null;
+  })();
+}
+
+function legacyShadowBanDetection(pageUrl: string, bodyText: string): ShadowBanDetection | null {
   if (!trustedShadowBanResultUrl(pageUrl)) return null;
   const match = bodyText.match(
     /Cod\.\s*Oper\.:\s*([A-F0-9]{32}mol[1-9]\d*)(?![A-Za-z0-9])\s+(\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}:\d{2})(?!\d)/i,
   );
-  if (match === null) return null;
-  if (!validSpanishTimestamp(match[2]!)) return null;
-  return { operationCode: match[1]!, occurredAt: match[2]! };
-}
-
-export function extractShadowBanDetection(
-  pageUrl: string,
-  bodyText: string,
-): ShadowBanDetection | null {
-  if (!trustedShadowBanResultUrl(pageUrl)) return null;
-  const evidence = extractShadowBanEvidence(pageUrl, bodyText);
-  if (evidence !== null) return { evidence };
+  if (match !== null && validSpanishTimestamp(match[2]!)) {
+    return { evidence: { operationCode: match[1]!, occurredAt: match[2]! } };
+  }
   if (/\bcod oper\b/.test(normalizeText(bodyText))) return {};
-  return bodyText
-    .split(/[.!?;\r\n]+/)
-    .some((segment) => normalizeText(segment) === SHADOW_BAN_NOTICE)
-    ? {}
-    : null;
+  return bodyText.split(/[.!?;\r\n]+/).some((segment) =>
+    normalizeText(segment) === "en breve la oficina pondra a su disposicion nuevas citas",
+  ) ? {} : null;
 }
 
-function trustedShadowBanResultUrl(pageUrl: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(pageUrl);
-  } catch {
-    return false;
-  }
-  const path = url.pathname.toLocaleLowerCase("en");
-  if (
-    url.protocol !== "https:" ||
-    url.host !== "icp.administracionelectronica.gob.es" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    !/^\/(?:icpplus|icpplustieb|icpco)\/(?:accitar|acofertarcita|acverformulario)$/.test(path)
-  ) return false;
-  return true;
+/**
+ * Checks the complete, provenance-bearing shadow-ban proof before it reaches
+ * any destructive route/Profile operation.  Callers must not treat a
+ * marker-only detection or an unlabelled object as equivalent evidence.
+ */
+export function isValidShadowBanEvidence(
+  value: unknown,
+): value is ShadowBanEvidence {
+  if (value === null || typeof value !== "object" ||
+      !SHADOW_BAN_EVIDENCE_PROOFS.has(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return candidate.provenance === "OFFICIAL_STRUCTURED_DOM" &&
+    typeof candidate.operationCode === "string" &&
+    /^[A-F0-9]{32}mol[1-9]\d*$/i.test(candidate.operationCode) &&
+    typeof candidate.occurredAt === "string" &&
+    validSpanishTimestamp(candidate.occurredAt);
 }
 
-export async function readShadowBanEvidence(
+export function readShadowBanEvidence(
+  page: Page,
+): Promise<ShadowBanEvidence | null>;
+/** @deprecated Plain readers cannot produce destructive evidence. */
+export function readShadowBanEvidence(
   pageUrl: string,
   readers: readonly (() => Promise<string>)[],
+): Promise<null>;
+export function readShadowBanEvidence(
+  pageOrUrl: Page | string,
+  _readers?: readonly (() => Promise<string>)[],
 ): Promise<ShadowBanEvidence | null> {
-  if (!trustedShadowBanResultUrl(pageUrl)) return null;
-  for (const read of readers) {
-    try {
-      const evidence = extractShadowBanEvidence(pageUrl, await read());
-      if (evidence !== null) return evidence;
-    } catch {
-      // Try the next DOM-reading strategy. The page result remains authoritative.
-    }
-  }
-  return null;
+  if (typeof pageOrUrl === "string") return Promise.resolve(null);
+  return extractShadowBanEvidence(pageOrUrl);
 }
 
-export async function readShadowBanDetection(
+export function readShadowBanDetection(page: Page): Promise<ShadowBanDetection | null>;
+export function readShadowBanDetection(
   pageUrl: string,
   readers: readonly (() => Promise<string>)[],
+): Promise<ShadowBanDetection | null>;
+export async function readShadowBanDetection(
+  pageOrUrl: Page | string,
+  readers?: readonly (() => Promise<string>)[],
 ): Promise<ShadowBanDetection | null> {
-  if (!trustedShadowBanResultUrl(pageUrl)) return null;
-  for (const read of readers) {
-    try {
-      const detection = extractShadowBanDetection(pageUrl, await read());
-      if (detection !== null) return detection;
-    } catch {
-      // Try the next DOM-reading strategy. The page result remains authoritative.
+  if (typeof pageOrUrl === "string") {
+    if (!trustedShadowBanResultUrl(pageOrUrl)) return null;
+    for (const read of readers ?? []) {
+      try {
+        const detection = legacyShadowBanDetection(pageOrUrl, await read());
+        if (detection !== null) return detection;
+      } catch {
+        // Try the next DOM-reading strategy, as in the committed detector.
+      }
     }
+    return null;
   }
-  return null;
+  return extractShadowBanDetection(pageOrUrl);
 }
 
 function validSpanishTimestamp(value: string): boolean {
@@ -1571,12 +1762,7 @@ export class LiveAppointmentNavigator {
         await page.waitForTimeout(Math.min(this.#pollIntervalMs, requireRemaining(budget)));
         continue;
       }
-      const shadowBanDetection = await readShadowBanDetection(page.url(), [
-        () => page.locator("body").innerText({
-          timeout: Math.min(1_000, requireRemaining(budget)),
-        }),
-        () => page.evaluate(() => document.body?.innerText ?? ""),
-      ]);
+      const shadowBanDetection = await readShadowBanDetection(page);
       if (shadowBanDetection !== null) {
         await this.#observePageChange(page, observation, "AFTER", budget);
         throw new LiveNavigationError("SHADOW_BAN", shadowBanDetection.evidence);
@@ -2419,6 +2605,8 @@ export class LiveAppointmentNavigator {
 
 export interface RawErrorEvidence {
   readonly httpStatus?: unknown;
+  readonly httpStatusSource?: unknown;
+  readonly blockedPageTemplate?: unknown;
   readonly navigationError?: unknown;
   readonly browserError?: unknown;
   readonly proxyErrorCode?: unknown;
@@ -2427,6 +2615,17 @@ export interface RawErrorEvidence {
   readonly semanticText?: unknown;
   readonly retryAfter?: unknown;
 }
+
+// Error evidence may carry only canonical, low-cardinality page markers. Do
+// not persist arbitrary page text (which could contain applicant data).
+const SAFE_ERROR_SEMANTIC_MARKERS = new Set([
+  "request rejected",
+  "access denied",
+  "access blocked",
+  "intrusion prevention",
+  "acceso denegado",
+  "ip bloqueada",
+]);
 
 function safeErrorCode(
   value: unknown,
@@ -2446,6 +2645,96 @@ function safeBrowserCategory(value: unknown): string | undefined {
   return "BROWSER_ERROR";
 }
 
+interface StableRejectionTemplate {
+  readonly marker:
+    | "request rejected"
+    | "access denied"
+    | "access blocked"
+    | "intrusion prevention"
+    | "acceso denegado"
+    | "ip bloqueada";
+}
+
+interface CommittedDocumentRejection {
+  readonly response: Response;
+  readonly request: Request;
+  readonly frame: ReturnType<Response["frame"]>;
+  readonly canonicalUrl: string;
+  readonly navigationSequence: number;
+}
+
+function navigationRequest(request: Request): boolean {
+  try {
+    return typeof request.isNavigationRequest === "function" &&
+      request.isNavigationRequest();
+  } catch {
+    return false;
+  }
+}
+
+async function readVisibleRejectionTemplate(
+  page: Page,
+): Promise<StableRejectionTemplate | null> {
+  try {
+    const result = await page.evaluate(() => {
+      const normalize = (value: string): string => value
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLocaleLowerCase("en");
+      const markerFor = (value: string): StableRejectionTemplate["marker"] | null => {
+        const normalized = normalize(value);
+        if (normalized === "request rejected" ||
+            normalized === "the requested url was rejected" ||
+            normalized === "requested url was rejected") return "request rejected";
+        if (normalized === "access denied") return "access denied";
+        if (normalized === "access blocked") return "access blocked";
+        if (normalized === "intrusion prevention") return "intrusion prevention";
+        if (normalized === "acceso denegado") return "acceso denegado";
+        if (normalized === "ip bloqueada") return "ip bloqueada";
+        return null;
+      };
+      const visible = (element: Element): boolean => {
+        if (!(element instanceof HTMLElement)) return false;
+        if (element.closest("[hidden], [aria-hidden=\"true\"]")) return false;
+        const style = getComputedStyle(element);
+        return element.getClientRects().length > 0 &&
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          style.opacity !== "0";
+      };
+      const matches = Array.from(document.querySelectorAll("h1, h2, h3"))
+        .filter(visible)
+        .map((element) => markerFor(element.textContent ?? ""))
+        .filter((marker): marker is StableRejectionTemplate["marker"] => marker !== null);
+      const unique = [...new Set(matches)];
+      return unique.length === 1 && matches.length === 1
+        ? { marker: unique[0]! }
+        : null;
+    });
+    if (result === null || typeof result !== "object") return null;
+    const marker = (result as { readonly marker?: unknown }).marker;
+    return typeof marker === "string" &&
+        SAFE_ERROR_SEMANTIC_MARKERS.has(marker)
+      ? { marker: marker as StableRejectionTemplate["marker"] }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * This membership is intentionally not serializable or constructible by an
+ * adapter. The enumerable fields on ErrorEvidence are report data only.
+ */
+export function isVerifiedExplicitProxyRejectionEvidence(
+  value: unknown,
+): value is ErrorEvidence {
+  return value !== null && typeof value === "object" &&
+    EXPLICIT_PROXY_REJECTION_PROOFS.has(value);
+}
+
 /**
  * Collects only stable categories. It never stores response text, request URLs,
  * headers, cookies, tokens, or arbitrary Error messages.
@@ -2454,23 +2743,49 @@ export class SanitizedErrorEvidenceCollector {
   readonly #page: Page | undefined;
   readonly #initialRequestUsesProxy: boolean;
   #httpStatus: number | null | undefined;
+  #httpStatusSource: "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE" | undefined;
   #navigationError: string | undefined;
   #proxyErrorCode: string | undefined;
+  #navigationSequence = 0;
+  #currentDocumentUrl: string | null = null;
+  #pendingDocumentRejection: CommittedDocumentRejection | undefined;
+  #committedDocumentRejection: CommittedDocumentRejection | undefined;
   readonly #onResponse: (response: Response) => void;
   readonly #onRequestFailed: (request: Request) => void;
+  readonly #onFrameNavigated: (frame: Frame) => void;
 
   public constructor(page?: Page, initialRequestUsesProxy = false) {
     this.#page = page;
     this.#initialRequestUsesProxy = initialRequestUsesProxy;
     this.#onResponse = (response) => {
-      if (
-        response.request().resourceType() === "document" &&
-        response.frame() === response.frame().page().mainFrame()
-      ) {
-        this.#httpStatus = response.status();
-        this.#navigationError = undefined;
-        this.#proxyErrorCode = undefined;
+      if (this.#page === undefined) return;
+      let request: Request;
+      let frame: Frame | null;
+      let responseUrl: string;
+      try {
+        request = response.request();
+        frame = response.frame();
+        responseUrl = response.url();
+      } catch {
+        return;
       }
+      if (request.resourceType() !== "document" || frame !== this.#page.mainFrame()) return;
+      this.#httpStatus = response.status();
+      this.#httpStatusSource = "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE";
+      this.#navigationError = undefined;
+      this.#proxyErrorCode = undefined;
+      this.#pendingDocumentRejection = undefined;
+      this.#committedDocumentRejection = undefined;
+      if (response.status() !== 403 || !navigationRequest(request)) return;
+      const canonicalUrl = canonicalIcpDocument(responseUrl, ICP_DOCUMENT_PATH_PATTERN);
+      if (canonicalUrl === null) return;
+      this.#pendingDocumentRejection = {
+        response,
+        request,
+        frame,
+        canonicalUrl,
+        navigationSequence: this.#navigationSequence + 1,
+      };
     };
     this.#onRequestFailed = (request) => {
       const resourceType = request.resourceType();
@@ -2485,6 +2800,9 @@ export class SanitizedErrorEvidenceCollector {
       }
       if (resourceType === "document") {
         this.#httpStatus = undefined;
+        this.#httpStatusSource = undefined;
+        this.#pendingDocumentRejection = undefined;
+        this.#committedDocumentRejection = undefined;
         const navigationError = safeErrorCode(request.failure()?.errorText);
         if (navigationError !== undefined && SAFE_PROXY_ERROR_CODES.has(navigationError)) {
           if (this.#initialRequestUsesProxy) this.#proxyErrorCode = navigationError;
@@ -2494,18 +2812,48 @@ export class SanitizedErrorEvidenceCollector {
         }
       }
     };
+    this.#onFrameNavigated = (frame) => {
+      if (this.#page === undefined || frame !== this.#page.mainFrame()) return;
+      this.#navigationSequence += 1;
+      let currentUrl: string;
+      try {
+        currentUrl = frame.url();
+      } catch {
+        this.#currentDocumentUrl = null;
+        this.#pendingDocumentRejection = undefined;
+        this.#committedDocumentRejection = undefined;
+        return;
+      }
+      this.#currentDocumentUrl = canonicalIcpDocument(
+        currentUrl,
+        ICP_DOCUMENT_PATH_PATTERN,
+      );
+      const pending = this.#pendingDocumentRejection;
+      this.#pendingDocumentRejection = undefined;
+      this.#committedDocumentRejection = pending !== undefined &&
+          pending.navigationSequence === this.#navigationSequence &&
+          pending.canonicalUrl === this.#currentDocumentUrl
+        ? { ...pending, navigationSequence: this.#navigationSequence }
+        : undefined;
+    };
     page?.on("response", this.#onResponse);
     page?.on("requestfailed", this.#onRequestFailed);
+    page?.on("framenavigated", this.#onFrameNavigated);
   }
 
   public static sanitize(input: RawErrorEvidence): ErrorEvidence {
     const result: {
       httpStatus?: number | null;
+      httpStatusSource?:
+        | "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE"
+        | "ADAPTER_STATE_CLASSIFICATION";
+      blockedPageTemplate?: "REQUEST_REJECTED";
       navigationError?: string | null;
       browserError?: string | null;
       proxyErrorCode?: string | null;
       sessionExpired?: boolean;
       validationError?: boolean;
+      semanticText?: readonly string[];
     } = {};
     if (input.httpStatus === null) result.httpStatus = null;
     else if (
@@ -2514,6 +2862,15 @@ export class SanitizedErrorEvidenceCollector {
       input.httpStatus >= 100 &&
       input.httpStatus <= 599
     ) result.httpStatus = input.httpStatus;
+    if (
+      input.httpStatusSource === "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE" ||
+      input.httpStatusSource === "ADAPTER_STATE_CLASSIFICATION"
+    ) {
+      result.httpStatusSource = input.httpStatusSource;
+    }
+    if (input.blockedPageTemplate === "REQUEST_REJECTED") {
+      result.blockedPageTemplate = input.blockedPageTemplate;
+    }
     const navigationError = safeErrorCode(input.navigationError);
     if (navigationError !== undefined) result.navigationError = navigationError;
     const browserError = safeBrowserCategory(input.browserError);
@@ -2528,6 +2885,13 @@ export class SanitizedErrorEvidenceCollector {
     if (typeof input.validationError === "boolean") {
       result.validationError = input.validationError;
     }
+    if (Array.isArray(input.semanticText)) {
+      const markers = input.semanticText
+        .filter((value): value is string => typeof value === "string")
+        .map((value) => normalizeText(value))
+        .filter((value) => SAFE_ERROR_SEMANTIC_MARKERS.has(value));
+      if (markers.length > 0) result.semanticText = [...new Set(markers)];
+    }
     return result;
   }
 
@@ -2535,10 +2899,69 @@ export class SanitizedErrorEvidenceCollector {
     return SanitizedErrorEvidenceCollector.sanitize({
       ...input,
       ...(input.httpStatus === undefined ? { httpStatus: this.#httpStatus } : {}),
+      ...(input.httpStatusSource === undefined
+        ? this.#httpStatusSource === undefined
+          ? {}
+          : { httpStatusSource: this.#httpStatusSource }
+        : {}),
       ...(input.navigationError === undefined
         ? { navigationError: this.#navigationError }
         : {}),
     });
+  }
+
+  /**
+   * Captures the destructive-rejection proof without accepting any
+   * caller-supplied provenance, template, or semantic marker. The returned
+   * object's enumerable fields are still report-only; the private WeakSet
+   * membership is the only authorization carried to the destructive gate.
+   */
+  public async captureVerified(input: RawErrorEvidence = {}): Promise<ErrorEvidence> {
+    const captured = this.capture({
+      ...input,
+      ...(this.#httpStatus === undefined ? {} : { httpStatus: this.#httpStatus }),
+      ...(this.#httpStatusSource === undefined
+        ? {}
+        : { httpStatusSource: this.#httpStatusSource }),
+    });
+    const committed = this.#committedDocumentRejection;
+    if (this.#page === undefined || committed === undefined ||
+        committed.navigationSequence !== this.#navigationSequence ||
+        committed.frame !== this.#page.mainFrame() ||
+        committed.response.status() !== 403 ||
+        !navigationRequest(committed.request)) return captured;
+    let pageUrl: string;
+    try {
+      pageUrl = this.#page.url();
+    } catch {
+      return captured;
+    }
+    if (canonicalIcpDocument(pageUrl, ICP_DOCUMENT_PATH_PATTERN) !== committed.canonicalUrl) {
+      return captured;
+    }
+    const template = await readVisibleRejectionTemplate(this.#page);
+    if (template === null || committed.navigationSequence !== this.#navigationSequence) {
+      return captured;
+    }
+    let documentUrl: string | null = null;
+    try {
+      documentUrl = await this.#page.evaluate(() => location.href);
+    } catch {
+      return captured;
+    }
+    if (typeof documentUrl !== "string" ||
+        canonicalIcpDocument(documentUrl, ICP_DOCUMENT_PATH_PATTERN) !== committed.canonicalUrl ||
+        this.#currentDocumentUrl !== committed.canonicalUrl ||
+        committed.navigationSequence !== this.#navigationSequence) return captured;
+    const verified = Object.freeze(SanitizedErrorEvidenceCollector.sanitize({
+      ...captured,
+      httpStatus: 403,
+      httpStatusSource: "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE",
+      blockedPageTemplate: "REQUEST_REJECTED",
+      semanticText: [template.marker],
+    }));
+    EXPLICIT_PROXY_REJECTION_PROOFS.add(verified);
+    return verified;
   }
 
   public captureStallErrorEvidence(): ErrorEvidence {
@@ -2550,5 +2973,6 @@ export class SanitizedErrorEvidenceCollector {
   public dispose(): void {
     this.#page?.off("response", this.#onResponse);
     this.#page?.off("requestfailed", this.#onRequestFailed);
+    this.#page?.off("framenavigated", this.#onFrameNavigated);
   }
 }

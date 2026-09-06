@@ -160,17 +160,55 @@ describe("recognizeVerificationText", () => {
       review: false,
     });
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("raw=5hfm8 confidence=0.996938"),
+      expect.stringContaining("raw_length=5 confidence=0.996938"),
     );
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("stretch_1.15=5hfm8 confidence=0.99452"),
+      expect.stringContaining("stretch_1.15_length=5 confidence=0.99452"),
     );
     expect(log).toHaveBeenCalledWith(
       expect.stringContaining("accepted=true review=false"),
     );
     expect(log).toHaveBeenCalledWith(
-      `[verification-model] received_png_bytes=${PNG.length}`,
+      `[verification-model] input_png_bytes=${PNG.length}`,
     );
+  });
+
+  it("never writes OCR text or model stderr into structured logs", async () => {
+    const process = fakeProcess();
+    const logs: string[] = [];
+    const promise = recognizeVerificationText(PNG, {
+      modelEvalDir: "MODEL",
+      fileExists: () => true,
+      spawn: () => process.child,
+      log: (line) => logs.push(line),
+    });
+    process.stderr.end("stderr contains pii12 and private details");
+    process.stdout.end(JSON.stringify({
+      selected: { text: "pii12", confidence: 0.996 },
+      selected_pass: "raw",
+      raw: { text: "pii12", confidence: 0.996 },
+      "stretch_1.15": { text: "pii12", confidence: 0.995 },
+      passes: {
+        raw: { text: "pii12", confidence: 0.996 },
+        "stretch_0.95": { text: "pii12", confidence: 0.995 },
+        "stretch_1.15": { text: "pii12", confidence: 0.995 },
+        invert: { text: "pii12", confidence: 0.994 },
+        "content_x1.45": { text: "pii12", confidence: 0.993 },
+      },
+      consensus_support: 5,
+      consensus_family_count: 4,
+      valid_pass_count: 5,
+      accepted: true,
+      review: false,
+    }));
+    process.emitter.emit("close", 0, null);
+
+    await expect(promise).resolves.toMatchObject({ answer: "pii12" });
+    const structured = logs.join("\n");
+    expect(structured).not.toContain("pii12");
+    expect(structured).not.toContain("private details");
+    expect(structured).toContain("stderr_summary=present");
+    expect(structured).toContain("selected_length=5");
   });
 
   it("can force the bundled model even when the process environment requests another directory", async () => {
@@ -350,7 +388,7 @@ describe("recognizeVerificationText", () => {
     failed.emitter.emit("close", 2, null);
     await expect(failedPromise).rejects.toMatchObject({
       code: "MODEL_FAILED",
-      message: expect.stringMatching(/code 2.*model boom/),
+      message: expect.stringMatching(/code 2.*stderr_bytes=10.*stderr_sha256=/),
     } satisfies Partial<VerificationTextRecognizerError>);
 
     const malformed = fakeProcess();

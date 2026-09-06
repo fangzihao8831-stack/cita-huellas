@@ -47,9 +47,10 @@ export interface ProfileRegistryRecord {
   logicalProfileId: string;
   exitIpHash: string;
   adsPowerProfileId: string | null;
-  readonly createdAt: number;
-  lastUsedAt: number;
-  accessSequence: number;
+  /** Legacy fields accepted for signed-file migration; AdsPower owns recency. */
+  readonly createdAt?: number;
+  readonly lastUsedAt?: number;
+  readonly accessSequence?: number;
   profileAction: RegistryProfileAction;
   state: RegistryLifecycleState;
   readonly marker?: string;
@@ -135,7 +136,10 @@ export function createSignedRegistry(
   if (!isNonNegativeSafeInteger(generation) || !STRICT_TRANSACTION_ID.test(transactionId)) {
     throw new Error("PERSISTENT_PROFILE_REGISTRY_INVALID");
   }
-  const sanitizedProfiles = profiles.map(sanitizeRegistryRecord);
+  const sanitizedProfiles = profiles.map((record) => {
+    const { createdAt, lastUsedAt, accessSequence, ...mapping } = sanitizeRegistryRecord(record);
+    return mapping;
+  });
   const sanitizedUnknownIds = unknownRemoteProfileIds.map(sanitizeRemoteId);
   assertRegistryInvariants(sanitizedProfiles, sanitizedUnknownIds);
   return {
@@ -163,8 +167,6 @@ export function assertRegistryInvariants(
   }
   const logicalIds = new Set<string>();
   const remoteIds = new Set<string>();
-  const exitHashes = new Set<string>();
-  const accessSequences = new Set<number>();
   const unknownIds = new Set<string>();
   for (const id of unknownRemoteProfileIds) {
     if (!isRemoteId(id) || id === null || unknownIds.has(id)) {
@@ -174,16 +176,12 @@ export function assertRegistryInvariants(
   }
   for (const record of profiles) {
     if (logicalIds.has(record.logicalProfileId) ||
-      exitHashes.has(record.exitIpHash) ||
       (record.adsPowerProfileId !== null &&
-        (remoteIds.has(record.adsPowerProfileId) || unknownIds.has(record.adsPowerProfileId))) ||
-      accessSequences.has(record.accessSequence)) {
+        (remoteIds.has(record.adsPowerProfileId) || unknownIds.has(record.adsPowerProfileId)))) {
       throw new Error("PERSISTENT_PROFILE_REGISTRY_INVALID");
     }
     logicalIds.add(record.logicalProfileId);
-    exitHashes.add(record.exitIpHash);
     if (record.adsPowerProfileId !== null) remoteIds.add(record.adsPowerProfileId);
-    accessSequences.add(record.accessSequence);
   }
 }
 
@@ -193,13 +191,13 @@ function sanitizeRegistryRecord(value: unknown): RegistryRecord {
     "logicalProfileId",
     "exitIpHash",
     "adsPowerProfileId",
-    "createdAt",
-    "lastUsedAt",
-    "accessSequence",
     "profileAction",
     "state",
   ];
   const optionalKeys = [
+    "createdAt",
+    "lastUsedAt",
+    "accessSequence",
     "marker",
     "proxyFingerprint",
     "pendingOperation",
@@ -210,9 +208,9 @@ function sanitizeRegistryRecord(value: unknown): RegistryRecord {
     typeof value.exitIpHash !== "string" ||
     !STRICT_HASH.test(value.exitIpHash) ||
     !isRemoteId(value.adsPowerProfileId) ||
-    !isNonNegativeSafeInteger(value.createdAt) ||
-    !isNonNegativeSafeInteger(value.lastUsedAt) ||
-    !isPositiveSafeInteger(value.accessSequence) ||
+    (value.createdAt !== undefined && !isNonNegativeSafeInteger(value.createdAt)) ||
+    (value.lastUsedAt !== undefined && !isNonNegativeSafeInteger(value.lastUsedAt)) ||
+    (value.accessSequence !== undefined && !isPositiveSafeInteger(value.accessSequence)) ||
     (value.profileAction !== "CREATED" && value.profileAction !== "REUSED") ||
     !isLifecycleState(value.state)) {
     throw new Error("PERSISTENT_PROFILE_REGISTRY_INVALID");
@@ -233,9 +231,10 @@ function sanitizeRegistryRecord(value: unknown): RegistryRecord {
     logicalProfileId: value.logicalProfileId,
     exitIpHash: value.exitIpHash,
     adsPowerProfileId: value.adsPowerProfileId,
-    createdAt: value.createdAt,
-    lastUsedAt: value.lastUsedAt,
-    accessSequence: value.accessSequence,
+    // Preserve legacy key order until its original MAC has been verified.
+    ...(value.createdAt === undefined ? {} : { createdAt: value.createdAt }),
+    ...(value.lastUsedAt === undefined ? {} : { lastUsedAt: value.lastUsedAt }),
+    ...(value.accessSequence === undefined ? {} : { accessSequence: value.accessSequence }),
     profileAction: value.profileAction,
     state: value.state,
     ...(value.marker === undefined ? {} : { marker: value.marker }),

@@ -130,6 +130,16 @@ describe("inferCapabilities", () => {
     expect(JSON.stringify(result)).not.toContain(supportId);
   });
 
+  it("marks a canonical rejection heading as stable template evidence", () => {
+    const result = inferCapabilities(surface({
+      title: "Request Rejected",
+      bodyText: "The requested URL was rejected. Please consult with your administrator.",
+    }));
+
+    expect(hasCapability(result, "blockedPage")).toBe(true);
+    expect(result.evidence.blockedPage).toContain("template:request-rejected");
+  });
+
   it("detects a support ID even when the rejection heading is absent", () => {
     const result = inferCapabilities(surface({
       bodyText: "Please contact your administrator. Support ID: 987654321012345678",

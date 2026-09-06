@@ -14,6 +14,8 @@ import {
   SanitizedErrorEvidenceCollector,
   extractShadowBanDetection,
   extractShadowBanEvidence,
+  isValidShadowBanEvidence,
+  isVerifiedExplicitProxyRejectionEvidence,
   readShadowBanEvidence,
 } from "../../src/browser/live-appointment-navigation.js";
 import {
@@ -39,67 +41,90 @@ import {
 let browser: Browser;
 
 describe("shadow-ban evidence", () => {
-  it("extracts visible operation evidence on trusted appointment result paths without requiring no-slots prose", () => {
-    const body = "Información\nCod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17";
-    expect(extractShadowBanEvidence(
-      "https://icp.administracionelectronica.gob.es/icpplus/acCitar",
-      body,
-    )).toEqual({
-      operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
-      occurredAt: "26/08/2026 22:19:17",
-    });
-    for (const path of ["/icpplus/acOfertarCita", "/icpplustieb/acVerFormulario", "/icpco/acCitar"]) {
-      expect(extractShadowBanEvidence(`https://icp.administracionelectronica.gob.es${path}`, body)).toEqual({
-        operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
-        occurredAt: "26/08/2026 22:19:17",
+  const operationCode = "DB409224979CCEB4E5A7524F6AFC3CEFmol1";
+  const occurredAt = "26/08/2026 22:19:17";
+  const canonicalUrl = "https://icp.administracionelectronica.gob.es/icpplus/acCitar";
+
+  async function officialPage(html: string, status = 200, path = "/icpplus/acCitar") {
+    const context = await browser.newContext();
+    await context.route("https://icp.administracionelectronica.gob.es/**", async (route) =>
+      route.fulfill({
+        status,
+        contentType: "text/html",
+        body: html,
+      })
+    );
+    const page = await context.newPage();
+    await page.goto(`https://icp.administracionelectronica.gob.es${path}`);
+    return { context, page };
+  }
+
+  it("extracts a unique visible Cod. Oper. pair from semantic DOM structure", async () => {
+    const { context, page } = await officialPage(`<!doctype html><main>
+      <dl><dt>Cod. Oper.:</dt><dd><span>${operationCode}</span>
+        <time>${occurredAt}</time></dd></dl>
+    </main>`);
+    try {
+      const evidence = await extractShadowBanEvidence(page);
+      expect(evidence).toEqual({
+        operationCode,
+        occurredAt,
+        provenance: "OFFICIAL_STRUCTURED_DOM",
       });
+      expect(isValidShadowBanEvidence(evidence)).toBe(true);
+      expect(isValidShadowBanEvidence({ ...evidence! })).toBe(false);
+    } finally {
+      await context.close();
     }
   });
 
-  it("rejects untrusted paths, hosts, and malformed operation timestamps", () => {
-    const url = "https://icp.administracionelectronica.gob.es/icpplus/acCitar";
-    expect(extractShadowBanEvidence(
-      url,
-      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 31/02/2026 22:19:17",
-    )).toBeNull();
-    expect(extractShadowBanEvidence(
-      url,
-      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:1799",
-    )).toBeNull();
-    expect(extractShadowBanEvidence(
-      url,
-      "Cod. Oper.: ABCDEF0123456789ABCDEF0123456789 26/08/2026 22:19:17",
-    )).toBeNull();
-    expect(extractShadowBanEvidence(
-      "https://icp.administracionelectronica.gob.es/icpplus/index.html",
-      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17",
-    )).toBeNull();
-    expect(extractShadowBanEvidence(
-      "https://icp.administracionelectronica.gob.es.evil.test/icpplus/acCitar",
-      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17",
-    )).toBeNull();
-    expect(extractShadowBanEvidence(
-      "https://icp.administracionelectronica.gob.es:444/icpplus/acCitar",
-      "Cod. Oper.: DB409224979CCEB4E5A7524F6AFC3CEFmol1 26/08/2026 22:19:17",
-    )).toBeNull();
+  it("does not derive evidence from applicant, help, footer, or hidden body text", async () => {
+    const { context, page } = await officialPage(`<!doctype html><main>
+      <p>Applicant says Cod. Oper.: ${operationCode} ${occurredAt}</p>
+      <section class="help">Help: Cod. Oper.: ${operationCode} ${occurredAt}</section>
+      <footer>Cod. Oper.: ${operationCode} ${occurredAt}</footer>
+      <div hidden>Cod. Oper.: ${operationCode} ${occurredAt}</div>
+    </main>`);
+    try {
+      await expect(extractShadowBanEvidence(page)).resolves.toBeNull();
+    } finally {
+      await context.close();
+    }
   });
 
-  it("falls back to a direct DOM read when the layout-dependent body read times out", async () => {
-    const body = `Información\nEn este momento no hay citas disponibles.\nEn breve, la Oficina pondrá a su disposición nuevas citas.\nCod. Oper.: CD3BE8ED3E06585203A73CEC68A50819mol1 27/08/2026 11:19:36`;
-
-    await expect(readShadowBanEvidence(
-      "https://icp.administracionelectronica.gob.es/icpplus/acCitar",
-      [
-        async () => { throw new Error("innerText timed out"); },
-        async () => body,
-      ],
-    )).resolves.toEqual({
-      operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
-      occurredAt: "27/08/2026 11:19:36",
-    });
+  it("rejects duplicate or hidden structured pairs", async () => {
+    const duplicate = `<!doctype html><main>
+      <dl><dt>Cod. Oper.</dt><dd>${operationCode} ${occurredAt}</dd></dl>
+      <table><tr><th>Cod. Oper.</th><td>${operationCode} ${occurredAt}</td></tr></table>
+    </main>`;
+    const { context, page } = await officialPage(duplicate);
+    try {
+      await expect(extractShadowBanEvidence(page)).resolves.toBeNull();
+    } finally {
+      await context.close();
+    }
+    const hidden = await officialPage(`<!doctype html><main>
+      <dl hidden><dt>Cod. Oper.</dt><dd>${operationCode} ${occurredAt}</dd></dl>
+    </main>`);
+    try {
+      await expect(extractShadowBanEvidence(hidden.page)).resolves.toBeNull();
+    } finally {
+      await hidden.context.close();
+    }
   });
 
-  it("detects either a visible Cod. Oper. marker or the exact normalized En breve notice without structured evidence", () => {
+  it("does not let a body string or a copied evidence object authorize a shadow ban", async () => {
+    expect(extractShadowBanEvidence(canonicalUrl,
+      `Cod. Oper.: ${operationCode} ${occurredAt}`,
+    )).toBeNull();
+    expect(isValidShadowBanEvidence({
+      operationCode,
+      occurredAt,
+      provenance: "OFFICIAL_STRUCTURED_DOM",
+    })).toBe(false);
+  });
+
+  it("restores legacy marker detection without granting destructive evidence", () => {
     const url = "https://icp.administracionelectronica.gob.es/icpplus/acCitar";
 
     expect(extractShadowBanDetection(url, "Información Cod. Oper.")).toEqual({});
@@ -107,6 +132,151 @@ describe("shadow-ban evidence", () => {
       url,
       "EN\u00a0BREVE, LA OFICINA PONDRA\u0301 A SU DISPOSICIO\u0301N NUEVAS CITAS.",
     )).toEqual({});
+  });
+
+  it("detects the live result's inline operation code as the committed detector did", async () => {
+    const { context, page } = await officialPage(`<!doctype html><main>
+      <p>En este momento no hay citas disponibles.</p>
+      <div>Cod. Oper.: ${operationCode} ${occurredAt}</div>
+    </main>`, 200, "/icpplustieb/accitar");
+    try {
+      const detection = await extractShadowBanDetection(page);
+      expect(detection).toEqual({ evidence: { operationCode, occurredAt } });
+      expect(isValidShadowBanEvidence(detection?.evidence)).toBe(false);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it("records only an actual main-document 403 response as network provenance", async () => {
+    const server = await localServer((_request, response) => {
+      response.statusCode = 403;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<main><h1>Request Rejected</h1></main>");
+    });
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await freshSession(record, "run-real-403-provenance");
+    const page = await session.page();
+    const collector = new SanitizedErrorEvidenceCollector(page, true);
+    try {
+      await page.goto(`${server.origin}/rejected`);
+      expect(collector.capture()).toEqual({
+        httpStatus: 403,
+        httpStatusSource: "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE",
+      });
+      expect(isVerifiedExplicitProxyRejectionEvidence(
+        await collector.captureVerified(),
+      )).toBe(false);
+      expect(SanitizedErrorEvidenceCollector.sanitize({
+        httpStatus: 403,
+      })).toEqual({ httpStatus: 403 });
+    } finally {
+      collector.dispose();
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it("accepts only an official canonical 403 and its same-document visible rejection template", async () => {
+    const context = await browser.newContext();
+    await context.route("https://icp.administracionelectronica.gob.es/**", async (route) =>
+      route.fulfill({
+        status: 403,
+        contentType: "text/html",
+        body: "<!doctype html><main><h1>Request Rejected</h1></main>",
+      })
+    );
+    const page = await context.newPage();
+    const collector = new SanitizedErrorEvidenceCollector(page, true);
+    try {
+      await page.goto(canonicalUrl);
+      const evidence = await collector.captureVerified();
+      expect(evidence).toMatchObject({
+        httpStatus: 403,
+        httpStatusSource: "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE",
+        blockedPageTemplate: "REQUEST_REJECTED",
+        semanticText: ["request rejected"],
+      });
+      expect(isVerifiedExplicitProxyRejectionEvidence(evidence)).toBe(true);
+      expect(isVerifiedExplicitProxyRejectionEvidence({ ...evidence })).toBe(false);
+    } finally {
+      collector.dispose();
+      await context.close();
+    }
+  });
+
+  it("rejects local 403 pages and external 403 redirects even with the same template", async () => {
+    const local = await localServer((_request, response) => {
+      response.statusCode = 403;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<main><h1>Request Rejected</h1></main>");
+    });
+    const localContext = await browser.newContext();
+    const localPage = await localContext.newPage();
+    const localCollector = new SanitizedErrorEvidenceCollector(localPage, true);
+    try {
+      await localPage.goto(`${local.origin}/rejected`);
+      expect(isVerifiedExplicitProxyRejectionEvidence(
+        await localCollector.captureVerified(),
+      )).toBe(false);
+    } finally {
+      localCollector.dispose();
+      await localContext.close();
+      await local.close();
+    }
+
+    const external = await localServer((_request, response) => {
+      response.statusCode = 403;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<main><h1>Request Rejected</h1></main>");
+    });
+    const externalContext = await browser.newContext();
+    await externalContext.route("https://icp.administracionelectronica.gob.es/**", async (route) =>
+      route.fulfill({
+        status: 302,
+        headers: { location: `${external.origin}/rejected` },
+      })
+    );
+    const externalPage = await externalContext.newPage();
+    const externalCollector = new SanitizedErrorEvidenceCollector(externalPage, true);
+    try {
+      await externalPage.goto(canonicalUrl);
+      expect(isVerifiedExplicitProxyRejectionEvidence(
+        await externalCollector.captureVerified(),
+      )).toBe(false);
+    } finally {
+      externalCollector.dispose();
+      await externalContext.close();
+      await external.close();
+    }
+  });
+
+  it("invalidates an old official 403 when a later navigation replaces the document", async () => {
+    let navigations = 0;
+    const context = await browser.newContext();
+    await context.route("https://icp.administracionelectronica.gob.es/**", async (route) => {
+      navigations += 1;
+      await route.fulfill({
+        status: navigations === 1 ? 403 : 200,
+        contentType: "text/html",
+        body: "<main><h1>Request Rejected</h1></main>",
+      });
+    });
+    const page = await context.newPage();
+    const collector = new SanitizedErrorEvidenceCollector(page, true);
+    try {
+      await page.goto(canonicalUrl);
+      expect(isVerifiedExplicitProxyRejectionEvidence(
+        await collector.captureVerified(),
+      )).toBe(true);
+      await page.goto(canonicalUrl);
+      expect(isVerifiedExplicitProxyRejectionEvidence(
+        await collector.captureVerified(),
+      )).toBe(false);
+    } finally {
+      collector.dispose();
+      await context.close();
+    }
   });
 
   it("does not promote an ordinary no-slots notice to a shadow ban", () => {
@@ -3048,7 +3218,11 @@ describe("SanitizedErrorEvidenceCollector", () => {
       const evidence = collector.capture({
         browserError: new Error("cookie=SECRET"),
       });
-      expect(evidence).toEqual({ httpStatus: 503, browserError: "BROWSER_ERROR" });
+      expect(evidence).toEqual({
+        httpStatus: 503,
+        httpStatusSource: "PLAYWRIGHT_MAIN_DOCUMENT_RESPONSE",
+        browserError: "BROWSER_ERROR",
+      });
       expect(JSON.stringify(evidence)).not.toContain("SECRET");
     } finally {
       collector.dispose();
@@ -3105,6 +3279,7 @@ describe("SanitizedErrorEvidenceCollector", () => {
       (page as unknown as { emit(event: string, response: Response): void }).emit("response", {
         request: () => ({ resourceType: () => "document" }),
         frame: () => page.mainFrame(),
+        url: () => page.url(),
         status: () => 200,
       } as unknown as Response);
       expect(collector.captureStallErrorEvidence()).toEqual({});

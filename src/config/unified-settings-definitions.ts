@@ -4,6 +4,7 @@ export const UNIFIED_SETTINGS_CONSTRAINTS = Object.freeze({
   concurrentBrowsers: Object.freeze({ minimum: 1, maximum: 10 }),
   caseLimit: Object.freeze({ minimum: 1, maximum: 100 }),
   attemptIntervalSeconds: Object.freeze({ minimum: 0, maximum: 86_400 }),
+  noSlotsRetrySeconds: Object.freeze({ minimum: 1, maximum: 86_400 }),
   routeCooldownSeconds: Object.freeze({ minimum: 60, maximum: 86_400 }),
   // 15 is the local deployment default, not an AdsPower plan limit. The
   // actual per-account allowance is supplied by the deployment configuration.
@@ -15,6 +16,7 @@ export const UNIFIED_SETTINGS_CONSTRAINTS = Object.freeze({
 export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
   runtime: Object.freeze({
     concurrentBrowsers: "最多同时运行多少个浏览器。",
+    noSlotsRetrySeconds: "没有可预约时段时，此浏览器等待多少秒再继续。",
     caseLimit: "每次最多启动多少个新的预约申请；null 表示全部。安全恢复任务不受限制。",
     attemptIntervalSeconds: "相邻浏览器的启动时间至少间隔多少秒；已启动的浏览器可以继续并行运行。",
   }),
@@ -23,6 +25,7 @@ export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
     routeCooldownSeconds: "一条路线再次允许使用前的冷却秒数。",
   }),
   profiles: Object.freeze({
+    headless: "是否隐藏浏览器窗口；true 为无头模式，false 显示窗口。修改后下次启动浏览器生效。",
     maxProfiles: "本部署允许保留多少个 Profile；默认 15，请按 AdsPower 账号实际额度填写；达到上限后按 LRU 清理最久未使用且未锁定的 Profile。",
     protectedIds: "永不自动停止或删除的 AdsPower Profile ID 列表。",
     browserSystems: "新建 AdsPower Profile 允许使用的桌面系统；可多选，手机系统不会使用。",
@@ -36,9 +39,10 @@ export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
 });
 
 export const UNIFIED_SETTINGS_DEFAULTS = Object.freeze({
-  runtime: Object.freeze({ concurrentBrowsers: 1, caseLimit: null as number | null, attemptIntervalSeconds: 15 }),
+  runtime: Object.freeze({ concurrentBrowsers: 1, caseLimit: null as number | null, attemptIntervalSeconds: 15, noSlotsRetrySeconds: 30 }),
   network: Object.freeze({ mode: "direct-then-proxy" as const, routeCooldownSeconds: 300 }),
   profiles: Object.freeze({
+    headless: false,
     maxProfiles: 15,
     protectedIds: Object.freeze(["k1578wth"]),
     browserSystems: Object.freeze(["windows"] as const),
@@ -75,4 +79,6 @@ export const UNIFIED_SETTINGS_DEFINITIONS: readonly UnifiedSettingsFieldDefiniti
   { path: "autoVerification.apiKey", category: "AutoVerification", label: "API Key", annotation: UNIFIED_SETTINGS_ANNOTATIONS.autoVerification.apiKey, kind: "secret", defaultValue: UNIFIED_SETTINGS_DEFAULTS.autoVerification.apiKey },
   { path: "discordWebhook", category: "Discord", label: "Webhook", annotation: UNIFIED_SETTINGS_ANNOTATIONS.discordWebhook, kind: "secret", defaultValue: UNIFIED_SETTINGS_DEFAULTS.discordWebhook },
   { path: "debug", category: "Debug", label: "调试资料", annotation: UNIFIED_SETTINGS_ANNOTATIONS.debug, kind: "boolean", defaultValue: UNIFIED_SETTINGS_DEFAULTS.debug },
+  { path: "profiles.headless", category: "Profile", label: "无头模式（隐藏浏览器）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.headless, kind: "boolean", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.headless },
+  { path: "runtime.noSlotsRetrySeconds", category: "运行", label: "无可用时段重试间隔（秒）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.noSlotsRetrySeconds, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.noSlotsRetrySeconds, ...UNIFIED_SETTINGS_CONSTRAINTS.noSlotsRetrySeconds },
 ]);

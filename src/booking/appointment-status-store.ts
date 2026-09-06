@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+
+import { acquireFileLease } from "../browser/persistence/persistent-profile-lease.js";
 
 export type AppointmentState = "NONE" | "RESULT_UNKNOWN" | "CONFIRMED";
 export type PdfStatus = "PENDING" | "SAVED" | "FAILED";
@@ -117,6 +119,11 @@ export type AppointmentStatusUpdater = (
   current: AppointmentStatusRecord | null,
 ) => AppointmentStatusRecord | Promise<AppointmentStatusRecord>;
 
+const APPOINTMENT_STATUS_LEASE_SECRET = createHash("sha256")
+  .update("cita-huellas-appointment-status-lease-v1\0", "utf8")
+  .digest();
+const APPOINTMENT_STATUS_LEASE_WAIT_MS = 60_000;
+
 /**
  * Stores one status file per immutable applicant identity. The directory is
  * intended to be the application's local-data directory, never the applicant
@@ -139,7 +146,7 @@ export class AppointmentStatusStore {
   ): Promise<AppointmentStatusRecord | null> {
     const file = appointmentStatusFile(this.directory, applicantId, fingerprint);
     await AppointmentStatusStore.#tails.get(file);
-    return this.#read(file, applicantId, fingerprint);
+    return this.#withFileLease(file, () => this.#read(file, applicantId, fingerprint));
   }
 
   /**
@@ -157,16 +164,16 @@ export class AppointmentStatusStore {
     if (typeof updater !== "function") {
       throw new Error("APPOINTMENT_STATUS_UPDATER_REQUIRED");
     }
-    return this.#enqueue(file, async () => {
-      const current = await this.#read(file, applicantId, fingerprint);
-      const next = await updater(current);
-      const validated = validateRecord(next);
-      if (validated.applicantId !== applicantId || validated.fingerprint !== fingerprint) {
-        throw new Error("APPOINTMENT_STATUS_IDENTITY_MISMATCH");
-      }
-      await this.#write(file, validated);
-      return cloneRecord(validated);
-    });
+    return this.#enqueue(file, () => this.#withFileLease(file, async () => {
+        const current = await this.#read(file, applicantId, fingerprint);
+        const next = await updater(current);
+        const validated = validateRecord(next);
+        if (validated.applicantId !== applicantId || validated.fingerprint !== fingerprint) {
+          throw new Error("APPOINTMENT_STATUS_IDENTITY_MISMATCH");
+        }
+        await this.#write(file, validated);
+        return cloneRecord(validated);
+      }));
   }
 
   /** Alias for integrations that name this operation a read-modify-write. */
@@ -217,7 +224,7 @@ export class AppointmentStatusStore {
       validated.applicantId,
       validated.fingerprint,
     );
-    await this.#enqueue(file, () => this.#write(file, validated));
+    await this.#enqueue(file, () => this.#withFileLease(file, () => this.#write(file, validated)));
   }
 
   #enqueue<T>(file: string, work: () => Promise<T>): Promise<T> {
@@ -230,6 +237,19 @@ export class AppointmentStatusStore {
         AppointmentStatusStore.#tails.delete(file);
       }
     });
+  }
+
+  async #withFileLease<T>(file: string, work: () => Promise<T>): Promise<T> {
+    const lease = await acquireFileLease(resolve(file), {
+      busyError: "APPOINTMENT_STATUS_LOCK_BUSY",
+      endpointSecret: APPOINTMENT_STATUS_LEASE_SECRET,
+      waitMilliseconds: APPOINTMENT_STATUS_LEASE_WAIT_MS,
+    });
+    try {
+      return await work();
+    } finally {
+      await lease.release();
+    }
   }
 
   async #write(file: string, record: AppointmentStatusRecord): Promise<void> {

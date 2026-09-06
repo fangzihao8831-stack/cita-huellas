@@ -140,8 +140,13 @@ export async function flushApplicantPdf<TItem extends AppointmentDeliveryApplica
       },
       { fileName: item.pendingPdf.fileName, data: bytes },
     );
-  } catch {
+  } catch (error) {
     item.latestResult = "网站已确认，但 PDF 回执附加失败，需要人工检查";
+    if (httpStatus(error) === 404) {
+      // The pending PDF remains durable; the next flush recreates its message.
+      delete item.messageId;
+      await options.persist();
+    }
     return;
   }
   delete item.pendingPdf;

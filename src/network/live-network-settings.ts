@@ -15,6 +15,7 @@ export interface LiveNetworkSettings {
   readonly protectedIds?: readonly string[];
   /** Desktop systems supplied by the v2 unified-settings adapter. */
   readonly browserSystems?: readonly AdsPowerBrowserSystem[];
+  readonly headless?: boolean;
   /** Transitional fields consumed by the pre-AdsPower browser API. */
   readonly persistentProfiles: boolean;
   readonly maxPersistentProfiles: number;

@@ -6,11 +6,14 @@ import { fileURLToPath } from "node:url";
 import { parseRunUntilCheckpoint, type RunUntilCheckpoint } from "../src/adapters/run-until-policy.js";
 import {
   classifyConfirmationContinuation,
+  batchResult,
   runApplicantAttempt,
   type ConfirmationContinuationDecision,
   type ApplicantAttemptRouting,
   type RunApplicantAttemptOptions,
 } from "../src/app/applicant-attempt.js";
+import { openLiveBrowserRuntime } from "../src/app/live-browser.js";
+import { ThreadBrowserSlot } from "../src/app/thread-browser-slot.js";
 import { decideRestartAppointment } from "../src/app/continuous-appointment-policy.js";
 import { createLiveBatchReporter } from "../src/app/live-batch-reporter.js";
 import { createRunUntilBatchPolicy } from "../src/app/run-until-batch-policy.js";
@@ -25,16 +28,27 @@ import {
   acquireBatchRunLock,
 } from "../src/batch/batch-run-lock.js";
 import {
+  BatchAttemptCleanupFailure,
   FatalBatchAttemptError,
   LiveBatchCoordinator,
   type BatchAttemptResult,
 } from "../src/batch/live-batch-coordinator.js";
+import {
+  AdsPowerProfileCapacityError,
+  type AdsPowerProfileClient,
+} from "../src/browser/persistence/persistent-profile-registry.js";
+import { getDefaultAdsPowerApiClient } from "../src/browser/adspower/index.js";
+import {
+  keepLiveBrowserOpen,
+  latestLiveBrowserRetention,
+} from "../src/app/live-browser-retention.js";
 import {
   createLiveNetworkRoutes,
   liveNetworkModeIncludesDirect,
   liveNetworkModeUsesProxy,
 } from "../src/network/live-network-route.js";
 import { LiveNetworkRoutePool } from "../src/network/live-network-route-pool.js";
+import { LiveNetworkRouteStateStore } from "../src/network/live-network-route-state-store.js";
 import type { LiveNetworkSettings } from "../src/network/live-network-settings.js";
 import type { LiveNetworkRouteLease } from "../src/network/live-network-route-pool.js";
 import { ApplicantStatusStore } from "../src/security/applicant-status-store.js";
@@ -140,6 +154,7 @@ export function liveNetworkSettingsFromUnifiedSettings(
     routeCooldownSeconds: settings.network.routeCooldownSeconds,
     cycleDelaySeconds: settings.runtime.attemptIntervalSeconds,
     protectedIds: Object.freeze([...settings.profiles.protectedIds]),
+    headless: settings.profiles.headless ?? false,
     ...(settings.profiles.browserSystems === undefined
       ? {}
       : { browserSystems: Object.freeze([...settings.profiles.browserSystems]) }),
@@ -452,19 +467,32 @@ function targetIndexForProvince(
   return index;
 }
 
-async function runBatch(
+interface LiveBatchRunDependencies {
+  readonly loadSettings?: typeof loadUnifiedSettings;
+  readonly readApplicants?: typeof readLocalApplicants;
+  readonly buildWork?: typeof buildRestartSafeBatchWork;
+  readonly createDiscord?: typeof createDiscordRemoteStatus;
+  readonly runOne?: typeof runOne;
+  readonly retention?: Pick<typeof latestLiveBrowserRetention, "closeAll">;
+  readonly writeComplete?: typeof writeBatchComplete;
+  readonly adsPowerClient?: AdsPowerProfileClient;
+  readonly readProxyEntries?: (file: string | null) => Promise<readonly string[]>;
+}
+
+export async function runBatch(
   statusStore: ApplicantStatusStore,
   appointmentStatusStore: AppointmentStatusStore,
   runUntil: RunUntilCheckpoint | null,
   localAppData: string,
+  dependencies: LiveBatchRunDependencies = {},
 ): Promise<void> {
   // One immutable snapshot governs the entire batch. File edits apply next run.
-  const unifiedSettings = await loadUnifiedSettings(workspace);
+  const unifiedSettings = await (dependencies.loadSettings ?? loadUnifiedSettings)(workspace);
   const settings = liveNetworkSettingsFromUnifiedSettings(unifiedSettings);
   const integrations = integrationSettingsFromUnifiedSettings(unifiedSettings);
   const caseLimit = unifiedSettings.runtime.caseLimit;
-  const source = await readLocalApplicants(sourcePath);
-  const restartWork = await buildRestartSafeBatchWork(
+  const source = await (dependencies.readApplicants ?? readLocalApplicants)(sourcePath);
+  const restartWork = await (dependencies.buildWork ?? buildRestartSafeBatchWork)(
     source.applicants,
     appointmentStatusStore,
   );
@@ -472,7 +500,7 @@ async function runBatch(
   const { selectedWork } = selection;
   const totalEnabled = source.applicants.filter(({ enabled }) => enabled).length;
   if (selectedWork.length === 0) {
-    writeBatchComplete({
+    (dependencies.writeComplete ?? writeBatchComplete)({
       stopped: false,
       confirmedCount: 0,
       remainingCount: 0,
@@ -488,13 +516,42 @@ async function runBatch(
   }
 
   const proxies = liveNetworkModeUsesProxy(settings.networkMode)
-    ? await readProxyEntries(settings.proxyFile)
+    ? await (dependencies.readProxyEntries ?? readProxyEntries)(settings.proxyFile)
     : [];
   const routes = createLiveNetworkRoutes(proxies, {
     includeDirect: liveNetworkModeIncludesDirect(settings.networkMode),
   });
+  const routeStateStore = new LiveNetworkRouteStateStore(join(
+    localAppData,
+    "cita-huellas-assistant",
+    "network",
+    "route-state.json",
+  ));
+  const restoredRouteState = await routeStateStore.restore(
+    routes,
+    async (adsPowerProfileId) => {
+      try {
+        const status = await (dependencies.adsPowerClient ??
+          getDefaultAdsPowerApiClient()).getProfileStatus(adsPowerProfileId);
+        return status.status === "INACTIVE" ? "CLOSED" : "ACTIVE";
+      } catch {
+        return "UNKNOWN";
+      }
+    },
+  );
+  const abort = new AbortController();
   const routePool = new LiveNetworkRoutePool(routes, {
-    cooldownMs: settings.routeCooldownSeconds * 1_000,
+    persistenceSignal: abort.signal,
+    onPersistenceRetry: ({ code, retryCount }) => reporter.structuredLine(JSON.stringify({
+      phase: "BATCH_RUN", event: "ROUTE_STATE_WRITE_RETRY", reason: code, retryCount,
+    })),
+    // Route failures are deliberately kept longer than the legacy five-minute
+    // setting; a rejected route and a Shadow Ban get the required 15-minute
+    // quarantine, while a proven proxy connection failure is excluded for
+    // this run. Startup resets both after resolving leftover browser owners.
+    cooldownMs: Math.max(settings.routeCooldownSeconds, 900) * 1_000,
+    initialState: restoredRouteState,
+    onStateChange: (snapshots, owners) => routeStateStore.save(snapshots, owners),
   });
   const runPolicy = createRunUntilBatchPolicy(
     runUntil,
@@ -520,7 +577,10 @@ async function runBatch(
       confirmationPending: work.confirmationPending,
     };
   });
-  const discord = createDiscordRemoteStatus(localAppData, integrations.discord);
+  const discord = (dependencies.createDiscord ?? createDiscordRemoteStatus)(
+    localAppData,
+    integrations.discord,
+  );
   if (discord !== null) {
     try {
       await discord.initialize(selectedWork.map(({ applicant }) => ({
@@ -541,28 +601,181 @@ async function runBatch(
     void discord.heartbeat();
   }, 60_000);
 
-  const abort = new AbortController();
   const stop = () => abort.abort();
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  const browserSlots = new Map<number, ThreadBrowserSlot>();
+  const residentSlotPrimaryFailures = new Map<number, unknown>();
+  const residentBrowser = runUntil === null && !keepLiveBrowserOpen(process.env);
+  // Run-until and explicit keep-open modes retain the live owner for manual
+  // inspection. Its route remains bound to this worker until that owner is
+  // proven closed.
+  const retainedBrowserRoute = runUntil !== null || keepLiveBrowserOpen(process.env);
+  const bindRouteOwner = (routeLease: LiveNetworkRouteLease, workerId: number,
+    adsPowerProfileId: string | null): Promise<void> => {
+    return routeStateStore.bindOwner(routeLease.route.fingerprint(), {
+      workerId,
+      leaseId: routeLease.leaseId,
+      processId: process.pid,
+      phase: adsPowerProfileId === null ? "RESERVING" : "BOUND",
+      ...(adsPowerProfileId === null ? {} : { adsPowerProfileId }),
+    });
+  };
+  let batchFailure: unknown;
   try {
     const coordinator = new LiveBatchCoordinator<BatchApplicantRecord>({
       threads: runPolicy.threads,
       cycleDelayMs: unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
+      noSlotsRetrySeconds: unifiedSettings.runtime.noSlotsRetrySeconds ?? 60,
       routePool,
-      runAttempt: async (applicant, routeLease, signal) => {
-        const attempt = await runOne(
-          applicant,
-          routeLease,
-          signal,
-          runUntil,
-          settings,
-          statusStore,
-          appointmentStatusStore,
-          discord,
-          integrations.autoVerification,
-          integrations.debug,
-        );
+      routeReservationOwner: (workerId) => ({
+        workerId,
+        processId: process.pid,
+        phase: "RESERVING",
+      }),
+      beforeRouteRelease: async (workerId, routeLease) => {
+        const slot = browserSlots.get(workerId);
+        // Retain the slot until both its browser and any retained partial
+        // owners close. It may still own the previous route after a failed
+        // route switch; retry that owner rather than ignoring the mismatch.
+        if (slot !== undefined) {
+          try {
+            await slot.close();
+            if (retainedBrowserRoute || slot.primaryFailure !== null ||
+                residentSlotPrimaryFailures.has(workerId)) {
+              await latestLiveBrowserRetention.prepareWorker(workerId);
+            }
+            await clearRouteCleanupUncertain(routePool, routeStateStore, slot.routeLease);
+          } catch (cleanupError) {
+            await markRouteCleanupUncertain(routeStateStore, slot.routeLease);
+            throw residentSlotCleanupFailure(
+              slot.primaryFailure ?? residentSlotPrimaryFailures.get(workerId),
+              cleanupError,
+            );
+          }
+          browserSlots.delete(workerId);
+          residentSlotPrimaryFailures.delete(workerId);
+        }
+      },
+      runAttempt: async (applicant, routeLease, signal, context) => {
+        let slot: ThreadBrowserSlot | undefined;
+        if (residentBrowser) {
+          slot = browserSlots.get(context.workerId);
+          if (slot !== undefined && slot.routeLease.leaseId !== routeLease.leaseId) {
+            // A route cannot be handed back until its old resident browser
+            // closes. Cleanup failures quarantine this worker for retry.
+            const oldRouteLease = slot.routeLease;
+            try {
+              await slot.close();
+              await clearRouteCleanupUncertain(routePool, routeStateStore, oldRouteLease);
+            } catch (cleanupError) {
+              await markRouteCleanupUncertain(routeStateStore, oldRouteLease);
+              throw residentSlotCleanupFailure(
+                slot.primaryFailure ?? residentSlotPrimaryFailures.get(context.workerId),
+                cleanupError,
+              );
+            }
+            browserSlots.delete(context.workerId);
+            residentSlotPrimaryFailures.delete(context.workerId);
+            slot = undefined;
+          }
+          if (slot === undefined) {
+            slot = new ThreadBrowserSlot(context.workerId, routeLease, {
+              onRuntimeBound: (boundSlot) => bindRouteOwner(
+                routeLease,
+                context.workerId,
+                boundSlot.adsPowerProfileId,
+              ),
+            });
+            browserSlots.set(context.workerId, slot);
+          }
+        }
+        let attempt: BatchAttemptResult;
+        try {
+          attempt = await (dependencies.runOne ?? runOne)(
+            applicant,
+            routeLease,
+            signal,
+            runUntil,
+            settings,
+            statusStore,
+            appointmentStatusStore,
+            discord,
+            integrations.autoVerification,
+            integrations.debug,
+            context.workerId,
+            slot === undefined
+              ? {}
+              : {
+                  slot,
+                  residentBrowser,
+                  openLiveBrowserRuntime,
+                },
+          );
+        } catch (error) {
+          if (slot !== undefined) {
+            await closeResidentSlotAfterFailure(slot, {
+              browserSlots,
+              primaryFailures: residentSlotPrimaryFailures,
+              routeStateStore,
+              primaryError: error,
+              bindOwner: () => bindRouteOwner(
+                routeLease,
+                context.workerId,
+                slot.adsPowerProfileId,
+              ),
+            });
+          }
+          throw error;
+        }
+        if (slot !== undefined) {
+          try {
+            await bindRouteOwner(routeLease, context.workerId, slot.adsPowerProfileId);
+          } catch (error) {
+            await closeResidentSlotAfterFailure(slot, {
+              browserSlots,
+              primaryFailures: residentSlotPrimaryFailures,
+              routeStateStore,
+              primaryError: error,
+            });
+          }
+        }
+        if (slot !== undefined && slot.primaryFailure !== null) {
+          await closeResidentSlotAfterFailure(slot, {
+            browserSlots,
+            primaryFailures: residentSlotPrimaryFailures,
+            routeStateStore,
+            primaryError: slot.primaryFailure,
+          });
+        }
+        let terminalCleanupFailure: unknown;
+        if (slot !== undefined && attempt.outcome !== "NO_SLOTS") {
+          try {
+            await slot.close();
+          } catch (cleanupError) {
+            // Preserve every known outcome, including confirmations, while
+            // the affected worker proves browser cleanup before reusing it.
+            residentSlotPrimaryFailures.set(
+              context.workerId,
+              slot.primaryFailure ?? attempt,
+            );
+            terminalCleanupFailure = cleanupError;
+          }
+          if (terminalCleanupFailure === undefined) {
+            if (attempt.cleanupUncertain === true &&
+                slot.runtime?.rejectionCleanupComplete === true) {
+              // The outer slot close may be the first successful destructive
+              // retry after applicant cleanup failed. Use the runtime's
+              // delete+lease-release proof to remove only resource
+              // uncertainty; keep the business disposition and warning.
+              const { cleanupUncertain: _cleanupUncertain, ...provenAttempt } = attempt;
+              attempt = provenAttempt;
+              await clearRouteCleanupUncertain(routePool, routeStateStore, routeLease);
+            }
+            browserSlots.delete(context.workerId);
+            residentSlotPrimaryFailures.delete(context.workerId);
+          }
+        }
         const rotatedAttempt = preserveShadowBanOnRotationFailure(
           applicant.activeDocument,
           attempt,
@@ -571,12 +784,49 @@ async function runBatch(
           abort.abort("run-until stop completed");
         }
         const now = Date.now();
-        return advanceLiveTarget(
-          applicant,
-          rotatedAttempt,
-          now,
-          now + unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
-        );
+        let advanced: BatchAttemptResult;
+        try {
+          advanced = advanceLiveTarget(
+            applicant,
+            rotatedAttempt,
+            now,
+            now + unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
+          );
+        } catch (error) {
+          // NO_SLOTS deliberately leaves the resident slot alive. If target
+          // bookkeeping fails after that point, close it before allowing the
+          // coordinator to release the route; an unproven close remains held.
+          if (slot !== undefined && browserSlots.get(context.workerId) === slot) {
+            await closeResidentSlotAfterFailure(slot, {
+              browserSlots,
+              primaryFailures: residentSlotPrimaryFailures,
+              routeStateStore,
+              primaryError: error,
+              bindOwner: () => bindRouteOwner(
+                routeLease,
+                context.workerId,
+                slot.adsPowerProfileId,
+              ),
+            });
+          }
+          throw error;
+        }
+        const completedAttempt = retainedBrowserRoute
+          ? { ...advanced, holdRouteLease: true }
+          : advanced;
+        if (terminalCleanupFailure !== undefined) {
+          throw new BatchAttemptCleanupFailure(
+            {
+              ...completedAttempt,
+              cleanupUncertain: true,
+              ...(completedAttempt.cleanupFailure === undefined
+                ? { cleanupFailure: cleanupReason(terminalCleanupFailure) }
+                : {}),
+            },
+            terminalCleanupFailure,
+          );
+        }
+        return completedAttempt;
       },
       disableApplicant: runPolicy.disableConfirmedApplicant
         ? (applicant) => disableApplicantAfterDurableConfirmation(applicant, statusStore)
@@ -594,6 +844,27 @@ async function runBatch(
               event.shadowBanEvidence,
               event.shadowBanRotationFailed === true,
             );
+            if (event.cleanupUncertain === true) {
+              void discord?.majorEvent?.(
+                event.applicantId,
+                "CLEANUP_UNCERTAIN",
+                "清理待确认：浏览器和 Profile 关闭结果仍待确认。",
+                {
+                  needsAction: true,
+                  dedupeKey: `cleanup-uncertain:${event.applicantId}:${event.routeId ?? "unknown"}`,
+                },
+              );
+            } else if (event.cleanupFailure !== undefined) {
+              void discord?.majorEvent?.(
+                event.applicantId,
+                "CLEANUP_RECOVERED",
+                "清理重试已恢复。",
+                {
+                  needsAction: false,
+                  dedupeKey: `cleanup-recovered:${event.applicantId}:${event.routeId ?? "unknown"}`,
+                },
+              );
+            }
           } else if (event.type === "APPLICANT_DISABLE_FAILED") {
             void discord?.majorEvent(
               event.applicantId,
@@ -605,8 +876,20 @@ async function runBatch(
         }
       },
     });
-    const result = await coordinator.run(applicants, abort.signal);
-    writeBatchComplete({
+    let result: Awaited<ReturnType<typeof coordinator.run>>;
+    try {
+      result = await coordinator.run(applicants, abort.signal);
+    } catch (error) {
+      if (isBatchFatalError(error)) {
+        await cleanupRetainedBrowsersAfterFatal(error, {
+          ...(dependencies.retention === undefined
+            ? {}
+            : { retention: dependencies.retention }),
+        });
+      }
+      throw error;
+    }
+    (dependencies.writeComplete ?? writeBatchComplete)({
       stopped: result.stopped,
       confirmedCount: result.confirmedApplicantIds.length,
       remainingCount: result.remainingApplicantIds.length,
@@ -621,14 +904,244 @@ async function runBatch(
     await discord?.finishBatch(
       result.stopped ? "预约程序已停止。" : "本轮预约程序已正常结束。",
     );
+  } catch (error) {
+    batchFailure = error;
+    for (const slot of browserSlots.values()) {
+      residentSlotPrimaryFailures.set(
+        slot.workerId,
+        slot.primaryFailure ?? error,
+      );
+    }
+    throw error;
   } finally {
-    if (heartbeat !== null) clearInterval(heartbeat);
-    process.off("SIGINT", stop);
-    process.off("SIGTERM", stop);
+    try {
+      await closeResidentBrowserSlots(browserSlots, {
+        primaryFailures: residentSlotPrimaryFailures,
+        routeStateStore,
+        routePool,
+      });
+    } catch (cleanupError) {
+      if (batchFailure !== undefined) {
+        preservePrimaryError(batchFailure, cleanupError);
+      } else {
+        throw cleanupError;
+      }
+    } finally {
+      if (heartbeat !== null) clearInterval(heartbeat);
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    }
   }
 }
 
-async function runOne(
+export async function closeResidentBrowserSlots(
+  browserSlots: Map<number, ThreadBrowserSlot>,
+  options: {
+    readonly primaryFailures?: Map<number, unknown>;
+    readonly report?: (line: string) => void;
+    readonly routeStateStore?: Pick<LiveNetworkRouteStateStore, "markCleanupUncertain">;
+    readonly routePool?: Pick<LiveNetworkRoutePool, "clearCleanupUncertain">;
+  } = {},
+): Promise<void> {
+  const settled = await Promise.allSettled(
+    [...browserSlots.values()].map(async (slot) => {
+      try {
+        await slot.close();
+        const routeLease = slot.routeLease;
+        if (routeLease !== undefined) {
+          await clearRouteCleanupUncertain(options.routePool, options.routeStateStore, routeLease);
+        }
+        browserSlots.delete(slot.workerId);
+        options.primaryFailures?.delete(slot.workerId);
+      } catch (error) {
+        try {
+          await options.routeStateStore?.markCleanupUncertain(
+            slot.routeLease.route.fingerprint(),
+            slot.routeLease.leaseId,
+          );
+        } catch {
+          // The route remains held in memory even if its crash journal cannot
+          // be written; the cleanup error below must stay visible.
+        }
+        // Keep an uncertain owner in the existing pending-cleanup registry;
+        // never report the route/profile as safely released in this process.
+        try {
+          const pendingOwner = slot.pendingCleanupOwner ?? slot.runtime ?? slot;
+          await latestLiveBrowserRetention.adoptPending({
+            workerId: slot.workerId,
+            ...(slot.adsPowerProfileId === null
+              ? {}
+              : { adsPowerProfileId: slot.adsPowerProfileId }),
+            owner: pendingOwner,
+          });
+        } catch {
+          // Preserve the cleanup failure report below when adoption itself
+          // cannot be recorded.
+        }
+        try {
+          const primary = options.primaryFailures?.get(slot.workerId) ?? slot.primaryFailure;
+          (options.report ?? ((line: string) => reporter.structuredLine(line)))(JSON.stringify({
+            phase: "BATCH_CLEANUP",
+            event: "RESIDENT_BROWSER_SLOT_CLEANUP_FAILED",
+            worker: slot.workerId,
+            reason: cleanupReason(error),
+            ...(primaryFailureReasonOrNull(primary) === null
+              ? {}
+              : { primaryReason: primaryFailureReasonOrNull(primary) }),
+            ...(errorCleanupCauseReason(error) === null
+              ? {}
+              : { cleanupReason: errorCleanupCauseReason(error) }),
+          }));
+        } catch {
+          // Diagnostics cannot replace the cleanup state.
+        }
+        throw error;
+      }
+    }),
+  );
+  const rejected = settled.find(
+    (result): result is PromiseRejectedResult => result.status === "rejected",
+  );
+  if (rejected !== undefined) throw rejected.reason;
+}
+
+/**
+ * Seals a resident slot before propagating a bookkeeping/attempt failure.
+ * Every exception path must either prove that the slot is closed (so the
+ * coordinator may release the route) or leave the slot and route held for a
+ * retry. In particular, an owner-binding failure must not bypass browser
+ * cleanup, and a cleanup failure must never be downgraded to OTHER_FAILURE.
+ */
+export async function closeResidentSlotAfterFailure(
+  slot: ThreadBrowserSlot,
+  options: {
+    readonly browserSlots: Map<number, ThreadBrowserSlot>;
+    readonly primaryFailures?: Map<number, unknown>;
+    readonly routeStateStore?: RouteCleanupStateStore;
+    readonly primaryError: unknown;
+    readonly bindOwner?: () => void | Promise<void>;
+  },
+): Promise<never> {
+  let bindingError: unknown;
+  try {
+    await options.bindOwner?.();
+  } catch (error) {
+    bindingError = error;
+  }
+
+  try {
+    await slot.close();
+  } catch (cleanupError) {
+    await markRouteCleanupUncertainForSlot(options.routeStateStore, slot);
+    options.primaryFailures?.set(
+      slot.workerId,
+      slot.primaryFailure ?? options.primaryError,
+    );
+    throw residentSlotCleanupFailure(
+      slot.primaryFailure ?? options.primaryError,
+      cleanupError,
+    );
+  }
+
+  const primary = slot.primaryFailure ?? options.primaryError;
+  options.browserSlots.delete(slot.workerId);
+  options.primaryFailures?.delete(slot.workerId);
+  if (bindingError !== undefined) preservePrimaryError(primary, bindingError);
+  if (slot.primaryFailure !== null) {
+    try {
+      reporter.structuredLine(JSON.stringify({
+        phase: "BATCH_RUN",
+        event: "RESIDENT_BROWSER_OPEN_FAILED",
+        worker: slot.workerId,
+        reason: primaryFailureReason(primary),
+        errorName: primary instanceof Error && /^[A-Za-z0-9_]+$/.test(primary.name)
+          ? primary.name : "Error",
+        cleanupComplete: true,
+      }));
+    } catch {
+      // Reporting must not replace the primary error or its fatal category.
+    }
+  }
+  // The coordinator already retries ordinary errors. Preserve the original
+  // type so capacity/fatal errors still stop, after the failed slot is closed.
+  throw primary;
+}
+
+async function markRouteCleanupUncertainForSlot(
+  routeStateStore: RouteCleanupStateStore | undefined,
+  slot: ThreadBrowserSlot,
+): Promise<void> {
+  try {
+    await routeStateStore?.markCleanupUncertain(
+      slot.routeLease.route.fingerprint(),
+      slot.routeLease.leaseId,
+    );
+  } catch {
+    // The in-memory slot remains registered and the fatal error below keeps
+    // the route held even when the diagnostic journal cannot be written.
+  }
+}
+
+async function markRouteCleanupUncertain(
+  routeStateStore: RouteCleanupStateStore,
+  routeLease: LiveNetworkRouteLease,
+): Promise<void> {
+  try {
+    await routeStateStore.markCleanupUncertain(
+      routeLease.route.fingerprint(),
+      routeLease.leaseId,
+    );
+  } catch {
+    // The in-memory route lease remains held.  A journal write failure must
+    // never turn an unproven browser cleanup into an available route.
+  }
+}
+
+type RouteCleanupStateStore = Pick<
+  LiveNetworkRouteStateStore,
+  "markCleanupUncertain"
+> & Partial<Pick<LiveNetworkRouteStateStore, "clearCleanupUncertain">>;
+
+async function clearRouteCleanupUncertain(
+  routePool: Pick<LiveNetworkRoutePool, "clearCleanupUncertain"> | undefined,
+  routeStateStore: RouteCleanupStateStore | undefined,
+  routeLease: LiveNetworkRouteLease,
+): Promise<void> {
+  if (routePool !== undefined) {
+    await routePool.clearCleanupUncertain(routeLease.route.fingerprint());
+    return;
+  }
+  await routeStateStore?.clearCleanupUncertain?.(
+    routeLease.route.fingerprint(),
+    routeLease.leaseId,
+  );
+}
+
+export async function cleanupRetainedBrowsersAfterFatal(
+  error: unknown,
+  options: {
+    readonly retention?: Pick<typeof latestLiveBrowserRetention, "closeAll">;
+    readonly report?: (line: string) => void;
+  } = {},
+): Promise<never> {
+  try {
+    await (options.retention ?? latestLiveBrowserRetention).closeAll();
+  } catch (cleanupError) {
+    try {
+      (options.report ?? ((line: string) => reporter.structuredLine(line)))(JSON.stringify({
+        phase: "BATCH_CLEANUP",
+        event: "RETAINED_BROWSER_CLEANUP_FAILED",
+        reason: cleanupReason(cleanupError),
+        primaryReason: primaryFailureReason(error),
+      }));
+    } catch {
+      // Cleanup diagnostics are best effort and must not replace the fatal.
+    }
+  }
+  throw error;
+}
+
+export async function runOne(
   applicant: BatchApplicantRecord,
   routeLease: LiveNetworkRouteLease,
   signal: AbortSignal,
@@ -639,6 +1152,13 @@ async function runOne(
   discord?: DiscordRemoteStatus | null,
   autoVerification?: AutoFicationsConfig | null,
   debugModeState?: DebugModeState,
+  workerId?: number,
+  dependencies: {
+    readonly runApplicantAttempt?: typeof runApplicantAttempt;
+    readonly openLiveBrowserRuntime?: typeof openLiveBrowserRuntime;
+    readonly slot?: ThreadBrowserSlot;
+    readonly residentBrowser?: boolean;
+  } = {},
 ): Promise<BatchAttemptResult> {
   const target = applicant.targets[applicant.targetIndex];
   if (target === undefined) throw new FatalBatchAttemptError("INVALID_TARGET_INDEX");
@@ -668,7 +1188,7 @@ async function runOne(
     ...(discord === undefined || discord === null ? {} : { discord }),
   });
   try {
-    const attempt = await runApplicantAttempt(
+    const attempt = await (dependencies.runApplicantAttempt ?? runApplicantAttempt)(
       applicant.activeDocument.forAttempt(applicant.applicant),
       target,
       routeLease.route,
@@ -684,18 +1204,57 @@ async function runOne(
         }),
         ...(debugModeState === undefined ? {} : { debugModeState }),
         profileSettings: {
+          headless: settings.headless ?? false,
           persistentProfiles: settings.persistentProfiles,
           maxPersistentProfiles: settings.maxPersistentProfiles,
+          ...(settings.protectedIds === undefined
+            ? {}
+            : { protectedIds: settings.protectedIds }),
           ...(settings.browserSystems === undefined
             ? {}
             : { browserSystems: settings.browserSystems }),
           onExitIpChange: settings.onExitIpChange,
         },
+        ...(workerId === undefined ? {} : { workerId }),
+        retention: latestLiveBrowserRetention,
+        ...(dependencies.residentBrowser === undefined
+          ? {}
+          : { residentBrowser: dependencies.residentBrowser }),
+        ...(dependencies.slot === undefined
+          ? {}
+          : {
+              openLiveBrowserRuntime: (input, launchDependencies) =>
+                dependencies.slot!.run(
+                  input.binding,
+                  () => (dependencies.openLiveBrowserRuntime ?? openLiveBrowserRuntime)(
+                    input,
+                    launchDependencies,
+                  ),
+                ) as never,
+            }),
         verificationLog: (line) => {
           reporter.structuredLine(line);
           const step = discordStep(line);
           if (step !== null) void discord?.observeStep(applicant.id, step);
         },
+        ...(workerId === undefined ? {} : {
+          onProfileSelected: (selection) => reporter.profileSelected({
+            workerId,
+            applicantId: applicant.id,
+            routeId: selection.route,
+            proxyPort: selection.proxyPort,
+            exitIp: selection.exitIp,
+            exitIpHash: selection.exitIpHash,
+            logicalProfileId: selection.logicalProfileId,
+            adsPowerProfileId: selection.adsPowerProfileId,
+            profileAction: selection.profileAction,
+            preflightExitIpHash: selection.preflightExitIpHash,
+            browserExitSamples: selection.browserExitSamples,
+            browserExitStable: selection.browserExitStable,
+            mappingIdentitySource: selection.mappingIdentitySource,
+          }),
+          onProfileSelectionError: () => reporter.profileSelectionLogFailed(),
+        }),
         onWebsiteConfirmed: confirmationHandlers.onWebsiteConfirmed,
         onBeforeFinalSubmit: confirmationHandlers.onBeforeFinalSubmit,
         onAuthoritativeEmpty: confirmationHandlers.onAuthoritativeEmpty,
@@ -815,9 +1374,144 @@ async function runOne(
     }
     return normalizedAttempt;
   } catch (error) {
-    if (error instanceof FatalBatchAttemptError) throw error;
+    if (error instanceof BatchAttemptCleanupFailure) {
+      const candidate = error.result;
+      if (typeof candidate === "object" && candidate !== null &&
+          typeof (candidate as { readonly outcome?: unknown }).outcome === "string") {
+        const preserved = batchResult(
+          candidate as Parameters<typeof batchResult>[0],
+        );
+        if (preserved.outcome === "SHADOW_BAN" ||
+            preserved.outcome === "PROXY_NO_RESPONSE") {
+           // Keep the authoritative business result. The coordinator will
+           // apply its route disposition. Only browser/Profile cleanup keeps
+           // the route owner uncertain; SMS cleanup is an independent pending
+           // provider action.
+           return {
+             ...preserved,
+             ...(error.routeCleanupUncertain ? { cleanupUncertain: true } : {}),
+             cleanupFailure: cleanupReason(error.cleanupCause),
+           };
+        }
+      }
+      throw error;
+    }
+    if (error instanceof FatalBatchAttemptError || isAdsPowerProfileCapacityError(error)) {
+      throw error;
+    }
     return { outcome: "OTHER_FAILURE" };
   }
+}
+
+function isAdsPowerProfileCapacityError(error: unknown): boolean {
+  if (error instanceof AdsPowerProfileCapacityError) return true;
+  if (!(error instanceof Error)) return false;
+  const candidate = error as Error & { readonly code?: unknown; readonly fatal?: unknown };
+  return candidate.message === "PERSISTENT_PROFILE_CAPACITY_EXHAUSTED" ||
+    candidate.code === "PERSISTENT_PROFILE_CAPACITY_EXHAUSTED" ||
+    candidate.fatal === true && candidate.code === "PERSISTENT_PROFILE_CAPACITY_EXHAUSTED";
+}
+
+function isBatchFatalError(error: unknown): boolean {
+  return error instanceof FatalBatchAttemptError ||
+    isAdsPowerProfileCapacityError(error);
+}
+
+export function residentSlotCleanupFailure(
+  primary?: unknown,
+  cleanupError?: unknown,
+): FatalBatchAttemptError | BatchAttemptCleanupFailure {
+  const result = typeof primary === "object" && primary !== null &&
+      typeof (primary as { outcome?: unknown }).outcome === "string"
+    ? primary as BatchAttemptResult
+    : { outcome: "OTHER_FAILURE" as const };
+  const failure = isBatchFatalError(primary)
+    ? new FatalBatchAttemptError("RESIDENT_BROWSER_SLOT_CLEANUP_FAILED")
+    : new BatchAttemptCleanupFailure(result, cleanupError);
+  failure.message = "RESIDENT_BROWSER_SLOT_CLEANUP_FAILED";
+  if (primary !== undefined) {
+    try {
+      Object.defineProperty(failure, "cause", {
+        value: primary,
+        configurable: true,
+      });
+    } catch {
+      // Keep the fatal cleanup category when a platform error is sealed.
+    }
+  }
+  if (cleanupError !== undefined) {
+    try {
+      Object.defineProperty(failure, "cleanupCause", {
+        value: cleanupError,
+        configurable: true,
+      });
+    } catch {
+      // The cleanup category remains visible in the fatal message.
+    }
+  }
+  return failure;
+}
+
+function preservePrimaryError(primary: unknown, cleanupError: unknown): void {
+  if (!(primary instanceof Error)) return;
+  try {
+    if (primary.cause === undefined) {
+      Object.defineProperty(primary, "cause", {
+        value: cleanupError,
+        configurable: true,
+      });
+    } else {
+      const target = primary as Error & { readonly cleanupCause?: unknown };
+      if (target.cleanupCause === undefined) {
+        Object.defineProperty(primary, "cleanupCause", {
+          value: cleanupError,
+          configurable: true,
+        });
+      }
+    }
+  } catch {
+    // Preserve the original failure even when the error object is sealed.
+  }
+}
+
+function cleanupReason(error: unknown): string {
+  if (!(error instanceof Error)) return "RETAINED_BROWSER_CLEANUP_FAILED";
+  return /^[A-Z0-9_]+$/.test(error.message)
+    ? error.message
+    : "RETAINED_BROWSER_CLEANUP_FAILED";
+}
+
+function errorCauseReason(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  const cause = (error as Error & { readonly cause?: unknown }).cause;
+  if (cause === undefined || cause === error) return null;
+  return failureReason(cause);
+}
+
+function errorCleanupCauseReason(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  const cleanupCause = (error as Error & { readonly cleanupCause?: unknown }).cleanupCause;
+  if (cleanupCause === undefined || cleanupCause === error) return null;
+  return cleanupReason(cleanupCause);
+}
+
+function primaryFailureReason(error: unknown): string {
+  return error instanceof Error
+    ? errorCauseReason(error) ?? cleanupReason(error)
+    : failureReason(error) ?? cleanupReason(error);
+}
+
+function primaryFailureReasonOrNull(error: unknown): string | null {
+  return error === undefined ? null : primaryFailureReason(error);
+}
+
+function failureReason(error: unknown): string | null {
+  if (error instanceof Error) return cleanupReason(error);
+  if (typeof error !== "object" || error === null) return null;
+  const outcome = (error as { readonly outcome?: unknown }).outcome;
+  return typeof outcome === "string" && /^[A-Z0-9_]+$/.test(outcome)
+    ? `ATTEMPT_${outcome}`
+    : null;
 }
 
 export async function disableApplicantAfterDurableConfirmation(
@@ -847,7 +1541,7 @@ export function createDurableConfirmationHandlers(input: {
   readonly appointmentWindow?: AppointmentWindow;
   readonly state: DurableConfirmationRuntimeState;
   readonly statusStore: Pick<AppointmentStatusStore, "save"> &
-    Partial<Pick<AppointmentStatusStore, "update">>;
+    Partial<Pick<AppointmentStatusStore, "load" | "update">>;
   /** Invoked only after the website confirmation record was persisted. */
   readonly disableApplicant?: () => Promise<void>;
   readonly discord?: Pick<
@@ -893,6 +1587,10 @@ export function createDurableConfirmationHandlers(input: {
     onBeforeFinalSubmit: async () => {
       const updatedAt = now();
       await updateRecord((currentRecord) => {
+        // Parallel workers may submit; preserve any confirmation already saved.
+        if (currentRecord?.appointment.state === "CONFIRMED") {
+          return currentRecord;
+        }
         const base = currentRecord ?? createAppointmentStatusRecord({
           applicantId: input.applicantId,
           fingerprint: input.applicantFingerprint,

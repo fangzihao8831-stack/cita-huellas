@@ -175,6 +175,98 @@ describe("run-bound BrowserContext", () => {
     expect(context.close).toHaveBeenCalledOnce();
   });
 
+  it("parks a new about:blank page before closing the last run page", async () => {
+    let disconnected = false;
+    const pageCounts: number[] = [];
+    const pages: Array<{ url: () => string; close: () => Promise<void> }> = [];
+    const firstPage = {
+      url: vi.fn(() => "about:blank"),
+      close: vi.fn(async () => {
+        const index = pages.indexOf(firstPage);
+        if (index >= 0) pages.splice(index, 1);
+        if (pages.length === 0) disconnected = true;
+      }),
+    };
+    const dockPage = {
+      url: vi.fn(() => "about:blank"),
+      close: vi.fn(async () => {
+        const index = pages.indexOf(dockPage);
+        if (index >= 0) pages.splice(index, 1);
+        if (pages.length === 0) disconnected = true;
+      }),
+    };
+    pages.push(firstPage);
+    const context = fakeContext();
+    context.pages.mockImplementation((() => {
+      if (disconnected) throw new Error("CONTEXT_DISCONNECTED");
+      pageCounts.push(pages.length);
+      return pages;
+    }) as never);
+    context.newPage.mockImplementation(async () => {
+      pages.push(dockPage);
+      return dockPage as never;
+    });
+
+    const first = await bindPersistentRunContextWithBlankPage(
+      context as never,
+      { caseId: "case-a", runId: "run-a" },
+      firstPage as never,
+    );
+    await expect(first.resetForReuse()).resolves.toBeUndefined();
+
+    expect(pageCounts.every((count) => count >= 1)).toBe(true);
+    expect(pages).toEqual([dockPage]);
+    expect(firstPage.close).toHaveBeenCalledOnce();
+    expect(dockPage.close).not.toHaveBeenCalled();
+    expect(context.clearCookies).not.toHaveBeenCalled();
+    expect(context.storageState).not.toHaveBeenCalled();
+    expect(context.close).not.toHaveBeenCalled();
+  });
+
+  it("does not let a reset run close a newer binding in the same context", async () => {
+    const pages: Array<{ url: () => string; close: () => Promise<void> }> = [];
+    const firstPage = {
+      url: vi.fn(() => "about:blank"),
+      close: vi.fn(async () => {
+        const index = pages.indexOf(firstPage);
+        if (index >= 0) pages.splice(index, 1);
+      }),
+    };
+    const dockPage = {
+      url: vi.fn(() => "about:blank"),
+      close: vi.fn(async () => {
+        const index = pages.indexOf(dockPage);
+        if (index >= 0) pages.splice(index, 1);
+      }),
+    };
+    pages.push(firstPage);
+    const context = fakeContext();
+    context.pages.mockImplementation((() => pages) as never);
+    context.newPage.mockImplementation(async () => {
+      pages.push(dockPage);
+      return dockPage as never;
+    });
+
+    const first = await bindPersistentRunContextWithBlankPage(
+      context as never,
+      { caseId: "case-stale-a", runId: "run-stale-a" },
+      firstPage as never,
+    );
+    await first.resetForReuse();
+    const second = await bindPersistentRunContextWithBlankPage(
+      context as never,
+      { caseId: "case-stale-b", runId: "run-stale-b" },
+      dockPage as never,
+    );
+
+    await first.close();
+    expect(context.close).not.toHaveBeenCalled();
+    expect(await second.page()).toBe(dockPage);
+
+    await second.close();
+    expect(context.close).toHaveBeenCalledOnce();
+  });
+
   it("allows a persistent context close to be retried after the driver rejects", async () => {
     const context = fakeContext();
     const page = { url: vi.fn(() => "about:blank") };

@@ -1,12 +1,21 @@
-import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
+import {
+  Agent as HttpAgent,
+  request as httpRequest,
+  type ClientRequest,
+  type IncomingMessage,
+} from "node:http";
 import { request as httpsRequest } from "node:https";
-import { connect as tlsConnect } from "node:tls";
+import { isIP, type Socket } from "node:net";
+import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { BrowserContext } from "playwright";
 
 import {
   createCloudflareExitIpObserver,
   resolveExitIdentity,
+  resolveExitIdentitySamples,
   type ExitIpResolutionOptions,
+  type ExitIpSampleResolution,
+  type ExitIpSamplingOptions,
   type RoutedHttpsResponse,
 } from "../browser/persistence/exit-ip-resolver.js";
 import type { LiveNetworkRoute } from "./live-network-route.js";
@@ -46,7 +55,15 @@ export interface PreparedLiveRouteTransportDependencies {
   readonly prepareProxyEnvironment?: (
     source: NodeJS.ProcessEnv,
   ) => Promise<PreparedLiveProxyEnvironment>;
+  readonly requestTimeoutMilliseconds?: number;
+  readonly tlsConnect?: PreparedTlsConnect;
 }
+
+export type PreparedTlsConnect = (options: {
+  readonly socket: Socket;
+  readonly host: string;
+  readonly servername?: string;
+}) => TLSSocket;
 
 export interface PreparedLiveRouteTransport {
   readonly route: PreparedLiveRouteDescriptor;
@@ -59,6 +76,11 @@ export interface PreparedLiveRouteTransport {
   resolveExitIdentity(
     options?: ResolvePreparedExitIdentityOptions,
   ): Promise<{ readonly address: string }>;
+  /** Samples the same AdsPower BrowserContext, never the Node transport. */
+  resolveExitIdentityInContext(
+    context: BrowserContext,
+    options?: ExitIpSamplingOptions,
+  ): Promise<ExitIpSampleResolution>;
   close(): Promise<void>;
 }
 
@@ -83,6 +105,12 @@ export async function prepareLiveRouteTransport(
   baseEnvironment: NodeJS.ProcessEnv,
   dependencies: PreparedLiveRouteTransportDependencies = {},
 ): Promise<PreparedLiveRouteTransport> {
+  const requestTimeoutMilliseconds = dependencies.requestTimeoutMilliseconds ?? REQUEST_TIMEOUT_MS;
+  if (!Number.isSafeInteger(requestTimeoutMilliseconds) || requestTimeoutMilliseconds < 1 ||
+    requestTimeoutMilliseconds > 60_000) {
+    throw new Error("INVALID_PREPARED_ROUTE_REQUEST_TIMEOUT");
+  }
+  const connectTls: PreparedTlsConnect = dependencies.tlsConnect ?? ((options) => tlsConnect(options));
   const prepare = dependencies.prepareProxyEnvironment ?? prepareLiveProxyEnvironment;
   const prepared = await prepare(selectedRoute.environment(baseEnvironment));
   let descriptor: PreparedLiveRouteDescriptor;
@@ -95,7 +123,7 @@ export async function prepareLiveRouteTransport(
 
   let closePromise: Promise<void> | null = null;
   let closing = false;
-  const activeRequests = new Set<ClientRequest>();
+  const activeRequests = new Set<ClientRequest | Socket>();
   const routedRequest: PreparedRoutedRequest = async (url, options) => {
     if (closing) throw new Error("PREPARED_LIVE_ROUTE_CLOSED");
     if (
@@ -110,19 +138,42 @@ export async function prepareLiveRouteTransport(
       url,
       options.signal,
       options.maxResponseBytes,
+      requestTimeoutMilliseconds,
+      connectTls,
       activeRequests,
+    );
+  };
+  const requestInContext = (
+    context: BrowserContext,
+    url: string,
+    options: Parameters<PreparedRoutedRequest>[1],
+  ): Promise<RoutedHttpsResponse> =>
+    streamBrowserContextRequest(
+      context,
+      url,
+      options.signal,
+      options.maxResponseBytes,
+      requestTimeoutMilliseconds,
+    );
+  const resolveExitIdentityInContext = (
+    context: BrowserContext,
+    options: ExitIpSamplingOptions = {},
+  ): Promise<ExitIpSampleResolution> => {
+    const observer = createCloudflareExitIpObserver(
+      async (_route, url, requestOptions) => requestInContext(context, url, requestOptions),
+      { maxResponseBytes: MAX_EXIT_RESPONSE_BYTES },
+    );
+    return resolveExitIdentitySamples(
+      {},
+      (_route, signal) => observer({}, signal),
+      options,
     );
   };
 
   return Object.freeze({
     route: descriptor,
     request: routedRequest,
-    requestInContext: (
-      context: BrowserContext,
-      url: string,
-      options: Parameters<PreparedRoutedRequest>[1],
-    ) =>
-      streamBrowserContextRequest(context, url, options.signal, options.maxResponseBytes),
+    requestInContext,
     resolveExitIdentity: (
       options: ResolvePreparedExitIdentityOptions = {},
     ) => {
@@ -133,6 +184,7 @@ export async function prepareLiveRouteTransport(
         options,
       );
     },
+    resolveExitIdentityInContext,
     close: (): Promise<void> => {
       closePromise ??= (async () => {
         closing = true;
@@ -158,6 +210,7 @@ async function streamBrowserContextRequest(
   url: string,
   signal: AbortSignal,
   maxResponseBytes: number,
+  requestTimeoutMilliseconds: number,
 ): Promise<RoutedHttpsResponse> {
   if (signal.aborted) throw new Error("EXIT_IP_REQUEST_ABORTED");
   const page = await context.newPage();
@@ -227,8 +280,12 @@ async function streamBrowserContextRequest(
     await session.send("Fetch.enable", {
       patterns: [{ urlPattern: url, requestStage: "Response" }],
     });
-    timer = setTimeout(() => rejectAbort?.(new Error("EXIT_IP_REQUEST_TIMEOUT")), REQUEST_TIMEOUT_MS);
-    void page.goto(url, { waitUntil: "commit", timeout: REQUEST_TIMEOUT_MS }).catch(() => undefined);
+    timer = setTimeout(
+      () => rejectAbort?.(new Error("EXIT_IP_REQUEST_TIMEOUT")),
+      requestTimeoutMilliseconds,
+    );
+    void page.goto(url, { waitUntil: "commit", timeout: requestTimeoutMilliseconds })
+      .catch(() => undefined);
     return await Promise.race([intercepted, aborted]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -243,7 +300,9 @@ async function streamRoutedRequest(
   rawUrl: string,
   signal: AbortSignal,
   maxResponseBytes: number,
-  activeRequests: Set<ClientRequest>,
+  requestTimeoutMilliseconds: number,
+  connectTls: PreparedTlsConnect,
+  activeRequests: Set<ClientRequest | Socket>,
 ): Promise<RoutedHttpsResponse> {
   const target = new URL(rawUrl);
   if (target.protocol !== "http:" && target.protocol !== "https:") {
@@ -252,6 +311,8 @@ async function streamRoutedRequest(
   return new Promise((resolveResponse, rejectResponse) => {
     let settled = false;
     let request: ClientRequest | null = null;
+    let connection: Socket | null = null;
+    let tunnelAgent: HttpAgent | null = null;
     const finishError = (error: unknown): void => {
       if (settled) return;
       settled = true;
@@ -274,6 +335,11 @@ async function streamRoutedRequest(
         activeRequests.delete(request);
         request.destroy();
       }
+      if (connection !== null) activeRequests.delete(connection);
+      connection?.destroy();
+      connection = null;
+      tunnelAgent?.destroy();
+      tunnelAgent = null;
     };
     const consume = (response: IncomingMessage): void => {
       const chunks: Buffer[] = [];
@@ -305,7 +371,7 @@ async function streamRoutedRequest(
     const register = (created: ClientRequest): void => {
       request = created;
       activeRequests.add(created);
-      created.setTimeout(REQUEST_TIMEOUT_MS, () =>
+      created.setTimeout(requestTimeoutMilliseconds, () =>
         created.destroy(new Error("EXIT_IP_REQUEST_TIMEOUT"))
       );
       created.once("error", finishError);
@@ -337,7 +403,9 @@ async function streamRoutedRequest(
     });
     request = tunnel;
     activeRequests.add(tunnel);
-    tunnel.setTimeout(REQUEST_TIMEOUT_MS, () => tunnel.destroy(new Error("EXIT_IP_REQUEST_TIMEOUT")));
+    tunnel.setTimeout(requestTimeoutMilliseconds, () =>
+      tunnel.destroy(new Error("EXIT_IP_REQUEST_TIMEOUT"))
+    );
     tunnel.once("error", finishError);
     tunnel.once("connect", (response, socket, head) => {
       activeRequests.delete(tunnel);
@@ -346,17 +414,46 @@ async function streamRoutedRequest(
         finishError(new Error("EXIT_IP_PROXY_CONNECT_FAILED"));
         return;
       }
-      const connection = target.protocol === "https:"
-        ? tlsConnect({ socket, servername: target.hostname })
-        : socket;
-      const created = (target.protocol === "https:" ? httpsRequest : httpRequest)({
-        protocol: target.protocol,
+      if (target.protocol === "https:") {
+        const host = normalizeTargetHost(target.hostname);
+        const servername = isIP(host) === 0 ? host : undefined;
+        connection = connectTls({
+          socket,
+          host,
+          ...(servername === undefined ? {} : { servername }),
+        });
+        activeRequests.add(connection);
+        connection.setTimeout(requestTimeoutMilliseconds, () =>
+          connection?.destroy(new Error("EXIT_IP_REQUEST_TIMEOUT"))
+        );
+        connection.once("error", finishError);
+        connection.once("secureConnect", () => {
+          if (settled || connection === null) return;
+          connection.setTimeout(0);
+          const tunnelConnection = connection;
+          tunnelAgent = new PreconnectedHttpAgent(tunnelConnection);
+          const created = httpRequest({
+            hostname: target.hostname,
+            port: targetPort,
+            method: "GET",
+            path: `${target.pathname}${target.search}`,
+            agent: tunnelAgent,
+          }, consume);
+          register(created);
+        });
+        return;
+      }
+      connection = socket;
+      activeRequests.add(connection);
+      connection.once("error", finishError);
+      const tunnelConnection = connection;
+      tunnelAgent = new PreconnectedHttpAgent(tunnelConnection);
+      const created = httpRequest({
         hostname: target.hostname,
         port: targetPort,
         method: "GET",
         path: `${target.pathname}${target.search}`,
-        agent: false,
-        createConnection: () => connection,
+        agent: tunnelAgent,
       }, consume);
       register(created);
     });
@@ -369,6 +466,24 @@ export function resolvePreparedProxyPort(proxy: URL): number {
   if (proxy.protocol === "http:") return 80;
   if (proxy.protocol === "https:") return 443;
   throw new Error("PREPARED_PROXY_INVALID");
+}
+
+class PreconnectedHttpAgent extends HttpAgent {
+  public constructor(private readonly connection: Socket) {
+    super({ keepAlive: false });
+  }
+
+  public override createConnection(): Socket {
+    return this.connection;
+  }
+}
+
+function normalizeTargetHost(hostname: string): string {
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    const unwrapped = hostname.slice(1, -1);
+    if (isIP(unwrapped) === 6) return unwrapped;
+  }
+  return hostname;
 }
 
 export function parsePreparedRouteDescriptor(

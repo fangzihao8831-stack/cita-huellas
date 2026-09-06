@@ -1,6 +1,12 @@
 import type { Browser, BrowserContext, Page } from "playwright";
 
 const maximizationTasks = new WeakMap<Page, Promise<void>>();
+const headlessContexts = new WeakSet<BrowserContext>();
+
+/** Headless contexts have no visible window to maximize, including on reuse. */
+export function markHeadlessContext(context: BrowserContext): void {
+  headlessContexts.add(context);
+}
 
 class BrowserWindowStateError extends Error {
   public constructor(message: string) {
@@ -60,6 +66,7 @@ export async function maximizeExistingBrowserPages(
 async function maximizeChromiumPageWindow(page: Page): Promise<void> {
   if (typeof page.context !== "function") return;
   const context = page.context();
+  if (headlessContexts.has(context)) return;
   if (typeof context.newCDPSession !== "function") return;
   const browser = context.browser();
   if (browser !== null && browser.browserType().name() !== "chromium") return;

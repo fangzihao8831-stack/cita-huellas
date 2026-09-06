@@ -167,6 +167,7 @@ async function main(): Promise<number> {
           route,
           environment: process.env,
           profileSettings: {
+            headless: settings.profiles.headless ?? false,
             maxProfiles: settings.profiles.maxProfiles,
             protectedIds: settings.profiles.protectedIds,
             ...(settings.profiles.browserSystems === undefined

@@ -61,9 +61,12 @@ const SEMANTIC_MARKERS: readonly Marker[] = [
       "the requested url was rejected",
       "requested url was rejected",
       "request rejected",
-      "support id",
     ],
   },
+  // A support identifier can accompany a rejection page, but by itself it
+  // is not proof that the proxy was rejected. Keep it as separate diagnostic
+  // text so destructive Profile discard requires the explicit marker above.
+  { canonical: "support id", patterns: ["support id"] },
 ];
 
 const PUBLIC_PATH_SEGMENTS = new Set([
@@ -171,6 +174,8 @@ export function inferCapabilities(surface: PageSurface): PageCapabilities {
   const structure = structuralCorpus(surface);
   const interactive = interactiveCorpus(surface);
   const visibleStatus = visibleStatusCorpus(surface);
+  const blockedTemplateIdentity = [surface.title, ...surface.headings]
+    .map((value) => normalizeText(value));
   const semanticText = SEMANTIC_MARKERS.filter((marker) =>
     marker.patterns.some((pattern) =>
       marker.canonical === "no hay citas disponibles"
@@ -326,6 +331,19 @@ export function inferCapabilities(surface: PageSurface): PageCapabilities {
     )
   ) {
     result = add(result, "blockedPage", "text:request-rejected");
+  if (
+      [
+        "request rejected",
+        "the requested url was rejected",
+        "access denied",
+        "access blocked",
+      ].some((marker) => blockedTemplateIdentity.includes(marker))
+    ) {
+      // Only title/heading text is retained as the stable template marker.
+      // Applicant/help text in the body remains diagnostic and cannot satisfy
+      // the destructive rejection boundary by itself.
+      result = add(result, "blockedPage", "template:request-rejected");
+    }
   }
   if (
     /\b(too many requests|sent too many requests|rate limit(?:ed)?)\b/.test(

@@ -3,6 +3,7 @@ import { dirname, extname } from "node:path";
 import { stdin, stdout } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
+import { superviseChildShutdown } from "../src/cli/child-shutdown.js";
 
 import {
   runChineseCli,
@@ -19,20 +20,38 @@ const compiledRuntimeDirectory = extname(currentScriptPath) === ".js"
   ? dirname(currentScriptPath)
   : null;
 const prompt = createInterface({ input: stdin, output: stdout });
+const shutdown = new AbortController();
+const stop = () => {
+  if (shutdown.signal.aborted) return;
+  console.log("Stopping workers and closing browsers…");
+  shutdown.abort();
+  prompt.close();
+};
+process.on("SIGINT", stop);
+process.on("SIGTERM", stop);
+prompt.on("SIGINT", stop);
 
 try {
   await runChineseCli({
-    ask: (question) => prompt.question(question),
-    write: (message) => console.log(message),
+    ask: (question) => {
+      shutdown.signal.throwIfAborted();
+      return prompt.question(question, { signal: shutdown.signal });
+    },
+    write: (message) => { if (!shutdown.signal.aborted) console.log(message); },
     execute: runExistingCommand,
     loadConfigurationSummary: () =>
       loadLocalConfigurationSummary(process.cwd()),
   });
 } catch {
-  console.error("程序运行失败，请检查配置后重试。");
-  process.exitCode = 1;
+  if (!shutdown.signal.aborted) {
+    console.error("程序运行失败，请检查配置后重试。");
+    process.exitCode = 1;
+  }
 } finally {
   prompt.close();
+  process.off("SIGINT", stop);
+  process.off("SIGTERM", stop);
+  prompt.off("SIGINT", stop);
 }
 
 async function runExistingCommand(
@@ -40,6 +59,7 @@ async function runExistingCommand(
   commandArguments: readonly string[] = [],
   environment?: Readonly<Record<string, string>>,
 ): Promise<void> {
+  shutdown.signal.throwIfAborted();
   const invocation = resolveExistingCommandInvocation(
     command,
     commandArguments,
@@ -58,17 +78,18 @@ async function runExistingCommand(
     },
   );
   const outputPolicy = existingCommandOutputPolicy(command);
-  prompt.pause();
-  try {
+  // Keep reading terminal input so raw-mode Ctrl+C reaches readline's SIGINT.
+  {
     let statusOutput = "";
     await new Promise<void>((resolve, reject) => {
       const child = spawn(invocation.executable, invocation.arguments, {
         cwd: process.cwd(),
-        env: { ...process.env, ...environment },
-        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...environment, CITA_MANAGED_CHILD: "1" },
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
         windowsHide: true,
       });
-      child.stdout.on("data", (chunk: Buffer) => {
+      superviseChildShutdown(child, shutdown.signal);
+      child.stdout!.on("data", (chunk: Buffer) => {
         if (outputPolicy.stdout === "FORWARD") {
           stdout.write(chunk);
         } else if (
@@ -78,13 +99,13 @@ async function runExistingCommand(
           statusOutput += chunk.toString("utf8");
         }
       });
-      child.stderr.on("data", (chunk: Buffer) => {
+      child.stderr!.on("data", (chunk: Buffer) => {
         if (outputPolicy.stderr === "FORWARD") {
           process.stderr.write(chunk);
         }
       });
       child.once("error", () => reject(new Error("COMMAND_START_FAILED")));
-      child.once("exit", (code, signal) => {
+      child.once("close", (code, signal) => {
         if (code === 0) {
           resolve();
           return;
@@ -96,13 +117,12 @@ async function runExistingCommand(
         ));
       });
     });
+    shutdown.signal.throwIfAborted();
     if (command === "status:live") {
       printSafeStatus(statusOutput);
     } else {
       console.log("命令已执行完成。");
     }
-  } finally {
-    prompt.resume();
   }
 }
 

@@ -98,6 +98,7 @@ export class RunBoundBrowserContext {
   #selectedSlot: string | null = null;
   #selectedAppointment: AppointmentSelectionMetadata | null = null;
   #closed = false;
+  #resetForReuseCompleted = false;
   #closePromise: Promise<void> | null = null;
 
   private constructor(
@@ -342,6 +343,9 @@ export class RunBoundBrowserContext {
   }
 
   public async close(): Promise<void> {
+    // A successful reset hands the context's parked page to a new binding.
+    // This old wrapper must never close that newer run later.
+    if (this.#resetForReuseCompleted) return;
     if (this.#closePromise !== null) return this.#closePromise;
     this.#closed = true;
     this.#selectedSlot = null;
@@ -364,6 +368,60 @@ export class RunBoundBrowserContext {
       throw error;
     });
     return this.#closePromise;
+  }
+
+  /**
+   * Ends only this run's page/binding while leaving the AdsPower-owned
+   * BrowserContext alive for the worker's next applicant.  A persistent
+   * context is intentionally not cleared: its Profile is the stable browser
+   * identity and AdsPower owns the data that belongs to it.
+   */
+  public async resetForReuse(): Promise<void> {
+    if (this.#clearCookiesOnClose) {
+      throw new BrowserContextBindingError(
+        "only a persistent BrowserContext can be reset for reuse",
+      );
+    }
+    if (this.#closed) {
+      throw new BrowserContextBindingError("BrowserContext is already closed");
+    }
+    if (this.#closePromise !== null) {
+      throw new BrowserContextBindingError("BrowserContext is already closing");
+    }
+    this.#closed = true;
+    this.#selectedSlot = null;
+    this.#selectedAppointment = null;
+    // AdsPower exits a headed profile when its last page is closed.  Create
+    // the next run's parked page before touching the current run's page so
+    // the context never passes through a zero-page state.
+    const parkedPage = await createMaximizedPage(this.#context);
+    try {
+      if (parkedPage.url() !== "about:blank") {
+        throw new BrowserContextBindingError(
+          "a persistent run reset requires an about:blank parked page",
+        );
+      }
+      const pages = [...this.#context.pages()];
+      await Promise.all(
+        pages
+          .filter((page) => page !== parkedPage)
+          .map((page) => page.close()),
+      );
+      const remaining = this.#context.pages();
+      if (remaining.length !== 1 || remaining[0] !== parkedPage) {
+        throw new BrowserContextBindingError(
+          "a persistent run reset did not leave exactly one parked page",
+        );
+      }
+      bindings.delete(this.#context);
+      this.#pagePromise = Promise.resolve(parkedPage);
+      this.#resetForReuseCompleted = true;
+    } catch (error) {
+      // Keep the old binding registered. The slot must close the complete
+      // runtime instead of handing a partially cleaned context to another
+      // applicant.
+      throw error;
+    }
   }
 }
 

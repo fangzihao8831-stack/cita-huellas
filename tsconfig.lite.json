@@ -8,7 +8,6 @@
     "types": ["node"]
   },
   "include": [
-    "src/**/*.ts",
     "scripts/cita.ts",
     "scripts/configure-debug-mode.ts",
     "scripts/configure-network-mode.ts",

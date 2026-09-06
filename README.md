@@ -11,7 +11,7 @@ A Windows-first TypeScript application for running Spanish fingerprint-appointme
 - Search provinces, procedures, offices, and available appointment times
 - Run applicants concurrently while keeping each applicant's targets sequential
 - Use direct connections or rotate authenticated HTTP/HTTPS and SOCKS5 proxies
-- Use AdsPower's persistent profiles, reusing the profile for the verified exit IP
+- Use AdsPower's persistent profiles, reusing the profile for a stable proxy identity
 - Capture and recognize CAPTCHAs with a local Python model
 - Stop at selectable checkpoints, including immediately before final submission
 - Detect existing appointments before creating another one
@@ -182,6 +182,8 @@ The Chinese “集中设置” menu writes `settings.local.json`. Every value ca
 
 `caseLimit: null` means all new applicants; a number limits only new bookings, never recovery/repair work that prevents duplicate submissions. `concurrentBrowsers` is the active-browser ceiling. `attemptIntervalSeconds: 15` means browser starts are spaced 15 seconds apart (0, 15, 30…), while already-started browsers continue concurrently.
 
+Each new run resets route cooldowns and failed-proxy exclusions. In `direct-then-proxy` mode it starts with direct when available. The route journal still checks unfinished browser ownership after a crash; a route stays unavailable until its previous browser is confirmed closed. Detailed debug recording remains controlled by the saved `debug.value` setting.
+
 Add one proxy per line to `proxies.local.txt`. Supported forms:
 
 ```text
@@ -206,17 +208,19 @@ The relevant settings are:
 }
 ```
 
-The application verifies the real exit IP through Cloudflare `/cdn-cgi/trace` before selecting a profile. The profile key is only that verified IP: proxy ports, routes, and applicants do not create separate identities. The same IP reuses the same AdsPower profile and its stored cookies/cache after a normal stop. One running AdsPower profile belongs to one worker and cannot be shared.
+The application verifies the real exit IP through Cloudflare `/cdn-cgi/trace` before selecting a profile. Profiles are keyed by a stable proxy fingerprint (or `DIRECT`), so a rotating exit IP does not create a new profile for the same proxy. Applicants do not create separate profile identities. Normal stops preserve cookies/cache. One running AdsPower profile belongs to one worker and cannot be shared.
 
 All AdsPower profiles count toward `maxProfiles`, including profiles created manually outside this application. This installation uses 15. AdsPower Local API does not publish the account quota, so another account must set its own real limit in `settings.local.json`; the current profile count is not treated as the quota. When capacity is needed, the application may remove only an inactive, unprotected, unleased profile using LRU order. Protected IDs, active profiles, and leased profiles are never removed. If no profile can be removed, the whole batch stops after its owned resources are cleaned up.
 
 Normal completion stops the AdsPower browser and keeps the profile data. There is no `userDataDir`, physical browser slot, or local browser data directory. Keep `protectedIds` in `settings.local.json`; edit it there rather than through a separate legacy file.
 
-The profile key is the real public exit IP returned by Cloudflare through the selected route—not the proxy hostname and not a redirected destination address.
+The verified public exit IP is retained for validation and diagnostics; the proxy identity determines profile reuse.
 
 ### Integration settings
 
 Configure Discord and AutoVerification in the Chinese “集中设置” menu. Their authoritative values are stored in `settings.local.json`: a blank Discord webhook disables Discord, and blank AutoVerification username and API key disable SMS verification. An existing `.env` is only a first-run migration input when the unified settings file does not yet exist; changing it later does not change these integrations.
+
+Discord reports confirmed appointments, their PDFs, and important errors. Routine attempt results, page progress, and batch summaries stay in local output/debug recordings. Pending important messages and appointment delivery records remain saved for retry; routine attempt history is not saved by Discord.
 
 ## Application menu
 
@@ -242,7 +246,7 @@ Stopping before final submission does not click the final submit button or disab
 For every enabled applicant, the application:
 
 1. Assigns a direct or proxy route.
-2. Verifies the route's real exit IP and leases the matching AdsPower profile exclusively to the worker.
+2. Verifies the route's real exit IP and exclusively leases the AdsPower profile for its stable proxy identity.
 3. Starts that AdsPower profile and attaches Playwright to its CDP endpoint.
 4. Checks for an existing appointment.
 5. Selects the configured province, procedure, office, and highest-ranked available slot using the four preference tiers above.
@@ -369,6 +373,10 @@ npm run package:lite
 `npm run test:e2e` runs against local fixtures. It does not prove that the current real website flow works. Changes to website navigation, CAPTCHA handling, final submission, cancellation, or receipt capture must also be checked against the live site and stopped before any irreversible action unless a real submission was explicitly intended. A live verification for this feature must stop at a reversible checkpoint; do not create an appointment unless the user separately authorizes it.
 
 ## Lightweight Windows package
+
+The lite build compiles the supported command entry points and their dependencies.
+Modules unused by these commands stay in the source repository but are omitted
+from a clean lite build. Runtime dependencies and the CAPTCHA model are retained.
 
 Build the distributable package:
 

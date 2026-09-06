@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
@@ -389,6 +391,94 @@ describe("AppointmentStatusStore", () => {
     await expect(first.load(applicantId, fingerprint)).resolves.toEqual(secondRecord);
   });
 
+  it("allows only one process to claim the same applicant status", async () => {
+    const directory = await fixtureDirectory();
+    const applicant = "cross-process-claim";
+    const readyDirectory = join(directory, "ready");
+    const gate = join(directory, "release");
+    await mkdir(readyDirectory, { recursive: true });
+    const module = pathToFileURL(
+      join(process.cwd(), "src", "booking", "appointment-status-store.ts"),
+    ).href;
+    const script = crossProcessClaimScript(module);
+    const children = ["first", "second"].map((label) => spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "--eval",
+        script,
+        directory,
+        applicant,
+        fingerprint,
+        join(readyDirectory, `${label}.ready`),
+        gate,
+        label,
+      ],
+      { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+    ));
+    try {
+      await Promise.all([
+        waitForFile(join(readyDirectory, "first.ready")),
+        waitForFile(join(readyDirectory, "second.ready")),
+      ]);
+      await writeFile(gate, "go", "utf8");
+      const results = await Promise.all(children.map(readChildResult));
+
+      expect(results.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+      expect(results.filter(({ status }) => status === "rejected")).toHaveLength(1);
+      expect(results.find(({ status }) => status === "rejected"))
+        .toMatchObject({ message: "APPLICANT_FINAL_SUBMIT_ALREADY_CLAIMED" });
+      await expect(new AppointmentStatusStore(directory).load(applicant, fingerprint))
+        .resolves.toMatchObject({ appointment: { state: "RESULT_UNKNOWN" } });
+    } finally {
+      for (const child of children) child.kill();
+    }
+  }, 15_000);
+
+  it("does not serialize different applicants behind one status lease", async () => {
+    const directory = await fixtureDirectory();
+    const readyDirectory = join(directory, "ready");
+    const gate = join(directory, "release");
+    await mkdir(readyDirectory, { recursive: true });
+    const module = pathToFileURL(
+      join(process.cwd(), "src", "booking", "appointment-status-store.ts"),
+    ).href;
+    const script = crossProcessClaimScript(module, true);
+    const labels = ["first", "second"];
+    const children = labels.map((label, index) => spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "--eval",
+        script,
+        directory,
+        `cross-process-${label}`,
+        fingerprint,
+        join(readyDirectory, `${label}.ready`),
+        gate,
+        label,
+        join(readyDirectory, `${labels[1 - index]}.entered`),
+      ],
+      { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+    ));
+    try {
+      await Promise.all(labels.map((label) => waitForFile(join(readyDirectory, `${label}.ready`))));
+      await writeFile(gate, "go", "utf8");
+      await Promise.all(labels.map((label) => waitForFile(join(readyDirectory, `${label}.entered`))));
+      const results = await Promise.all(children.map(readChildResult));
+      expect(results.map(({ status, label }) => ({ status, label }))).toEqual([
+        { status: "fulfilled", label: "first" },
+        { status: "fulfilled", label: "second" },
+      ]);
+    } finally {
+      for (const child of children) child.kill();
+    }
+  }, 15_000);
+
   it("does not let a second store begin writing until the first store has renamed", async () => {
     const directory = await fixtureDirectory();
     let firstRenameEntered!: () => void;
@@ -618,4 +708,105 @@ function legacyConfirmedRecord() {
 
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function waitForFile(path: string, timeoutMilliseconds = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMilliseconds;
+  while (Date.now() < deadline) {
+    try {
+      await readFile(path, "utf8");
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await wait(5);
+    }
+  }
+  throw new Error(`TEST_FILE_WAIT_TIMEOUT:${path}`);
+}
+
+function crossProcessClaimScript(module: string, waitForPeer = false): string {
+  return `
+import { access, writeFile } from "node:fs/promises";
+import {
+  AppointmentStatusStore,
+  createAppointmentStatusRecord,
+  withAppointmentResultUnknown,
+  withAttemptOutcome,
+} from ${JSON.stringify(module)};
+
+const [, directory, applicantId, fingerprint, ready, gate, label, peerEntered] = process.argv;
+const entered = ready.replace(/\\.ready$/, ".entered");
+const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+const waitFor = async (path) => {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try {
+      await access(path);
+      return;
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      await delay(5);
+    }
+  }
+  throw new Error("CROSS_PROCESS_BARRIER_TIMEOUT");
+};
+
+try {
+  await writeFile(ready, label, { flag: "wx" });
+  await waitFor(gate);
+  const store = new AppointmentStatusStore(directory);
+  const updatedAt = "2026-08-27T10:00:00.000Z";
+  const updated = await store.update(applicantId, fingerprint, async (current) => {
+    await writeFile(entered, label, { flag: "wx" });
+    ${waitForPeer ? 'if (peerEntered === undefined) throw new Error("CROSS_PROCESS_PEER_MISSING"); await waitFor(peerEntered);' : "await delay(300);"}
+    if (current?.appointment.state === "RESULT_UNKNOWN" || current?.appointment.state === "CONFIRMED") {
+      throw new Error("APPLICANT_FINAL_SUBMIT_ALREADY_CLAIMED");
+    }
+    const base = current ?? createAppointmentStatusRecord({ applicantId, fingerprint, updatedAt });
+    const attempted = withAttemptOutcome(base, {
+      outcome: "SUBMIT_RESULT_UNKNOWN_" + label.toUpperCase(),
+      reason: "FINAL_SUBMIT_LATCHED",
+      province: "MADRID",
+      route: "DIRECT",
+      updatedAt,
+    });
+    return withAppointmentResultUnknown(attempted, updatedAt);
+  });
+  console.log(JSON.stringify({ status: "fulfilled", label, state: updated.appointment.state }));
+} catch (error) {
+  console.log(JSON.stringify({
+    status: "rejected",
+    label,
+    message: error instanceof Error ? error.message : String(error),
+  }));
+  process.exitCode = 2;
+}
+`;
+}
+
+interface ChildClaimResult {
+  readonly status: "fulfilled" | "rejected";
+  readonly label: string;
+  readonly state?: string;
+  readonly message?: string;
+}
+
+function readChildResult(child: ReturnType<typeof spawn>): Promise<ChildClaimResult> {
+  let output = "";
+  child.stdout?.on("data", (chunk: Buffer | string) => { output += chunk.toString(); });
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code) => {
+      const line = output.trim().split(/\r?\n/).at(-1);
+      if (line === undefined || line === "") {
+        reject(new Error(`CHILD_CLAIM_NO_RESULT:${code ?? -1}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(line) as ChildClaimResult);
+      } catch (error) {
+        reject(new Error(`CHILD_CLAIM_INVALID_RESULT:${line}`, { cause: error }));
+      }
+    });
+  });
 }

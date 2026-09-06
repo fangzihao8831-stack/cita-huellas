@@ -1,4 +1,5 @@
 import { spawn as nodeSpawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -183,24 +184,34 @@ export async function recognizeVerificationText(
     image,
     timeoutMs,
   );
-  for (const line of processResult.stderr.split(/\r?\n/)) {
-    if (line.trim() !== "") log(line);
+  const stderrBytes = Buffer.byteLength(processResult.stderr, "utf8");
+  if (stderrBytes > 0) {
+    log(
+      `[verification-model] stderr_summary=present bytes=${stderrBytes} ` +
+      `sha256=${sha256(processResult.stderr)}`,
+    );
   }
   const parsed = parseModelOutput(processResult.stdout);
   log(
-    `[verification-model] raw=${parsed.raw.text} confidence=${parsed.raw.confidence}`,
+    `[verification-model] raw_length=${parsed.raw.text.length} ` +
+      `confidence=${parsed.raw.confidence}`,
   );
   log(
-    `[verification-model] stretch_1.15=${parsed["stretch_1.15"].text} confidence=${parsed["stretch_1.15"].confidence}`,
+    `[verification-model] stretch_1.15_length=${parsed["stretch_1.15"].text.length} ` +
+      `confidence=${parsed["stretch_1.15"].confidence}`,
   );
   for (const [name, pass] of Object.entries(parsed.passes)) {
     if (name === "raw" || name === "stretch_1.15") continue;
     log(
-      `[verification-model] ${name}=${pass.text} confidence=${pass.confidence}`,
+      `[verification-model] pass=${name} length=${pass.text.length} ` +
+        `confidence=${pass.confidence}`,
     );
   }
   log(
-    `[verification-model] selected=${parsed.selected.text} confidence=${parsed.selected.confidence} accepted=${parsed.accepted} review=${parsed.review} consensus=${parsed.consensus_support}/${parsed.valid_pass_count} families=${parsed.consensus_family_count}`,
+    `[verification-model] selected_length=${parsed.selected.text.length} ` +
+      `confidence=${parsed.selected.confidence} accepted=${parsed.accepted} ` +
+      `review=${parsed.review} consensus=${parsed.consensus_support}/` +
+      `${parsed.valid_pass_count} families=${parsed.consensus_family_count}`,
   );
 
   return {
@@ -348,7 +359,10 @@ function runModelProcess(
           new VerificationTextRecognizerError(
             "MODEL_FAILED",
             `model exited with code ${String(code)} signal ${String(signal)}${
-              errorOutput === "" ? "" : `: ${errorOutput}`
+              errorOutput === ""
+                ? ""
+                : ` stderr_bytes=${Buffer.byteLength(errorOutput, "utf8")} ` +
+                  `stderr_sha256=${sha256(errorOutput)}`
             }`,
           ),
         );
@@ -524,6 +538,10 @@ function isPass(value: unknown): value is VerificationRecognitionPass {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 const defaultSpawn: VerificationModelSpawn = (

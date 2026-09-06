@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -127,6 +127,16 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
       expect.stringMatching(/-screens\/000002-page-state-after\.png$/),
     ]);
     expect(await readdir(join(outputDirectory, screenshotsDirectory))).toHaveLength(2);
+    if (process.platform !== "win32") {
+      const directoryInfo = await stat(join(outputDirectory, screenshotsDirectory));
+      const screenshotInfo = await stat(join(
+        outputDirectory,
+        screenshotsDirectory,
+        "000001-page-state-after.png",
+      ));
+      expect(directoryInfo.mode & 0o777).toBe(0o700);
+      expect(screenshotInfo.mode & 0o777).toBe(0o600);
+    }
   });
 
   test("does not overwrite a screenshot when the same run is resumed", async () => {

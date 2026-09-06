@@ -34,7 +34,7 @@ export interface ProfileStore {
 }
 
 export interface ReadyPersistentProfileLease {
-  /** Logical profile identity derived from the verified exit IP. */
+  /** Logical profile identity derived from the stable route/proxy identity. */
   readonly logicalProfileId: string;
   /** Transitional alias for logicalProfileId. */
   readonly profileId: string;
@@ -46,6 +46,8 @@ export interface ReadyPersistentProfileLease {
   readonly requiresReset: false;
   readonly lifecycle: RegistryLifecycleState;
   readonly state: RegistryLifecycleState;
+  /** True only while this lease owns the underlying OS profile endpoint. */
+  readonly isActuallyHeld?: boolean;
   /** Starts the owned AdsPower profile and returns its CDP endpoint. */
   readonly start: (options?: AdsPowerStartOptions) => Promise<AdsPowerStartResult>;
   /** Stops the owned AdsPower profile and proves it is inactive. */
@@ -63,6 +65,11 @@ export interface ReadyPersistentProfileLease {
   ) => Promise<ProfileIdentityRekeyResult>;
   /** Deletes a newly-created profile that has not entered the business site. */
   readonly discardIfUnused?: () => Promise<void>;
+  /**
+   * Deletes the current route's profile after a definitive site rejection or
+   * verified Shadow Ban; the name is retained for compatibility with callers.
+   */
+  readonly discardForRejection?: () => Promise<void>;
 }
 
 export type ProfileIdentityRekeyResult =
