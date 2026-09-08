@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
 import {
   VerificationStorage,
@@ -18,14 +18,23 @@ afterEach(async () => {
   );
 });
 
-test("does not create a directory while verification storage is off", async () => {
+test("stores every captured verification image even when debug mode is off", async () => {
   const workspaceRoot = await workspace();
-  const storage = new VerificationStorage({ workspaceRoot });
+  const storage = new VerificationStorage({
+    workspaceRoot,
+    clock: () => new Date("2026-09-08T08:57:48.000Z"),
+    idFactory: () => "live-captcha",
+  });
 
-  await expect(storage.store(result())).resolves.toBeNull();
-  await expect(
-    readdir(join(workspaceRoot, "reports", "verification-samples")),
-  ).rejects.toMatchObject({ code: "ENOENT" });
+  const stored = await storage.store(result());
+
+  expect(stored?.filePath).toBe(join(
+    workspaceRoot,
+    "reports",
+    "verification-samples",
+    "verification-2026-09-08T08-57-48-000Z-live-captcha.png",
+  ));
+  await expect(readFile(stored!.filePath)).resolves.toEqual(Buffer.from("png-image"));
 });
 
 test("stores an exact PNG copy while debug mode is enabled", async () => {
@@ -57,7 +66,7 @@ test("stores an exact PNG copy while debug mode is enabled", async () => {
   await expect(readFile(stored!.filePath)).resolves.toEqual(image);
 });
 
-test("does not let the legacy storage switch enable normal-mode capture", async () => {
+test("the legacy storage switch cannot disable required capture", async () => {
   const workspaceRoot = await workspace();
   const storage = new VerificationStorage({
     workspaceRoot,
@@ -65,9 +74,9 @@ test("does not let the legacy storage switch enable normal-mode capture", async 
   });
 
   await storage.setEnabled(true);
-  await expect(storage.store(result())).resolves.toBeNull();
+  await expect(storage.store(result())).resolves.not.toBeNull();
   await storage.setEnabled(false);
-  await expect(storage.store(result())).resolves.toBeNull();
+  await expect(storage.store(result())).resolves.not.toBeNull();
 });
 
 test("rejects storage directories outside the workspace", async () => {
@@ -97,20 +106,20 @@ test("debug mode forces verification image storage on", async () => {
   );
 });
 
-test("normal mode suppresses legacy verification image storage", async () => {
+test("normal mode still stores verification images", async () => {
   const workspaceRoot = await workspace();
   const storage = new VerificationStorage({ workspaceRoot });
   await storage.setEnabled(true);
 
-  await expect(storage.store(result())).resolves.toBeNull();
+  await expect(storage.store(result())).resolves.not.toBeNull();
 });
 
 test.each([
-  { enabled: false, stored: false },
-  { enabled: true, stored: true },
+  { enabled: false },
+  { enabled: true },
 ])(
   "debug mode remains authoritative when legacy verification config is malformed: $enabled",
-  async ({ enabled, stored }) => {
+  async ({ enabled }) => {
     const workspaceRoot = await workspace();
     await writeFile(join(workspaceRoot, "verification.local.json"), "not-json");
     await writeFile(
@@ -124,7 +133,7 @@ test.each([
 
     const value = await storage.store(result());
 
-    expect(value !== null).toBe(stored);
+    expect(value !== null).toBe(true);
   },
 );
 
@@ -143,13 +152,19 @@ test("uses a supplied attempt debug snapshot without rereading changed config", 
 test("continues when a verification image cannot be written", async () => {
   const workspaceRoot = await workspace();
   await writeFile(join(workspaceRoot, "reports"), "blocks diagnostics");
+  const onFailure = vi.fn();
   const storage = new VerificationStorage({
     workspaceRoot,
     debugModeState: { configured: true, enabled: true },
     idFactory: () => "write-failure",
+    onFailure,
   });
 
   await expect(storage.store(result())).resolves.toBeNull();
+  expect(onFailure).toHaveBeenCalledWith({
+    attemptedPath: join(workspaceRoot, "reports", "verification-samples"),
+    errorCode: "ENOTDIR",
+  });
 });
 
 async function workspace(): Promise<string> {

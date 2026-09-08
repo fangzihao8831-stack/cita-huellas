@@ -67,7 +67,10 @@ import type {
   CommitConfirmationInput,
   DurableConfirmation,
 } from "../orchestration/types.js";
-import { JsonlPageChangeMonitor } from "../observability/page-change-monitor.js";
+import {
+  JsonlPageChangeMonitor,
+  type ActionScreenshotLabel,
+} from "../observability/page-change-monitor.js";
 import {
   readDebugModeState,
   type DebugModeState,
@@ -819,6 +822,19 @@ async function executeLiveApplicantAttempt(
     const verificationStorage = new VerificationStorage({
       workspaceRoot: input.workspaceRoot,
       debugModeState,
+      ...(input.verificationLog === undefined
+        ? {}
+        : {
+            onFailure: ({ attemptedPath, errorCode }) => input.verificationLog?.(
+              JSON.stringify({
+                phase: "VERIFICATION",
+                event: "VERIFICATION_IMAGE_SAVE_FAILED",
+                capturedAt: new Date().toISOString(),
+                attemptedPath,
+                errorCode,
+              }),
+            ),
+          }),
     });
     const contactPhoneProvider = barcelonaContactPhoneProvider(smsSession);
     const adapter = new TomaDeHuellasAdapter({
@@ -848,9 +864,9 @@ async function executeLiveApplicantAttempt(
         ...(pageChangeObserver?.captureFilled === undefined
           ? {}
           : {
-              captureFilled: () => pageChangeObserver?.captureFilled?.(
+              captureFilled: (label) => pageChangeObserver?.captureFilled?.(
                 observedPage,
-                "verification-filled",
+                label,
               ),
             }),
         ...(smsSession === null ? {} : { smsSession }),
@@ -1604,14 +1620,17 @@ async function runVerification(input: {
   ) => Promise<void> | void;
   readonly storage: VerificationStorage;
   readonly stopAfterFill: boolean;
-  readonly captureFilled?: () => Promise<void> | void;
+  readonly captureFilled?: (label: ActionScreenshotLabel) => Promise<void> | void;
   readonly smsSession?: Pick<BarcelonaSmsSession, "waitForCode">;
   readonly modelEvalDir?: string;
   readonly log?: (message: string) => void;
 }): Promise<"FILLED" | void> {
   let captured: Awaited<ReturnType<typeof verification>> = null;
+  let stage = "CAPTURE";
   try {
     for (let attempt = 1; attempt <= 4; attempt += 1) {
+      stage = "CAPTURE";
+      input.log?.(`[verification] attempt=${attempt} stage=${stage}`);
       captured = await verification(input.page, {
         timeoutMs: CONTROL_READINESS_TIMEOUT_MS,
         actionSequence: input.actions,
@@ -1620,14 +1639,21 @@ async function runVerification(input: {
         ...(input.slotPreferences.appointmentWindow === undefined
           ? {}
           : { appointmentWindow: input.slotPreferences.appointmentWindow }),
+        ...(input.captureFilled === undefined
+          ? {}
+          : { onSlotOptionsVisible: () => input.captureFilled?.("slot-options-visible") }),
       });
       if (captured === null) {
         throw new VerificationWorkflowError("VERIFICATION_IMAGE_NOT_FOUND");
       }
       input.log?.(`[verification] 第${attempt}次：已截取验证码图片`);
-      await input.storage.store(captured);
+      stage = "SAVE_IMAGE";
+      const stored = await input.storage.store(captured);
+      input.log?.(`[verification] image_saved=${stored !== null} bytes=${captured.bytes}`);
       let recognition;
       try {
+        stage = "MODEL";
+        input.log?.(`[verification] attempt=${attempt} stage=${stage}`);
         recognition = await recognizeVerificationText(captured.image, {
           allowEnvironmentModelOverride: false,
           ...(input.modelEvalDir === undefined
@@ -1638,6 +1664,7 @@ async function runVerification(input: {
       } catch (error) {
         if (error instanceof VerificationWorkflowError) throw error;
         if (error instanceof VerificationTextRecognizerError) {
+          input.log?.(`[verification] model_error=${error.code}`);
           throw new VerificationWorkflowError("VERIFICATION_MODEL_NOT_STARTED");
         }
         throw error;
@@ -1648,6 +1675,7 @@ async function runVerification(input: {
         }
         discardVerification(captured);
         captured = null;
+        stage = "RELOAD";
         let stillOnVerificationPage = true;
         await reloadVerificationChallenge(input.page, {
           actionSequence: input.actions,
@@ -1658,25 +1686,34 @@ async function runVerification(input: {
         if (!stillOnVerificationPage) return;
         continue;
       }
+      stage = "FILL";
       await fillVerificationAnswer(input.page, recognition, {
         inputTimeoutMs: CONTROL_READINESS_TIMEOUT_MS,
         actionSequence: input.actions,
         ...(input.captureFilled === undefined
           ? {}
-          : { onFilled: input.captureFilled }),
+          : { onFilled: () => input.captureFilled?.("verification-filled") }),
       });
+      input.log?.(`[verification] attempt=${attempt} stage=FILLED`);
       if (input.stopAfterFill) return "FILLED";
-      await advanceAfterVerification(input.page, {
-        actionSequence: input.actions,
-        acceptableDates: input.slotPreferences.acceptableDates,
-        acceptableTimeRanges: input.slotPreferences.acceptableTimeRanges,
-        ...(input.slotPreferences.appointmentWindow === undefined
-          ? {}
-          : { appointmentWindow: input.slotPreferences.appointmentWindow }),
-        ...(input.onSlotSelected === undefined
-          ? {}
-          : { onSlotSelected: input.onSlotSelected }),
-      });
+      stage = "ADVANCE";
+      try {
+        await advanceAfterVerification(input.page, {
+          actionSequence: input.actions,
+          acceptableDates: input.slotPreferences.acceptableDates,
+          acceptableTimeRanges: input.slotPreferences.acceptableTimeRanges,
+          ...(input.slotPreferences.appointmentWindow === undefined
+            ? {}
+            : { appointmentWindow: input.slotPreferences.appointmentWindow }),
+          ...(input.onSlotSelected === undefined
+            ? {}
+            : { onSlotSelected: input.onSlotSelected }),
+        });
+      } catch (error) {
+        await input.captureFilled?.("verification-advance-failed");
+        throw error;
+      }
+      await input.captureFilled?.("verification-advanced");
       if (input.smsSession !== undefined) {
         if (await isBarcelonaSmsCodeRequired(input.page)) {
           const smsCode = await input.smsSession.waitForCode();
@@ -1694,6 +1731,17 @@ async function runVerification(input: {
       }
       return;
     }
+  } catch (error) {
+    input.log?.(`[verification] failed_stage=${stage} reason=${
+      error instanceof VerificationWorkflowError ? error.code : "UNEXPECTED_ERROR"
+    }`);
+    // Keep the original workflow failure even if optional diagnostics fail.
+    try {
+      await input.captureFilled?.("verification-failed");
+    } catch {
+      // Diagnostics must never replace the failure being investigated.
+    }
+    throw error;
   } finally {
     discardVerification(captured);
   }
@@ -1767,13 +1815,15 @@ export async function createRunTimelineMonitor(input: {
   readonly runId: string;
   readonly debugModeState?: DebugModeState;
 }): Promise<JsonlPageChangeMonitor | null> {
-  if (!await runTimelineEnabled(input.workspaceRoot, input.debugModeState)) {
-    return null;
-  }
+  const persistTimeline = await runTimelineEnabled(
+    input.workspaceRoot,
+    input.debugModeState,
+  );
   return new JsonlPageChangeMonitor({
     outputDirectory: resolve(input.workspaceRoot, "reports", "run-timelines"),
     caseId: input.caseId,
     runId: input.runId,
+    persist: persistTimeline,
   });
 }
 

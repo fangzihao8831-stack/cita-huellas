@@ -43,11 +43,16 @@ export type ActionScreenshotLabel =
   | "access-branch-ready"
   | "identity-filled"
   | "options-ready"
+  | "office-options-expanded"
   | "office-filled"
   | "contact-filled"
+  | "slot-options-visible"
   | "slot-filled"
   | "slot-confirmation-ready"
   | "verification-filled"
+  | "verification-advanced"
+  | "verification-advance-failed"
+  | "verification-failed"
   | "review-filled"
   | "confirmed-ready";
 
@@ -97,6 +102,18 @@ function screenshotWaitsForCompletedForm(state: PageState): boolean {
     state === "INTERACTION_GATE" ||
     state === "REVIEW";
 }
+
+const REQUIRED_EVIDENCE_SCREENSHOTS = new Set<ActionScreenshotLabel>([
+  "office-options-expanded",
+  "office-filled",
+  "slot-options-visible",
+  "slot-filled",
+  "slot-confirmation-ready",
+  "verification-filled",
+  "verification-advanced",
+  "verification-advance-failed",
+  "verification-failed",
+]);
 
 function safeToken(value: string | null): string | null {
   if (!value) return null;
@@ -232,11 +249,13 @@ async function captureStructure(
 export class JsonlPageChangeMonitor implements PageChangeObserver {
   readonly #persist: boolean;
   readonly #outputPath: string;
+  readonly #evidencePath: string;
   readonly #screenshotsDirectory: string;
   readonly #screenshotReference: string;
   readonly #runRef: string;
   #previous: PageStructure | null = null;
   #write = Promise.resolve();
+  #evidenceWrite = Promise.resolve();
   #page: Page | null = null;
   #route: RunTimelineRoute | null = null;
   #sequence = 0;
@@ -384,6 +403,10 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
     const runRef = digest(`${options.caseId}\u0000${options.runId}`).slice(7);
     this.#runRef = runRef;
     this.#outputPath = resolve(options.outputDirectory, `${runRef}.jsonl`);
+    this.#evidencePath = resolve(
+      options.outputDirectory,
+      `${runRef}.evidence.jsonl`,
+    );
     this.#screenshotReference = `${runRef}-screens`;
     this.#screenshotsDirectory = resolve(
       options.outputDirectory,
@@ -397,6 +420,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
     }
     this.#page = page;
     this.#route = route;
+    if (!this.#persist) return;
     page.on("request", this.#onRequest);
     page.on("response", this.#onResponse);
     page.on("requestfailed", this.#onRequestFailed);
@@ -490,7 +514,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
     page: Page,
     label: ActionScreenshotLabel,
   ): Promise<void> {
-    if (!this.#persist) return;
+    if (!this.#persist && !REQUIRED_EVIDENCE_SCREENSHOTS.has(label)) return;
     try {
       await ensurePrivateDirectory(this.#screenshotsDirectory);
       const reserved = await this.#reserveScreenshot(label);
@@ -506,10 +530,27 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
         await unlink(reserved.path).catch(() => undefined);
         throw error;
       }
-      this.#enqueue({ event: "FILLED_SCREENSHOT", label, screenshot });
-      await this.#write;
+      if (this.#persist) {
+        this.#enqueue({ event: "FILLED_SCREENSHOT", label, screenshot });
+        await this.#write;
+      } else {
+        this.#enqueueEvidence({
+          event: "REQUIRED_SCREENSHOT",
+          label,
+          screenshot,
+        });
+        await this.#evidenceWrite;
+      }
     } catch (error) {
       this.#recordObserverError("FILLED_SCREENSHOT", error);
+      if (!this.#persist) {
+        this.#enqueueEvidence({
+          event: "REQUIRED_SCREENSHOT_FAILED",
+          label,
+          error: errorDigest(error),
+        });
+        await this.#evidenceWrite;
+      }
     }
   }
 
@@ -599,6 +640,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       screenshot,
     });
     await this.#write;
+    await this.#evidenceWrite;
   }
 
   public async close(): Promise<void> {
@@ -617,6 +659,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
       observerErrors: this.#observerErrors,
     });
     await this.#write;
+    await this.#evidenceWrite;
   }
 
   #enqueue(record: Readonly<Record<string, unknown>>): void {
@@ -633,6 +676,25 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
     this.#write = this.#write.then(async () => {
       await ensurePrivateDirectory(resolve(this.#outputPath, ".."));
       await appendFile(this.#outputPath, `${JSON.stringify(envelope)}\n`, "utf8");
+    }).catch((error: unknown) => {
+      this.#observerErrors += 1;
+      void error;
+    });
+  }
+
+  #enqueueEvidence(record: Readonly<Record<string, unknown>>): void {
+    const envelope = {
+      schemaVersion: 1,
+      capturedAt: new Date().toISOString(),
+      runRef: this.#runRef,
+      routeId: this.#route?.routeId ?? null,
+      routeKind: this.#route?.routeKind ?? null,
+      ...record,
+    };
+    this.#evidenceWrite = this.#evidenceWrite.then(async () => {
+      await ensurePrivateDirectory(resolve(this.#evidencePath, ".."));
+      await appendFile(this.#evidencePath, `${JSON.stringify(envelope)}\n`, "utf8");
+      await ensurePrivateFile(this.#evidencePath);
     }).catch((error: unknown) => {
       this.#observerErrors += 1;
       void error;

@@ -32,6 +32,8 @@ function handlerDependencies(
       procedure: "POLICÍA-TOMA DE HUELLAS",
       appointmentIntent: AppointmentIntent.CREATE_NEW,
       acceptableOffices: [],
+      acceptableDates: [],
+      acceptableTimeRanges: [],
       documentType: "NIE",
       documentNumber: "X1234567A",
       fullName: "Applicant Name",
@@ -134,11 +136,79 @@ test("captures a completed office selection immediately before continuing", asyn
 
   await handler.execute({ state: PageState.OFFICE, capabilities, procedure: "POLICÍA-TOMA DE HUELLAS" });
 
-  expect(snapshots).toEqual([{
-    label: "office-filled",
-    office: "ANY",
-    continued: false,
-  }]);
+  expect(snapshots).toEqual([
+    {
+      label: "office-options-expanded",
+      office: "",
+      continued: false,
+    },
+    {
+      label: "office-filled",
+      office: "ANY",
+      continued: false,
+    },
+  ]);
+});
+
+test("captures every office option as an expanded in-page list before selecting", async ({ page }) => {
+  await page.setContent(`
+    <label for="office">Seleccione Oficina</label>
+    <select id="office">
+      <option value="">Seleccione</option>
+      <option value="VIC">CNP COMISARIA VIC</option>
+      <option value="BADALONA">CNP COMISARIA BADALONA</option>
+    </select>
+    <button id="siguiente">Siguiente</button>
+  `);
+  const snapshots: unknown[] = [];
+  const captureFilled = async (label: string) => {
+    snapshots.push({
+      label,
+      expandedOptions: await page.locator('[data-cita-office-options] [role="option"]')
+        .allTextContents(),
+    });
+  };
+  const capabilities = markCapability(emptyCapabilities(), "officeSelection", "test");
+  const handler = new HandlerRegistry(createTomaDeHuellasHandlers(
+    handlerDependencies(page, captureFilled),
+  )).resolve(PageState.OFFICE, capabilities, "POLICÍA-TOMA DE HUELLAS");
+
+  await handler.execute({ state: PageState.OFFICE, capabilities, procedure: "POLICÍA-TOMA DE HUELLAS" });
+
+  expect(snapshots[0]).toEqual({
+    label: "office-options-expanded",
+    expandedOptions: ["Seleccione", "CNP COMISARIA VIC", "CNP COMISARIA BADALONA"],
+  });
+  await expect(page.locator('[data-cita-office-options]')).toHaveCount(0);
+});
+
+test("captures all ordinary appointment times before selecting one", async ({ page }) => {
+  await page.setContent(`
+    <label><input name="rdbCita" type="radio" value="LATE"> 11/11/2026 12:00</label>
+    <label><input name="rdbCita" type="radio" value="EARLY"> 10/11/2026 10:00</label>
+    <button id="btnSiguiente">Siguiente</button>
+  `);
+  const snapshots: unknown[] = [];
+  const captureFilled = async (label: string) => {
+    snapshots.push({
+      label,
+      text: await page.locator("body").innerText(),
+      checked: await page.locator('input[name="rdbCita"]:checked').count(),
+    });
+  };
+  const capabilities = markCapability(emptyCapabilities(), "slotList", "test");
+  const handler = new HandlerRegistry(createTomaDeHuellasHandlers(
+    handlerDependencies(page, captureFilled),
+  )).resolve(PageState.SLOT, capabilities, "POLICÍA-TOMA DE HUELLAS");
+
+  await handler.execute({ state: PageState.SLOT, capabilities, procedure: "POLICÍA-TOMA DE HUELLAS" });
+
+  expect(snapshots[0]).toMatchObject({
+    label: "slot-options-visible",
+    checked: 0,
+  });
+  expect((snapshots[0] as { text: string }).text).toContain("11/11/2026 12:00");
+  expect((snapshots[0] as { text: string }).text).toContain("10/11/2026 10:00");
 });
 
 test("selects the earliest date before comparing the appointment time", async ({
@@ -245,6 +315,53 @@ test("keeps ordinary verification independent of a Barcelona calendar", async ({
 
   expect(captured).not.toBeNull();
   discardVerification(captured);
+});
+
+test("captures Asturias CAPTCHA without scanning its ordinary datepicker or changing selected time", async ({ page }) => {
+  await page.setContent(`
+    <main>
+      <label><input id="cita1" name="rdbCita" type="radio" checked>28/10/2026</label>
+      <select id="txtHora"><option selected>11:45</option><option>12:00</option></select>
+      <input id="fechaSeleccionada" value="28/10/2026">
+      <table class="ui-datepicker-calendar"><tbody><tr>
+        <td data-year="2026" data-month="8"><a href="#">9</a></td>
+      </tr></tbody></table>
+      <p>Introduzca el código de verificación</p>
+      <img alt="captcha" width="220" height="80" src="data:image/png;base64,${ONE_PIXEL_PNG}">
+      <input id="captcha" name="txtCaptcha">
+      <input id="btnSiguiente" type="button" value="Siguiente">
+    </main>
+    <script>window.calendarClicks=0; document.querySelector('.ui-datepicker-calendar a').onclick=()=>{window.calendarClicks++;};</script>
+  `);
+  let screenshots = 0;
+  const captured = await verification(page, {
+    timeoutMs: 500,
+    appointmentWindow: { dateFrom: "2026-09-02", dateTo: "2026-09-09", dailyTimeRanges: [{ start: "12:00", end: "23:59" }] },
+    onSlotOptionsVisible: async () => { screenshots++; },
+  });
+  expect(captured).not.toBeNull();
+  expect(screenshots).toBeGreaterThan(0);
+  expect(await page.evaluate(() => (window as unknown as { calendarClicks: number }).calendarClicks)).toBe(0);
+  await expect(page.locator('#cita1')).toBeChecked();
+  await expect(page.locator('#txtHora')).toHaveValue('11:45');
+  discardVerification(captured);
+});
+
+test("captures visible slots before a Barcelona calendar preparation failure", async ({ page }) => {
+  await page.setContent(`
+    <table class="ui-datepicker-calendar"><tbody><tr>
+      <td data-year="2026" data-month="9"><a href="#">6</a></td>
+    </tr></tbody></table>
+    <table id="VistaMapa_Datatable"><thead><tr><th></th><th class="colFecha0">05/10/2026</th></tr></thead>
+    <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button">LIBRE</a></td></tr></tbody></table>
+  `);
+  let screenshots = 0;
+  await expect(verification(page, {
+    timeoutMs: 100,
+    appointmentWindow: { dateFrom: "2026-10-06", dateTo: "2026-10-06", dailyTimeRanges: [{ start: "09:00", end: "11:00" }] },
+    onSlotOptionsVisible: async () => { screenshots++; },
+  })).rejects.toMatchObject({ code: "VERIFICATION_CALENDAR_DATE_INCOMPLETE" });
+  expect(screenshots).toBe(1);
 });
 
 test("keeps the verification image in memory and zeroes it after use", async ({
@@ -1093,11 +1210,18 @@ test("globally ranks every scanned Barcelona date and leaves the winning date di
     </script>
   `);
 
+  const evidence: Array<{ date: string; time: string }> = [];
   const captured = await verification(page, {
     appointmentWindow: {
       dateFrom: "2026-10-06",
       dateTo: "2026-10-08",
       dailyTimeRanges: [{ start: "09:00", end: "11:00" }],
+    },
+    onSlotOptionsVisible: async () => {
+      evidence.push({
+        date: await page.locator("th.colFecha0").innerText(),
+        time: await page.locator("#time").innerText(),
+      });
     },
   } as never);
 
@@ -1105,6 +1229,10 @@ test("globally ranks every scanned Barcelona date and leaves the winning date di
     () => (window as unknown as { selectedDays: string[] }).selectedDays,
   )).toEqual(["6", "8", "6"]);
   await expect(page.locator("th.colFecha0")).toHaveText("6/10/2026");
+  expect(evidence).toEqual([
+    { date: "05/10/2026", time: "10:00" },
+    { date: "6/10/2026", time: "14:00" },
+  ]);
   expect(captured).not.toBeNull();
   discardVerification(captured);
 });

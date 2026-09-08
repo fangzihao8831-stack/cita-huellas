@@ -634,6 +634,43 @@ export function createTomaDeHuellasHandlers(
       precondition: async () => canResolveControls(page, [OFFICE, NEXT]),
       execute: async () => {
         const office = await requireSemanticControl(page, OFFICE, "office");
+        try {
+          await office.evaluate((element) => {
+            if (!(element instanceof HTMLSelectElement)) return;
+            const list = document.createElement("div");
+            list.dataset.citaOfficeOptions = "expanded";
+            list.setAttribute("role", "listbox");
+            list.setAttribute("aria-label", "Opciones de oficina disponibles");
+            Object.assign(list.style, {
+              background: "white",
+              border: "1px solid #777",
+              color: "black",
+              display: "block",
+              font: "inherit",
+              marginTop: "4px",
+              maxHeight: "none",
+              padding: "2px",
+              width: `${Math.max(element.getBoundingClientRect().width, 320)}px`,
+            });
+            for (const option of element.options) {
+              const row = document.createElement("div");
+              row.setAttribute("role", "option");
+              row.setAttribute("aria-selected", String(option.selected));
+              row.textContent = option.textContent?.trim() ?? "";
+              Object.assign(row.style, {
+                background: option.selected ? "#cfe8ff" : "white",
+                padding: "4px 8px",
+              });
+              list.append(row);
+            }
+            element.insertAdjacentElement("afterend", list);
+          });
+          await captureFilled("office-options-expanded");
+        } finally {
+          await page.locator("[data-cita-office-options]").evaluateAll((elements) => {
+            for (const element of elements) element.remove();
+          }).catch(() => undefined);
+        }
         await selectOffice(
           office,
           bookingCase,
@@ -690,6 +727,7 @@ export function createTomaDeHuellasHandlers(
       precondition: async () =>
         (await hasSelectableSlot(page)) && canResolveControls(page, [NEXT]),
       execute: async () => {
+        await captureFilled("slot-options-visible");
         const selected = await inspectEarliestSlot(
           page.getByRole("radio"),
           bookingCase,

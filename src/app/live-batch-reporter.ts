@@ -80,36 +80,7 @@ export function createLiveBatchReporter(options: {
       }
       options.writeOutput(humanBatchEvent(event));
     },
-    profileSelected: (event) => {
-      if (format === "json") {
-        writeJson(options.writeOutput, {
-          schemaVersion: 1,
-          phase: "BATCH_RUN",
-          event: "PROFILE_SELECTED",
-          worker: event.workerId,
-          applicant: shortFingerprint(event.applicantId),
-          route: event.routeId,
-          proxyPort: event.proxyPort,
-          exitIp: event.exitIp,
-          exitIpHash: event.exitIpHash,
-          logicalProfileId: event.logicalProfileId,
-          adsPowerProfileId: event.adsPowerProfileId,
-          profileAction: event.profileAction,
-          preflightExitIpHash: event.preflightExitIpHash,
-          browserExitSamples: event.browserExitSamples,
-          browserExitStable: event.browserExitStable,
-          mappingIdentitySource: event.mappingIdentitySource,
-        });
-        return;
-      }
-      const route = event.proxyPort === null
-        ? event.routeId
-        : `${event.routeId}（端口 ${event.proxyPort}）`;
-      const action = event.profileAction === "CREATED" ? "新建" : "复用";
-      options.writeOutput(
-        `出口 IP ${event.exitIp}；IP Hash ${event.exitIpHash}；浏览器身份已连续确认 ${event.browserExitSamples.length} 次；预检 Hash ${event.preflightExitIpHash}；路线 ${route}；逻辑 Profile ${event.logicalProfileId}；AdsPower Profile ${event.adsPowerProfileId}；profileAction ${event.profileAction}（${action}）。`,
-      );
-    },
+    profileSelected: () => undefined,
     profileSelectionLogFailed: () => {
       if (format === "json") {
         writeJson(options.writeError, {

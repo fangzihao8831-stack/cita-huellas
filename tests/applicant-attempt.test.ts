@@ -84,7 +84,7 @@ const proxyRoute: LiveNetworkRoute = {
 };
 
 describe("runTimelineEnabled", () => {
-  it("keeps PDF publication independent from disabled Debug diagnostics", async () => {
+  it("keeps required CAPTCHA evidence and PDF publication independent from Debug diagnostics", async () => {
     const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-debug-pdf-"));
     try {
       const storage = new VerificationStorage({
@@ -94,7 +94,7 @@ describe("runTimelineEnabled", () => {
       await expect(storage.store({
         image: Buffer.from("diagnostic-png"), source: "IMAGE", width: 220,
         height: 80, bytes: 14,
-      })).resolves.toBeNull();
+      })).resolves.toMatchObject({ bytes: 14 });
 
       const pdfPath = join(workspaceRoot, "output", "pdf", "receipt.pdf");
       const exporter = {
@@ -129,7 +129,7 @@ describe("runTimelineEnabled", () => {
       expect(exporter.publishWithEvidence).toHaveBeenCalledOnce();
       await expect(access(pdfPath)).resolves.toBeUndefined();
       await expect(access(join(workspaceRoot, "reports", "verification-samples")))
-        .rejects.toMatchObject({ code: "ENOENT" });
+        .resolves.toBeUndefined();
     } finally {
       await rm(workspaceRoot, { recursive: true, force: true });
     }
@@ -696,14 +696,14 @@ describe("runTimelineEnabled", () => {
     )).resolves.toEqual({ outcome: "OTHER_FAILURE" });
   });
 
-  it("does not construct a timeline monitor in normal mode", async () => {
+  it("constructs a required-evidence monitor in normal mode", async () => {
     const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-debug-"));
     try {
       await expect(createRunTimelineMonitor({
         workspaceRoot,
         caseId: "case-normal",
         runId: "run-normal",
-      })).resolves.toBeNull();
+      })).resolves.not.toBeNull();
     } finally {
       await rm(workspaceRoot, { recursive: true, force: true });
     }

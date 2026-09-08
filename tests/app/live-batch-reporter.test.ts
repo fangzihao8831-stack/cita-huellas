@@ -110,7 +110,7 @@ describe("live batch reporter", () => {
     expect(output.join("\n")).not.toContain("SMS_PENDING_CLEANUP_FAILED");
   });
 
-  it("preserves exact structured JSON output outside an interactive terminal", () => {
+  it("preserves useful structured JSON output without noisy profile details", () => {
     const output: string[] = [];
     const errors: string[] = [];
     const reporter = createLiveBatchReporter({
@@ -172,7 +172,6 @@ describe("live batch reporter", () => {
     expect(output).toEqual([
       '{"schemaVersion":1,"phase":"BATCH_RUN","event":"ATTEMPT_FINISHED","worker":3,"applicant":"559aead08264","route":"direct","outcome":"NO_SLOTS"}',
       '{"schemaVersion":1,"phase":"BATCH_RUN","event":"ATTEMPT_FINISHED","worker":3,"applicant":"559aead08264","route":"direct","outcome":"SHADOW_BAN","cleanupUncertain":true,"cleanupFailure":"PROFILE_DELETE_FAILED"}',
-      `{"schemaVersion":1,"phase":"BATCH_RUN","event":"PROFILE_SELECTED","worker":3,"applicant":"559aead08264","route":"PROXY_30","proxyPort":10029,"exitIp":"83.58.125.236","exitIpHash":"sha256:${"a".repeat(64)}","logicalProfileId":"profile-${"b".repeat(64)}","adsPowerProfileId":"k-remote-123","profileAction":"CREATED","preflightExitIpHash":"sha256:${"e".repeat(64)}","browserExitSamples":["83.58.125.236","83.58.125.236","83.58.125.236"],"browserExitStable":true,"mappingIdentitySource":"browser"}`,
       navigationLine,
       '{"schemaVersion":1,"phase":"BATCH_COMPLETE","stopped":false,"confirmedCount":1,"remainingCount":2,"totalEnabled":7,"selectedNew":3,"excludedByCaseLimit":4,"recovery":1,"remainingSelected":2,"routesExhausted":false,"routes":[]}',
     ]);
@@ -181,7 +180,7 @@ describe("live batch reporter", () => {
     ]);
   });
 
-  it("prints a useful profile selection in human mode without proxy credentials", () => {
+  it("suppresses profile selection details in human mode", () => {
     const output: string[] = [];
     const reporter = createLiveBatchReporter({
       environment: { CITA_OUTPUT_FORMAT: "human" },
@@ -206,9 +205,7 @@ describe("live batch reporter", () => {
       mappingIdentitySource: "browser",
     });
 
-    expect(output).toEqual([
-      `出口 IP 139.47.126.82；IP Hash sha256:${"c".repeat(64)}；浏览器身份已连续确认 3 次；预检 Hash sha256:${"f".repeat(64)}；路线 DIRECT；逻辑 Profile profile-${"d".repeat(64)}；AdsPower Profile k-remote-456；profileAction REUSED（复用）。`,
-    ]);
+    expect(output).toEqual([]);
     expect(output.join("\n")).not.toContain("private-applicant");
   });
 

@@ -35,6 +35,8 @@ export interface VerificationOptions {
   }[];
   /** Normalized window used by the shared ranking policy. */
   readonly appointmentWindow?: AppointmentWindow | null;
+  /** Best-effort evidence of the live calendar and all currently visible slots. */
+  readonly onSlotOptionsVisible?: () => Promise<void> | void;
 }
 
 export interface VerificationResult {
@@ -54,6 +56,10 @@ export type VerificationWorkflowErrorCode =
   | "VERIFICATION_INPUT_NOT_FOUND"
   | "VERIFICATION_FILL_FAILED"
   | "VERIFICATION_CLEARED_AFTER_FILL"
+  | "VERIFICATION_CALENDAR_DATE_INCOMPLETE"
+  | "VERIFICATION_CALENDAR_RESTORE_FAILED"
+  | "VERIFICATION_CALENDAR_SELECTION_CHANGED"
+  | "VERIFICATION_CALENDAR_NO_MATCH"
   | "APPOINTMENT_SLOT_UNPARSEABLE";
 
 export class VerificationWorkflowError extends Error {
@@ -170,7 +176,18 @@ export async function verification(
     options.pollIntervalMs ?? 200,
     "pollIntervalMs",
   );
+  // Preserve the arrival state even if selecting a calendar date fails.
+  try {
+    await options.onSlotOptionsVisible?.();
+  } catch {
+    // Diagnostics must never alter the appointment flow.
+  }
   await prepareAppointmentCalendar(page, options, timeoutMs);
+  try {
+    await options.onSlotOptionsVisible?.();
+  } catch {
+    // Diagnostics must never alter the appointment flow.
+  }
   const deadlineAt = Date.now() + timeoutMs;
 
   do {
@@ -815,13 +832,12 @@ async function prepareAppointmentCalendar(
   options: VerificationOptions,
   timeoutMs: number,
 ): Promise<InspectedHuecoSlot | null> {
-  // Ordinary slot lists can share the verification workflow but do not have
-  // a Barcelona datepicker. In that case the preference-aware scan is not
-  // applicable; the ordinary slot handler already ranked its radios.
+  // Asturias also renders a datepicker beside its radios and time select.
+  // Only the HUECO/map surface supports the Barcelona table-date scan;
+  // ordinary slot selection has already been performed by its handler.
   const hasBarcelonaSurface = await page.locator([
     HUECO_SLOT_SELECTOR,
     '#VistaMapa_Datatable',
-    '.ui-datepicker-calendar',
   ].join(",")).count() > 0;
   if (!hasBarcelonaSurface) return null;
   // A Barcelona table can be rendered without a datepicker at all. There is
@@ -864,7 +880,7 @@ async function prepareAppointmentCalendar(
         deadlineAt,
       );
       if (prepared.kind === "INCOMPLETE") {
-        throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+        throw new VerificationWorkflowError("VERIFICATION_CALENDAR_DATE_INCOMPLETE");
       }
       if (prepared.kind === "UNAVAILABLE") continue;
       await scanDisplayedSurface();
@@ -887,7 +903,7 @@ async function prepareAppointmentCalendar(
         deadlineAt,
       );
       if (prepared.kind !== "DISPLAYED") {
-        throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+        throw new VerificationWorkflowError("VERIFICATION_CALENDAR_RESTORE_FAILED");
       }
     }
     const finalSelection = await inspectEarliestHuecoSlot(page, options);
@@ -897,7 +913,7 @@ async function prepareAppointmentCalendar(
       finalSelection.time !== winning.time ||
       (winning.slotId !== undefined && finalSelection.slotId !== winning.slotId)
     ) {
-      throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+      throw new VerificationWorkflowError("VERIFICATION_CALENDAR_SELECTION_CHANGED");
     }
     return finalSelection;
   }
@@ -919,7 +935,7 @@ async function prepareAppointmentCalendar(
       deadlineAt,
     );
     if (prepared.kind === "INCOMPLETE") {
-      throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+      throw new VerificationWorkflowError("VERIFICATION_CALENDAR_DATE_INCOMPLETE");
     }
     if (prepared.kind === "UNAVAILABLE") continue;
     for (const displayedDate of prepared.displayedDates) examinedDates.add(displayedDate);
@@ -928,7 +944,7 @@ async function prepareAppointmentCalendar(
     }
   }
 
-  throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
+  throw new VerificationWorkflowError("VERIFICATION_CALENDAR_NO_MATCH");
 }
 
 type CalendarDatePreparation =

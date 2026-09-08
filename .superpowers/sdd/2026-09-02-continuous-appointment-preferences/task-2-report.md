@@ -96,3 +96,17 @@ Result: exit code 0; 85 test files and 956 tests passed.
 ### Remaining lifecycle handoff
 
 `scripts/run-live-batch.ts` was intentionally not modified in this round. Its `onAuthoritativeEmpty` callback must use a v2-preserving update (clear the current unknown latch while retaining `appointments[]`) in the subsequent lifecycle task. The new `AppointmentStatusStore.update()` callback is the required interface for that change.
+
+## Fix round 1 review
+
+限定复审范围：仅检查 `5439dd4..64cfcf7` 修复 diff；不重复执行已记录测试。
+
+| 检查项 | 判定 | 依据 |
+|---|---|---|
+| `RESULT_UNKNOWN` 与旧历史共存 | ADDRESSED | `withAppointmentResultUnknown()` 不再因已有 `appointments[]` 拒绝；v2 校验也允许 `appointmentState: "RESULT_UNKNOWN"` 搭配既有历史，并在转换时保留历史条目。 |
+| 并发追加不丢历史 | ADDRESSED | 新增的 `AppointmentStatusStore.update()` 在同一文件队列内完成读—改—写；后续调用读取前一调用已写入的快照，locator 追加不会互相覆盖。 |
+| `structuredClone` 后旧调用方兼容 | ADDRESSED | 兼容视图改为可枚举 getter，clone 后会保留 `appointment/pdf/discord` 数据；v2 校验会核对这些视图，内部写入仍由 `coreRecord()` 去除兼容字段。 |
+
+### New Critical/Important findings
+
+未发现由该修复 diff 引入的新的 Critical 或 Important 问题。

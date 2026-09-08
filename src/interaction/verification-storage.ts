@@ -14,10 +14,7 @@ import {
 } from "node:path";
 
 import type { VerificationResult } from "./verification.js";
-import {
-  readDebugModeState,
-  type DebugModeState,
-} from "../observability/debug-mode.js";
+import type { DebugModeState } from "../observability/debug-mode.js";
 
 const DEFAULT_VERIFICATION_STORAGE_CONFIG =
   "verification.local.json";
@@ -36,6 +33,12 @@ export interface VerificationStorageOptions {
   readonly clock?: () => Date;
   readonly idFactory?: () => string;
   readonly debugModeState?: DebugModeState;
+  readonly onFailure?: (failure: VerificationStorageFailure) => void;
+}
+
+export interface VerificationStorageFailure {
+  readonly attemptedPath: string;
+  readonly errorCode: string;
 }
 
 export interface StoredVerification {
@@ -54,7 +57,7 @@ export class VerificationStorage {
   readonly #configPath: string;
   readonly #clock: () => Date;
   readonly #idFactory: () => string;
-  readonly #debugModeState: DebugModeState | undefined;
+  readonly #onFailure: VerificationStorageOptions["onFailure"];
 
   public constructor(options: VerificationStorageOptions) {
     this.#workspaceRoot = resolve(options.workspaceRoot);
@@ -65,7 +68,7 @@ export class VerificationStorage {
     );
     this.#clock = options.clock ?? (() => new Date());
     this.#idFactory = options.idFactory ?? randomUUID;
-    this.#debugModeState = options.debugModeState;
+    this.#onFailure = options.onFailure;
   }
 
   public async settings(): Promise<VerificationStorageSettings> {
@@ -103,8 +106,10 @@ export class VerificationStorage {
   public async store(
     result: VerificationResult,
   ): Promise<StoredVerification | null> {
-    const debug = this.#debugModeState ?? await readDebugModeState(this.#workspaceRoot);
-    if (!debug.enabled) return null;
+    let attemptedPath = resolve(
+      this.#workspaceRoot,
+      DEFAULT_VERIFICATION_STORAGE_DIRECTORY,
+    );
     try {
       let settings: VerificationStorageSettings;
       try {
@@ -119,6 +124,7 @@ export class VerificationStorage {
         settings.directory,
         "verification storage directory",
       );
+      attemptedPath = directory;
       const timestamp = safeTimestamp(this.#clock());
       const id = safeIdentifier(this.#idFactory());
       const filePath = resolve(directory, `verification-${timestamp}-${id}.png`);
@@ -131,10 +137,26 @@ export class VerificationStorage {
       });
       return { filePath, bytes: result.image.length };
     } catch (error) {
-      void error;
+      try {
+        this.#onFailure?.({
+          attemptedPath,
+          errorCode: storageFailureCode(error),
+        });
+      } catch {
+        // Evidence reporting must not interrupt the appointment attempt.
+      }
       return null;
     }
   }
+}
+
+function storageFailureCode(error: unknown): string {
+  if (isNodeError(error) && typeof error.code === "string") return error.code;
+  if (error instanceof SyntaxError) return "INVALID_JSON";
+  if (error instanceof Error && /^[A-Z][A-Z0-9_]{1,79}$/.test(error.message)) {
+    return error.message;
+  }
+  return "VERIFICATION_IMAGE_WRITE_FAILED";
 }
 
 function parseVerificationStorageSettings(

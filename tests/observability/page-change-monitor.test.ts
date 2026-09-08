@@ -532,6 +532,81 @@ describe("JsonlPageChangeMonitor diagnostics", () => {
     await monitor.close();
   });
 
+  test("captures required evidence screenshots when verbose timeline persistence is off", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-required-evidence",
+      persist: false,
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+
+    await monitor.captureFilled(page as never, "slot-options-visible");
+    await monitor.close();
+
+    expect(page.screenshotCount).toBe(1);
+    const manifest = (await readdir(outputDirectory)).find((name) =>
+      name.endsWith(".evidence.jsonl")
+    );
+    expect(manifest).toBeDefined();
+    expect(JSON.parse(await readFile(join(outputDirectory, manifest!), "utf8")))
+      .toMatchObject({
+        event: "REQUIRED_SCREENSHOT",
+        label: "slot-options-visible",
+        screenshot: expect.stringMatching(/-screens\/000001-slot-options-visible\.png$/),
+      });
+  });
+
+  test("records a normal-mode required screenshot failure in the minimal manifest", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    page.screenshotError = new Error("screenshot write failed");
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-required-evidence-failure",
+      persist: false,
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+
+    await monitor.captureFilled(page as never, "office-options-expanded");
+    await monitor.close();
+
+    const manifest = (await readdir(outputDirectory)).find((name) =>
+      name.endsWith(".evidence.jsonl")
+    );
+    expect(manifest).toBeDefined();
+    expect(JSON.parse(await readFile(join(outputDirectory, manifest!), "utf8")))
+      .toMatchObject({
+        event: "REQUIRED_SCREENSHOT_FAILED",
+        label: "office-options-expanded",
+        error: expect.stringMatching(/^sha256:/),
+      });
+  });
+
+  test("does not persist identity or contact screenshots in normal mode", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-private-fields",
+      persist: false,
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+
+    await monitor.captureFilled(page as never, "identity-filled");
+    await monitor.captureFilled(page as never, "contact-filled");
+    await monitor.close();
+
+    expect(page.screenshotCount).toBe(0);
+    expect((await readdir(outputDirectory)).filter((name) =>
+      name.endsWith(".evidence.jsonl") || name.endsWith("-screens")
+    )).toEqual([]);
+  });
+
   test.each([
     "PROVINCE",
     "PROCEDURE",
