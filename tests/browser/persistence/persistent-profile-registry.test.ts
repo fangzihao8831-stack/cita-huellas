@@ -211,6 +211,219 @@ async function replaceWithRecoveryCandidate(
   );
 }
 
+class RecyclableAdsPower extends FakeAdsPower {
+  readonly trash = new Map<string, AdsPowerProfile>();
+  lookupError: unknown;
+  restoreError: unknown;
+  restoreAfterError = false;
+  override async deleteProfile(id: string): Promise<void> {
+    const profile = this.profiles.get(id);
+    await super.deleteProfile(id);
+    if (profile) this.trash.set(id, profile);
+  }
+  async findTrashedProfile(id: string): Promise<{ profileId: string; groupId: string } | null> {
+    if (this.lookupError) throw this.lookupError;
+    const profile = this.trash.get(id);
+    return profile ? { profileId: id, groupId: profile.groupId } : null;
+  }
+  async restoreProfile(id: string, _groupId: string): Promise<void> {
+    const profile = this.trash.get(id);
+    if (!profile) throw new Error("MISSING_TRASH_PROFILE");
+    if (!this.restoreError || this.restoreAfterError) {
+      this.profiles.set(id, profile);
+      this.trash.delete(id);
+    }
+    if (this.restoreError) throw this.restoreError;
+  }
+}
+
+describe("recyclable proxy profiles", () => {
+  it("restores a persisted proxy binding from a separate process", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const first = await acquire(dir, client);
+    await first.discardForRejection!();
+    const profile = client.trash.get(first.adsPowerProfileId)!;
+    const module = pathToFileURL(join(process.cwd(), "src/browser/persistence/persistent-profile-registry.ts")).href;
+    const script = `
+      import { acquirePersistentProfile } from ${JSON.stringify(module)};
+      const profile = JSON.parse(process.argv[2]);
+      const normal = [];
+      let restores = 0;
+      const deny = async () => { throw new Error("UNEXPECTED_NEW_PROFILE_OR_MUTATION"); };
+      const client = {
+        listAllProfiles: async () => normal,
+        findTrashedProfile: async id => id === profile.profileId ? {profileId:id,groupId:"0"} : null,
+        restoreProfile: async id => { if(id !== profile.profileId) throw new Error("WRONG_ID"); normal.push(profile); restores++; },
+        getProfileStatus: async id => ({profileId:id,status:"INACTIVE"}),
+        createProfile: deny, updateProfile: deny, startProfile: deny, stopProfile: deny, deleteProfile: deny,
+      };
+      const lease = await acquirePersistentProfile({exitAddress:"1.1.1.1",client,testProfileRoot:process.argv[1]});
+      try { console.log(JSON.stringify({id:lease.adsPowerProfileId,action:lease.profileAction,restores})); }
+      finally { await lease.release(); }
+    `;
+    const output = await new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script,
+        dir, JSON.stringify(profile)], { env: { ...process.env, NODE_ENV: "test" }, windowsHide: true });
+      let stdout = "";
+      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+      child.once("error", reject);
+      child.once("exit", (code) => code === 0 ? resolve(stdout) : reject(new Error(`CHILD_EXIT_${code}`)));
+    });
+    expect(JSON.parse(output)).toEqual({ id: first.adsPowerProfileId, action: "REUSED", restores: 1 });
+  }, 15_000);
+
+  it("reports mapping capacity before evicting a profile for a new proxy", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const first = await acquire(dir, client, { proxy: "socks5://old.example:1080" });
+    await first.release();
+    const secret = await readFile(join(dir, "installation.secret"));
+    const registry = sanitizeRegistry(JSON.parse(await readFile(join(dir, "registry.v2.json"), "utf8")), secret);
+    const template = registry.profiles[0]!;
+    const records = Array.from({ length: 1000 }, (_, index): ProfileRegistryRecord => ({
+      ...template,
+      logicalProfileId: `profile-${index.toString(16).padStart(64, "0")}`,
+      adsPowerProfileId: index === 0 ? first.adsPowerProfileId : `old-${index}`,
+      state: index === 0 ? "ready" : "trashed",
+    }));
+    await replaceWithRecoveryCandidate(dir, records);
+    await expect(acquire(dir, client, {
+      proxy: "socks5://new.example:1080", maxProfiles: 1,
+    })).rejects.toThrow("PERSISTENT_PROFILE_MAPPING_CAPACITY_EXCEEDED");
+    expect(client.profiles.has(first.adsPowerProfileId)).toBe(true);
+    expect(client.createCalls).toHaveLength(1);
+  });
+
+  it("does not evict another profile when the requested trash profile is leased", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const a = await acquire(dir, client, { proxy: "socks5://a.example:1080" });
+    await client.deleteProfile(a.adsPowerProfileId);
+    const b = await acquire(dir, client, { proxy: "socks5://b.example:1080" });
+    await b.release();
+    try {
+      await expect(acquire(dir, client, {
+        proxy: "socks5://a.example:1080", maxProfiles: 1,
+      })).rejects.toThrow("PERSISTENT_PROFILE_IN_USE");
+      expect(client.profiles.has(b.adsPowerProfileId)).toBe(true);
+    } finally { await a.release(); }
+  });
+
+  it("rechecks the normal catalog when a manual restore races the trash lookup", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const first = await acquire(dir, client);
+    await first.discardForRejection!();
+    client.findTrashedProfile = async (id) => {
+      await client.restoreProfile(id, "0");
+      return null;
+    };
+    const next = await acquire(dir, client);
+    try {
+      expect(next.adsPowerProfileId).toBe(first.adsPowerProfileId);
+      expect(client.createCalls).toHaveLength(1);
+    } finally { await next.release(); }
+  });
+
+  it("keeps an uncertain restore journal and reuses its late result", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const first = await acquire(dir, client);
+    await first.discardForRejection!();
+    client.restoreError = new Error("RESTORE_TIMEOUT");
+    await expect(acquire(dir, client)).rejects.toThrow("RESTORE_TIMEOUT");
+    await expect(acquire(dir, client)).rejects.toThrow("PERSISTENT_PROFILE");
+    expect(client.createCalls).toHaveLength(1);
+    client.restoreError = undefined;
+    await client.restoreProfile(first.adsPowerProfileId, "0");
+    const next = await acquire(dir, client);
+    try {
+      expect(next.adsPowerProfileId).toBe(first.adsPowerProfileId);
+      expect(next.profileAction).toBe("REUSED");
+    } finally { await next.release(); }
+  });
+
+  it("restores the same ID after rejection, including after exit IP rotation", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const proxy = "socks5://one.example:1080";
+    const first = await acquire(dir, client, { proxy });
+    await first.discardForRejection!();
+    const next = await acquire(dir, client, { proxy, exitAddress: "1.1.1.1" });
+    try {
+      expect(next.adsPowerProfileId).toBe(first.adsPowerProfileId);
+      expect(next.profileAction).toBe("REUSED");
+      expect(client.createCalls).toHaveLength(1);
+    } finally { await next.release(); }
+  });
+
+  it("preserves evicted mappings and swaps profiles with one normal slot", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const a = await acquire(dir, client, { proxy: "socks5://a.example:1080", maxProfiles: 1 });
+    await a.release();
+    const b = await acquire(dir, client, { proxy: "socks5://b.example:1080", maxProfiles: 1 });
+    await b.release();
+    const again = await acquire(dir, client, { proxy: "socks5://a.example:1080", maxProfiles: 1 });
+    try {
+      expect(again.adsPowerProfileId).toBe(a.adsPowerProfileId);
+      expect(client.profiles.size).toBe(1);
+      expect(client.trash.has(b.adsPowerProfileId)).toBe(true);
+    } finally { await again.release(); }
+  });
+
+  it("does not create replacements when the trash query fails", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const first = await acquire(dir, client);
+    await first.discardForRejection!();
+    client.lookupError = new Error("TRASH_AUTH_FAILED");
+    await expect(acquire(dir, client)).rejects.toThrow("TRASH_AUTH_FAILED");
+    expect(client.createCalls).toHaveLength(1);
+    client.lookupError = undefined;
+    const next = await acquire(dir, client);
+    try { expect(next.adsPowerProfileId).toBe(first.adsPowerProfileId); }
+    finally { await next.release(); }
+  });
+
+  it("creates a replacement only after both catalogs prove the old ID absent", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const first = await acquire(dir, client);
+    await first.discardForRejection!();
+    client.trash.clear(); // Expired or permanently removed by the user.
+    const next = await acquire(dir, client);
+    try {
+      expect(next.adsPowerProfileId).not.toBe(first.adsPowerProfileId);
+      expect(client.createCalls).toHaveLength(2);
+    } finally { await next.release(); }
+  });
+
+  it("adopts a restore that succeeded remotely despite a timeout", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const first = await acquire(dir, client);
+    await first.discardForRejection!();
+    client.restoreError = new Error("RESTORE_TIMEOUT");
+    client.restoreAfterError = true;
+    const next = await acquire(dir, client);
+    try { expect(next.adsPowerProfileId).toBe(first.adsPowerProfileId); }
+    finally { await next.release(); }
+  });
+
+  it("recovers an externally trashed profile without losing its proxy binding", async () => {
+    const dir = await root();
+    const client = new RecyclableAdsPower();
+    const first = await acquire(dir, client);
+    await first.release();
+    await client.deleteProfile(first.adsPowerProfileId);
+    const next = await acquire(dir, client);
+    try { expect(next.adsPowerProfileId).toBe(first.adsPowerProfileId); }
+    finally { await next.release(); }
+  });
+});
+
 describe("remote AdsPower profile registry", () => {
   it("normalizes IPv4 and IPv6 into stable logical identities", () => {
     const v4 = createPersistentProfileKey({ exitAddress: "008.008.008.008" }, SECRET);
@@ -852,6 +1065,79 @@ describe("remote AdsPower profile registry", () => {
     await lease.release();
   });
 
+  it.each(["stop", "discard"] as const)("finishes %s when AdsPower rejects stopping an already inactive profile", async (operation) => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const lease = await acquire(profileRoot, client);
+    await lease.start();
+    client.active.delete(lease.adsPowerProfileId);
+    client.stopError = definitiveError("stop");
+
+    if (operation === "discard") {
+      await expect(lease.discardForRejection!()).resolves.toBeUndefined();
+      expect(client.deleteCalls).toEqual([lease.adsPowerProfileId]);
+      expect(client.profiles.has(lease.adsPowerProfileId)).toBe(false);
+    } else {
+      await expect(lease.stop()).resolves.toBeUndefined();
+      expect(lease.lifecycle).toBe("ready");
+      await lease.release();
+    }
+  });
+
+  it("recovers an absent timed-out create after five minutes and reuses its replacement", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    let time = 1_000;
+    const options = { now: () => time };
+    client.createError = retryableError("create");
+    await expect(acquire(profileRoot, client, options)).rejects.toThrow("ADSPOWER_API_TIMEOUT");
+    client.createError = undefined;
+    time += 299_999;
+    await expect(acquire(profileRoot, client, options)).rejects.toThrow("PERSISTENT_PROFILE_STATE_UNKNOWN");
+    expect(client.createCalls).toHaveLength(1);
+    time += 1;
+    const replacement = await acquire(profileRoot, client, options);
+    expect(client.createCalls).toHaveLength(2);
+    expect(client.deleteCalls).toHaveLength(0);
+    await replacement.release();
+    const reused = await acquire(profileRoot, client, options);
+    expect(reused.adsPowerProfileId).toBe(replacement.adsPowerProfileId);
+    expect(client.createCalls).toHaveLength(2);
+    await reused.release();
+  });
+
+  it("adopts a late successful create after five minutes instead of replacing it", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    client.createError = retryableError("create");
+    await expect(acquire(profileRoot, client, { now: () => 1_000 })).rejects.toThrow("ADSPOWER_API_TIMEOUT");
+    const marker = client.createCalls[0]!.marker;
+    client.profiles.set("late-success", makeProfile("late-success", marker));
+    const recovered = await acquire(profileRoot, client, { now: () => 301_000 });
+    expect(recovered.adsPowerProfileId).toBe("late-success");
+    expect(client.createCalls).toHaveLength(1);
+    await recovered.release();
+  });
+
+  it("preserves an old ambiguous create when the catalog is unavailable or has duplicate markers", async () => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    client.createError = retryableError("create");
+    await expect(acquire(profileRoot, client, { now: () => 1_000 })).rejects.toThrow("ADSPOWER_API_TIMEOUT");
+    const before = await readFile(join(profileRoot, "registry.v2.json"), "utf8");
+    const list = client.listAllProfiles.bind(client);
+    client.listAllProfiles = async () => { throw new Error("CATALOG_UNAVAILABLE"); };
+    await expect(acquire(profileRoot, client, { now: () => 301_000 })).rejects.toThrow("CATALOG_UNAVAILABLE");
+    expect(await readFile(join(profileRoot, "registry.v2.json"), "utf8")).toBe(before);
+    client.listAllProfiles = list;
+    const marker = client.createCalls[0]!.marker;
+    client.profiles.set("duplicate-1", makeProfile("duplicate-1", marker));
+    client.profiles.set("duplicate-2", makeProfile("duplicate-2", marker));
+    await expect(acquire(profileRoot, client, { now: () => 301_000 })).rejects.toThrow("PERSISTENT_PROFILE_STATE_UNKNOWN");
+    expect(client.createCalls).toHaveLength(1);
+    expect(client.deleteCalls).toHaveLength(0);
+  });
+
   it("restores active state after a definitive stop rejection and allows retry", async () => {
     const profileRoot = await root();
     const client = new FakeAdsPower();
@@ -864,6 +1150,28 @@ describe("remote AdsPower profile registry", () => {
     client.stopError = undefined;
     await lease.stop();
     await lease.release();
+  });
+
+  it.each(["ACTIVE", "UNKNOWN"] as const)("does not delete after a rejected stop with %s status", async (status) => {
+    const profileRoot = await root();
+    const client = new FakeAdsPower();
+    const lease = await acquire(profileRoot, client);
+    await lease.start();
+    client.stopError = definitiveError("stop");
+    const getProfileStatus = client.getProfileStatus.bind(client);
+    if (status === "UNKNOWN") {
+      client.getProfileStatus = async () => { throw retryableStatusError(); };
+    }
+
+    await expect(lease.discardForRejection!()).rejects.toThrow("ADSPOWER_API_REMOTE_ERROR");
+    expect(client.deleteCalls).toEqual([]);
+    expect(lease.lifecycle).toBe(status === "ACTIVE" ? "active" : "unknown");
+
+    client.getProfileStatus = getProfileStatus;
+    client.stopError = undefined;
+    // Prove an inactive retry can complete without abandoning the owner.
+    client.active.delete(lease.adsPowerProfileId);
+    await lease.discardForRejection!();
   });
 
   it("does not retain an unknown marker after a definitive eviction rejection", async () => {

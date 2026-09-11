@@ -112,7 +112,7 @@
 | `PAGE_REJECTED` | 关闭当前工作位的浏览器；只有页面明确证明代理被拒绝时，才在关闭证明和独占租约下删除该代理对应 Profile | 冷却15分钟 | 保持可重试，工作位换其他路线 |
 | `RATE_LIMITED` | 关闭当前工作位的浏览器 | 冷却15分钟 | 保持可重试，工作位换其他路线 |
 | `TARGET_TIMEOUT` | 关闭当前工作位的浏览器 | 冷却15分钟 | 保持可重试，工作位换其他路线 |
-| `SHADOW_BAN` | 关闭当前工作位的浏览器，并通过当前 route 的独占 Profile 租约删除对应 Profile；关闭或删除无法证明时 fail closed | 按默认路线冷却15分钟 | 保留现有安全身份轮换规则；轮换后可用其他路线继续 |
+| `FLAGGED` | 关闭当前工作位的浏览器，并通过当前 route 的独占 Profile 租约删除对应 Profile；关闭或删除无法证明时 fail closed | 按默认路线冷却15分钟 | 保留现有安全身份轮换规则；轮换后可用其他路线继续 |
 | `OTHER_FAILURE` | 关闭当前工作位的浏览器 | 冷却15分钟 | 保持可重试 |
 | `ACTION_REQUIRED` | 保留现有人工检查现场；若不保留则关闭 | 浏览器仍打开时路线保持占用；关闭时冷却15分钟 | 按现有规则暂停，不能自动乱点 |
 | `PROFILE_IN_USE` | 不得关闭其他工作位的浏览器 | 不冷却 | 换可用资源或等待 |
@@ -150,7 +150,7 @@
    - `NO_SLOTS` 切换申请人时先结束旧 run wrapper，再在同一 AdsPower 浏览器中创建新的、互斥的 run generation。禁止同时存在两个 binding，禁止把活 binding 原地改成另一个申请人。
 
 5. `src/network/live-network-route-pool.ts`
-   - 普通路线使用至少15分钟的 `cooldownMs`；`SHADOW_BAN` 使用同一默认路线冷却。
+   - 普通路线使用至少15分钟的 `cooldownMs`；`FLAGGED` 使用同一默认路线冷却。
    - `PROXY_NO_RESPONSE` 立即永久写入 `DISABLED`，不使用冷却计时器；错误结果不因时间推进或进程重启恢复。
    - 当前除少数特殊结果外几乎都会使用同一个冷却时间。
    - 已支持 `initialState` 和 `snapshot()`；永久 `DISABLED` 与普通冷却都由生产状态文件恢复。
@@ -248,7 +248,7 @@ type RouteReleaseReason =
 
 ```text
 PROXY_NO_RESPONSE -> DISABLED（永久代理黑名单）
-PAGE_REJECTED/RATE_LIMITED/TARGET_TIMEOUT/SHADOW_BAN/OTHER_FAILURE
+PAGE_REJECTED/RATE_LIMITED/TARGET_TIMEOUT/FLAGGED/OTHER_FAILURE
   -> ROUTE_FAILURE -> 900秒
 PROFILE_IN_USE/容量错误/用户停止/检查点停止
   -> NO_COOLDOWN

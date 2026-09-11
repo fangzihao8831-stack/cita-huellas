@@ -3,7 +3,6 @@ export const SETTINGS_FILE_NAME = "settings.local.json";
 export const UNIFIED_SETTINGS_CONSTRAINTS = Object.freeze({
   concurrentBrowsers: Object.freeze({ minimum: 1, maximum: 10 }),
   caseLimit: Object.freeze({ minimum: 1, maximum: 100 }),
-  attemptIntervalSeconds: Object.freeze({ minimum: 0, maximum: 86_400 }),
   noSlotsRetrySeconds: Object.freeze({ minimum: 1, maximum: 86_400 }),
   routeCooldownSeconds: Object.freeze({ minimum: 60, maximum: 86_400 }),
   // 15 is the local deployment default, not an AdsPower plan limit. The
@@ -18,7 +17,6 @@ export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
     concurrentBrowsers: "最多同时运行多少个浏览器。",
     noSlotsRetrySeconds: "没有可预约时段时，此浏览器等待多少秒再继续。",
     caseLimit: "每次最多启动多少个新的预约申请；null 表示全部。安全恢复任务不受限制。",
-    attemptIntervalSeconds: "相邻浏览器的启动时间至少间隔多少秒；已启动的浏览器可以继续并行运行。",
   }),
   network: Object.freeze({
     mode: "直连和代理的使用顺序。",
@@ -39,7 +37,7 @@ export const UNIFIED_SETTINGS_ANNOTATIONS = Object.freeze({
 });
 
 export const UNIFIED_SETTINGS_DEFAULTS = Object.freeze({
-  runtime: Object.freeze({ concurrentBrowsers: 1, caseLimit: null as number | null, attemptIntervalSeconds: 15, noSlotsRetrySeconds: 30 }),
+  runtime: Object.freeze({ concurrentBrowsers: 1, caseLimit: null as number | null, noSlotsRetrySeconds: 30 }),
   network: Object.freeze({ mode: "direct-then-proxy" as const, routeCooldownSeconds: 300 }),
   profiles: Object.freeze({
     headless: false,
@@ -70,7 +68,6 @@ export interface UnifiedSettingsFieldDefinition {
 export const UNIFIED_SETTINGS_DEFINITIONS: readonly UnifiedSettingsFieldDefinition[] = Object.freeze([
   { path: "runtime.concurrentBrowsers", category: "运行", label: "同时运行的浏览器", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.concurrentBrowsers, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.concurrentBrowsers, ...UNIFIED_SETTINGS_CONSTRAINTS.concurrentBrowsers },
   { path: "runtime.caseLimit", category: "运行", label: "新预约数量上限", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.caseLimit, kind: "nullable-integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.caseLimit, ...UNIFIED_SETTINGS_CONSTRAINTS.caseLimit },
-  { path: "runtime.attemptIntervalSeconds", category: "运行", label: "浏览器启动间隔（秒）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.runtime.attemptIntervalSeconds, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.runtime.attemptIntervalSeconds, ...UNIFIED_SETTINGS_CONSTRAINTS.attemptIntervalSeconds },
   { path: "network.mode", category: "网络", label: "路线模式", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.mode, kind: "enum", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.mode, choices: UNIFIED_SETTINGS_CONSTRAINTS.networkModes },
   { path: "network.routeCooldownSeconds", category: "网络", label: "路线冷却（秒）", annotation: UNIFIED_SETTINGS_ANNOTATIONS.network.routeCooldownSeconds, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.network.routeCooldownSeconds, ...UNIFIED_SETTINGS_CONSTRAINTS.routeCooldownSeconds },
   { path: "profiles.maxProfiles", category: "Profile", label: "Profile 保留上限", annotation: UNIFIED_SETTINGS_ANNOTATIONS.profiles.maxProfiles, kind: "integer", defaultValue: UNIFIED_SETTINGS_DEFAULTS.profiles.maxProfiles, ...UNIFIED_SETTINGS_CONSTRAINTS.maxProfiles },

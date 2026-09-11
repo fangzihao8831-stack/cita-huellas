@@ -38,6 +38,7 @@ import {
   ErrorKind,
   PageState,
   RunOutcome,
+  isFlaggedOutcome,
   appointmentWindowDates,
   createBookingCase,
   recordAppointmentConfirmation,
@@ -1057,12 +1058,12 @@ async function executeLiveApplicantAttempt(
       ? null
       : batchResult(completedResult).outcome;
     const shouldDiscardForRejection = completedResult !== null &&
-      (completedOutcome === "SHADOW_BAN" ||
+      (isFlaggedOutcome(completedOutcome) ||
         isVerifiedExplicitProxyRejectionResult(completedResult) &&
           completedOutcome === "PAGE_REJECTED");
     if (shouldDiscardForRejection && residentRuntime !== null &&
         typeof residentRuntime.discardForRejection === "function" &&
-        (completedOutcome === "SHADOW_BAN" || !input.signal?.aborted)) {
+        (isFlaggedOutcome(completedOutcome) || !input.signal?.aborted)) {
       // A Shadow Ban or explicit proxy rejection invalidates the route/Profile
       // pairing. Close the CDP owner first, then delete only through the
       // exclusive persistent-profile lease. Protected or uncertain profiles
@@ -1166,7 +1167,7 @@ async function executeLiveApplicantAttempt(
     if (cleanupErrors.length > 0) {
       const cleanupFailure = aggregateAttemptCleanupFailures(cleanupErrors);
       if (completedResult !== null &&
-           (completedOutcome === "SHADOW_BAN" || completedOutcome === "PROXY_NO_RESPONSE")) {
+           (isFlaggedOutcome(completedOutcome) || completedOutcome === "PROXY_NO_RESPONSE")) {
         // The site/proxy fact is already authoritative. Carry it across the
         // secondary cleanup failure so the batch can apply its disposition
         // while retaining the owner in a fail-closed cleanup state.
@@ -1847,11 +1848,11 @@ function executionFailure(error: unknown): AdapterRunResult {
     );
   }
   if (error instanceof LiveNavigationError) {
-    if (error.code === "SHADOW_BAN") {
+    if (isFlaggedOutcome(error.code)) {
       const evidence = error.shadowBanEvidence;
       return result(
-        RunOutcome.SHADOW_BAN,
-        PageState.SHADOW_BAN,
+        error.code === "FLAG_CODR" ? RunOutcome.FLAG_CODR : RunOutcome.FLAGGED,
+        PageState.FLAGGED,
         error.code,
         evidence,
       );
@@ -2013,9 +2014,10 @@ export function batchResult(value: AdapterRunResult): BatchAttemptResult {
       value.reason === "EXISTING_APPOINTMENT_DETECTED"
     ) return { outcome: "EXISTING_APPOINTMENT" };
     switch (value.outcome) {
-      case RunOutcome.SHADOW_BAN:
+      case RunOutcome.FLAGGED:
+      case RunOutcome.FLAG_CODR:
         return {
-          outcome: "SHADOW_BAN",
+          outcome: value.outcome,
           ...(value.shadowBanEvidence === undefined
             ? {}
             : { shadowBanEvidence: value.shadowBanEvidence }),

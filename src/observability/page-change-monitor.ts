@@ -10,7 +10,7 @@ import type {
   Response,
 } from "playwright";
 
-import type { PageState } from "../domain/index.js";
+import { PageState } from "../domain/index.js";
 import type { AppointmentSelectionMetadata } from "../runtime/run-browser-context.js";
 import {
   hasCapability,
@@ -101,6 +101,43 @@ function screenshotWaitsForCompletedForm(state: PageState): boolean {
     state === "SLOT" ||
     state === "INTERACTION_GATE" ||
     state === "REVIEW";
+}
+
+const WORKFLOW_STEP_LABELS: Readonly<Record<PageState, {
+  readonly stepId: string;
+  readonly stepLabel: string;
+}>> = {
+  [PageState.PROVINCE]: { stepId: "01", stepLabel: "选择省份" },
+  [PageState.PROCEDURE]: { stepId: "02A", stepLabel: "选择业务类型" },
+  [PageState.OFFICE]: { stepId: "02B", stepLabel: "选择警局" },
+  [PageState.INFORMATION]: { stepId: "03", stepLabel: "阅读预约说明" },
+  [PageState.ACCESS_BRANCH]: { stepId: "04", stepLabel: "选择办理入口" },
+  [PageState.IDENTITY]: { stepId: "05", stepLabel: "填写申请人身份" },
+  [PageState.OPTIONS]: { stepId: "06", stepLabel: "选择预约操作" },
+  [PageState.CONTACT]: { stepId: "07", stepLabel: "填写联系方式" },
+  [PageState.SLOT]: { stepId: "08", stepLabel: "选择日期和时间" },
+  [PageState.INTERACTION_GATE]: { stepId: "09", stepLabel: "填写验证码" },
+  [PageState.REVIEW]: { stepId: "10", stepLabel: "最终确认" },
+  [PageState.SUBMITTING]: { stepId: "11", stepLabel: "正在提交预约" },
+  [PageState.CONFIRMED]: { stepId: "12", stepLabel: "预约成功" },
+  [PageState.CONFIRMATION]: { stepId: "12", stepLabel: "预约成功" },
+  [PageState.RECEIPT]: { stepId: "13", stepLabel: "保存预约凭证" },
+  [PageState.NO_SLOTS]: { stepId: "X01", stepLabel: "暂无可预约时段" },
+  [PageState.NO_AVAILABILITY]: { stepId: "X01", stepLabel: "暂无可预约时段" },
+  [PageState.FLAGGED]: { stepId: "X02", stepLabel: "网站限制当前身份或路线" },
+  [PageState.BLOCKED]: { stepId: "X03", stepLabel: "访问被阻止" },
+  [PageState.SITE_ERROR]: { stepId: "X04", stepLabel: "网站错误" },
+  [PageState.INTERACTION_REQUIRED]: { stepId: "X05", stepLabel: "需要人工处理" },
+  [PageState.AMBIGUOUS_PAGE]: { stepId: "X06", stepLabel: "页面状态不明确" },
+  [PageState.UNKNOWN_PAGE]: { stepId: "X07", stepLabel: "无法识别当前页面" },
+  [PageState.UNKNOWN]: { stepId: "X07", stepLabel: "无法识别当前页面" },
+};
+
+export function workflowStepLabel(state: PageState): {
+  readonly stepId: string;
+  readonly stepLabel: string;
+} {
+  return WORKFLOW_STEP_LABELS[state];
 }
 
 const REQUIRED_EVIDENCE_SCREENSHOTS = new Set<ActionScreenshotLabel>([
@@ -486,6 +523,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
         phase: input.phase,
         transition: input.transition,
         state: input.state,
+        ...workflowStepLabel(input.state),
         path: current.path,
         structureHash: digest(JSON.stringify(current)),
         changed: this.#previous === null ||
@@ -558,6 +596,7 @@ export class JsonlPageChangeMonitor implements PageChangeObserver {
     this.#enqueue({
       event: "OUTCOME",
       ...input,
+      ...workflowStepLabel(input.state),
       finalUrl: this.#lastDiagnostics?.finalUrl ?? null,
       matchedText: this.#lastDiagnostics?.matchedText ?? [],
       cssFailureCount: this.#lastDiagnostics?.cssFailureCount ?? 0,

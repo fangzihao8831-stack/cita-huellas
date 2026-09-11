@@ -37,7 +37,6 @@ import {
   AdsPowerProfileCapacityError,
   type AdsPowerProfileClient,
 } from "../src/browser/persistence/persistent-profile-registry.js";
-import { getDefaultAdsPowerApiClient } from "../src/browser/adspower/index.js";
 import {
   keepLiveBrowserOpen,
   latestLiveBrowserRetention,
@@ -48,11 +47,11 @@ import {
   liveNetworkModeUsesProxy,
 } from "../src/network/live-network-route.js";
 import { LiveNetworkRoutePool } from "../src/network/live-network-route-pool.js";
-import { LiveNetworkRouteStateStore } from "../src/network/live-network-route-state-store.js";
+import type { LiveNetworkRouteStateStore } from "../src/network/live-network-route-state-store.js";
 import type { LiveNetworkSettings } from "../src/network/live-network-settings.js";
 import type { LiveNetworkRouteLease } from "../src/network/live-network-route-pool.js";
 import { ApplicantStatusStore } from "../src/security/applicant-status-store.js";
-import { ConfirmationSource, appointmentDateIsIdeal } from "../src/domain/index.js";
+import { ConfirmationSource, appointmentDateIsIdeal, isFlaggedOutcome } from "../src/domain/index.js";
 import type { AppointmentWindow } from "../src/domain/index.js";
 import {
   AppointmentStatusStore,
@@ -152,7 +151,7 @@ export function liveNetworkSettingsFromUnifiedSettings(
     proxyFile: "proxies.local.txt",
     threads: settings.runtime.concurrentBrowsers,
     routeCooldownSeconds: settings.network.routeCooldownSeconds,
-    cycleDelaySeconds: settings.runtime.attemptIntervalSeconds,
+    cycleDelaySeconds: 0,
     protectedIds: Object.freeze([...settings.profiles.protectedIds]),
     headless: settings.profiles.headless ?? false,
     ...(settings.profiles.browserSystems === undefined
@@ -442,7 +441,7 @@ export function preserveShadowBanOnRotationFailure(
   activeIdentity: Pick<ActiveApplicantDocument, "recordAttemptOutcome">,
   attempt: BatchAttemptResult,
 ): BatchAttemptResult {
-  if (attempt.outcome !== "SHADOW_BAN") return attempt;
+  if (!isFlaggedOutcome(attempt.outcome)) return attempt;
   try {
     activeIdentity.recordAttemptOutcome(attempt.outcome);
     return attempt;
@@ -521,37 +520,10 @@ export async function runBatch(
   const routes = createLiveNetworkRoutes(proxies, {
     includeDirect: liveNetworkModeIncludesDirect(settings.networkMode),
   });
-  const routeStateStore = new LiveNetworkRouteStateStore(join(
-    localAppData,
-    "cita-huellas-assistant",
-    "network",
-    "route-state.json",
-  ));
-  const restoredRouteState = await routeStateStore.restore(
-    routes,
-    async (adsPowerProfileId) => {
-      try {
-        const status = await (dependencies.adsPowerClient ??
-          getDefaultAdsPowerApiClient()).getProfileStatus(adsPowerProfileId);
-        return status.status === "INACTIVE" ? "CLOSED" : "ACTIVE";
-      } catch {
-        return "UNKNOWN";
-      }
-    },
-  );
   const abort = new AbortController();
+  // Route availability, cooldown and disablement belong to this run only.
   const routePool = new LiveNetworkRoutePool(routes, {
-    persistenceSignal: abort.signal,
-    onPersistenceRetry: ({ code, retryCount }) => reporter.structuredLine(JSON.stringify({
-      phase: "BATCH_RUN", event: "ROUTE_STATE_WRITE_RETRY", reason: code, retryCount,
-    })),
-    // Route failures are deliberately kept longer than the legacy five-minute
-    // setting; a rejected route and a Shadow Ban get the required 15-minute
-    // quarantine, while a proven proxy connection failure is excluded for
-    // this run. Startup resets both after resolving leftover browser owners.
     cooldownMs: Math.max(settings.routeCooldownSeconds, 900) * 1_000,
-    initialState: restoredRouteState,
-    onStateChange: (snapshots, owners) => routeStateStore.save(snapshots, owners),
   });
   const runPolicy = createRunUntilBatchPolicy(
     runUntil,
@@ -611,28 +583,13 @@ export async function runBatch(
   // inspection. Its route remains bound to this worker until that owner is
   // proven closed.
   const retainedBrowserRoute = runUntil !== null || keepLiveBrowserOpen(process.env);
-  const bindRouteOwner = (routeLease: LiveNetworkRouteLease, workerId: number,
-    adsPowerProfileId: string | null): Promise<void> => {
-    return routeStateStore.bindOwner(routeLease.route.fingerprint(), {
-      workerId,
-      leaseId: routeLease.leaseId,
-      processId: process.pid,
-      phase: adsPowerProfileId === null ? "RESERVING" : "BOUND",
-      ...(adsPowerProfileId === null ? {} : { adsPowerProfileId }),
-    });
-  };
   let batchFailure: unknown;
   try {
     const coordinator = new LiveBatchCoordinator<BatchApplicantRecord>({
       threads: runPolicy.threads,
-      cycleDelayMs: unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
+      cycleDelayMs: 0,
       noSlotsRetrySeconds: unifiedSettings.runtime.noSlotsRetrySeconds ?? 60,
       routePool,
-      routeReservationOwner: (workerId) => ({
-        workerId,
-        processId: process.pid,
-        phase: "RESERVING",
-      }),
       beforeRouteRelease: async (workerId, routeLease) => {
         const slot = browserSlots.get(workerId);
         // Retain the slot until both its browser and any retained partial
@@ -645,10 +602,8 @@ export async function runBatch(
                 residentSlotPrimaryFailures.has(workerId)) {
               await latestLiveBrowserRetention.prepareWorker(workerId);
             }
-            await clearRouteCleanupUncertain(routePool, routeStateStore, slot.routeLease);
-          } catch (cleanupError) {
-            await markRouteCleanupUncertain(routeStateStore, slot.routeLease);
-            throw residentSlotCleanupFailure(
+            await clearRouteCleanupUncertain(routePool, undefined, slot.routeLease);
+          } catch (cleanupError) {            throw residentSlotCleanupFailure(
               slot.primaryFailure ?? residentSlotPrimaryFailures.get(workerId),
               cleanupError,
             );
@@ -667,10 +622,8 @@ export async function runBatch(
             const oldRouteLease = slot.routeLease;
             try {
               await slot.close();
-              await clearRouteCleanupUncertain(routePool, routeStateStore, oldRouteLease);
-            } catch (cleanupError) {
-              await markRouteCleanupUncertain(routeStateStore, oldRouteLease);
-              throw residentSlotCleanupFailure(
+              await clearRouteCleanupUncertain(routePool, undefined, oldRouteLease);
+            } catch (cleanupError) {              throw residentSlotCleanupFailure(
                 slot.primaryFailure ?? residentSlotPrimaryFailures.get(context.workerId),
                 cleanupError,
               );
@@ -680,13 +633,7 @@ export async function runBatch(
             slot = undefined;
           }
           if (slot === undefined) {
-            slot = new ThreadBrowserSlot(context.workerId, routeLease, {
-              onRuntimeBound: (boundSlot) => bindRouteOwner(
-                routeLease,
-                context.workerId,
-                boundSlot.adsPowerProfileId,
-              ),
-            });
+            slot = new ThreadBrowserSlot(context.workerId, routeLease);
             browserSlots.set(context.workerId, slot);
           }
         }
@@ -716,36 +663,15 @@ export async function runBatch(
           if (slot !== undefined) {
             await closeResidentSlotAfterFailure(slot, {
               browserSlots,
-              primaryFailures: residentSlotPrimaryFailures,
-              routeStateStore,
-              primaryError: error,
-              bindOwner: () => bindRouteOwner(
-                routeLease,
-                context.workerId,
-                slot.adsPowerProfileId,
-              ),
+              primaryFailures: residentSlotPrimaryFailures,              primaryError: error,
             });
           }
           throw error;
         }
-        if (slot !== undefined) {
-          try {
-            await bindRouteOwner(routeLease, context.workerId, slot.adsPowerProfileId);
-          } catch (error) {
-            await closeResidentSlotAfterFailure(slot, {
-              browserSlots,
-              primaryFailures: residentSlotPrimaryFailures,
-              routeStateStore,
-              primaryError: error,
-            });
-          }
-        }
         if (slot !== undefined && slot.primaryFailure !== null) {
           await closeResidentSlotAfterFailure(slot, {
             browserSlots,
-            primaryFailures: residentSlotPrimaryFailures,
-            routeStateStore,
-            primaryError: slot.primaryFailure,
+            primaryFailures: residentSlotPrimaryFailures,            primaryError: slot.primaryFailure,
           });
         }
         let terminalCleanupFailure: unknown;
@@ -770,7 +696,7 @@ export async function runBatch(
               // uncertainty; keep the business disposition and warning.
               const { cleanupUncertain: _cleanupUncertain, ...provenAttempt } = attempt;
               attempt = provenAttempt;
-              await clearRouteCleanupUncertain(routePool, routeStateStore, routeLease);
+              await clearRouteCleanupUncertain(routePool, undefined, routeLease);
             }
             browserSlots.delete(context.workerId);
             residentSlotPrimaryFailures.delete(context.workerId);
@@ -790,7 +716,7 @@ export async function runBatch(
             applicant,
             rotatedAttempt,
             now,
-            now + unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
+            now,
           );
         } catch (error) {
           // NO_SLOTS deliberately leaves the resident slot alive. If target
@@ -799,14 +725,7 @@ export async function runBatch(
           if (slot !== undefined && browserSlots.get(context.workerId) === slot) {
             await closeResidentSlotAfterFailure(slot, {
               browserSlots,
-              primaryFailures: residentSlotPrimaryFailures,
-              routeStateStore,
-              primaryError: error,
-              bindOwner: () => bindRouteOwner(
-                routeLease,
-                context.workerId,
-                slot.adsPowerProfileId,
-              ),
+              primaryFailures: residentSlotPrimaryFailures,              primaryError: error,
             });
           }
           throw error;
@@ -840,7 +759,7 @@ export async function runBatch(
             void discord?.attemptFinished(
               event.applicantId,
               event.outcome,
-              unifiedSettings.runtime.attemptIntervalSeconds * 1_000,
+              0,
               event.shadowBanEvidence,
               event.shadowBanRotationFailed === true,
             );
@@ -916,9 +835,7 @@ export async function runBatch(
   } finally {
     try {
       await closeResidentBrowserSlots(browserSlots, {
-        primaryFailures: residentSlotPrimaryFailures,
-        routeStateStore,
-        routePool,
+        primaryFailures: residentSlotPrimaryFailures,        routePool,
       });
     } catch (cleanupError) {
       if (batchFailure !== undefined) {
@@ -1079,21 +996,6 @@ async function markRouteCleanupUncertainForSlot(
   } catch {
     // The in-memory slot remains registered and the fatal error below keeps
     // the route held even when the diagnostic journal cannot be written.
-  }
-}
-
-async function markRouteCleanupUncertain(
-  routeStateStore: RouteCleanupStateStore,
-  routeLease: LiveNetworkRouteLease,
-): Promise<void> {
-  try {
-    await routeStateStore.markCleanupUncertain(
-      routeLease.route.fingerprint(),
-      routeLease.leaseId,
-    );
-  } catch {
-    // The in-memory route lease remains held.  A journal write failure must
-    // never turn an unproven browser cleanup into an available route.
   }
 }
 
@@ -1381,7 +1283,7 @@ export async function runOne(
         const preserved = batchResult(
           candidate as Parameters<typeof batchResult>[0],
         );
-        if (preserved.outcome === "SHADOW_BAN" ||
+        if (isFlaggedOutcome(preserved.outcome) ||
             preserved.outcome === "PROXY_NO_RESPONSE") {
            // Keep the authoritative business result. The coordinator will
            // apply its route disposition. Only browser/Profile cleanup keeps

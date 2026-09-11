@@ -5,6 +5,19 @@ import {
 } from "../../src/app/live-batch-reporter.js";
 
 describe("live batch reporter", () => {
+  it("distinguishes CODR flags in human output and structured events", () => {
+    for (const isTTY of [true, false]) {
+      const output: string[] = [];
+      const reporter = createLiveBatchReporter({
+        environment: {}, isTTY,
+        writeOutput: line => output.push(line), writeError: () => undefined,
+      });
+      reporter.batchEvent({ type: "ATTEMPT_FINISHED", workerId: 1, outcome: "FLAG_CODR" });
+      expect(output).toHaveLength(1);
+      if (isTTY) expect(output[0]).toContain("FLAG_CODR");
+      else expect(JSON.parse(output[0]!)).toMatchObject({ outcome: "FLAG_CODR" });
+    }
+  });
   it.each([
     ["WORKER_CLEANUP_RETRY", "正在重试清理，此工作线程暂停接收新任务。"],
     ["WORKER_CLEANUP_RECOVERED", "清理已确认完成，此工作线程可以继续接收任务。"],
@@ -55,7 +68,7 @@ describe("live batch reporter", () => {
     reporter.batchEvent({
       type: "ATTEMPT_FINISHED",
       workerId: 2,
-      outcome: "SHADOW_BAN",
+      outcome: "FLAGGED",
       cleanupUncertain: true,
       cleanupFailure: "PROFILE_DELETE_FAILED",
     });
@@ -102,7 +115,7 @@ describe("live batch reporter", () => {
       type: "ATTEMPT_FINISHED",
       workerId: 1,
       applicantId: "private-applicant",
-      outcome: "SHADOW_BAN",
+      outcome: "FLAGGED",
       cleanupFailure: "SMS_PENDING_CLEANUP_FAILED",
     });
 
@@ -134,7 +147,7 @@ describe("live batch reporter", () => {
       workerId: 3,
       applicantId: "A",
       routeId: "direct",
-      outcome: "SHADOW_BAN",
+      outcome: "FLAGGED",
       cleanupUncertain: true,
       cleanupFailure: "PROFILE_DELETE_FAILED",
     });
@@ -171,7 +184,7 @@ describe("live batch reporter", () => {
     expect(reporter.format).toBe("json");
     expect(output).toEqual([
       '{"schemaVersion":1,"phase":"BATCH_RUN","event":"ATTEMPT_FINISHED","worker":3,"applicant":"559aead08264","route":"direct","outcome":"NO_SLOTS"}',
-      '{"schemaVersion":1,"phase":"BATCH_RUN","event":"ATTEMPT_FINISHED","worker":3,"applicant":"559aead08264","route":"direct","outcome":"SHADOW_BAN","cleanupUncertain":true,"cleanupFailure":"PROFILE_DELETE_FAILED"}',
+      '{"schemaVersion":1,"phase":"BATCH_RUN","event":"ATTEMPT_FINISHED","worker":3,"applicant":"559aead08264","route":"direct","outcome":"FLAGGED","cleanupUncertain":true,"cleanupFailure":"PROFILE_DELETE_FAILED"}',
       navigationLine,
       '{"schemaVersion":1,"phase":"BATCH_COMPLETE","stopped":false,"confirmedCount":1,"remainingCount":2,"totalEnabled":7,"selectedNew":3,"excludedByCaseLimit":4,"recovery":1,"remainingSelected":2,"routesExhausted":false,"routes":[]}',
     ]);

@@ -145,7 +145,7 @@ describe("DiscordRemoteStatus", () => {
     const { directory, transport } = await fixture();
     const statePath = join(directory, "state.json");
     const state = JSON.parse(await readFile(statePath, "utf8"));
-    state.pending = ["attempt:ACTION_REQUIRED:a1", "attempt:SHADOW_BAN:a1"].map(key => ({
+    state.pending = ["attempt:ACTION_REQUIRED:a1", "attempt:FLAGGED:a1"].map(key => ({
       key, applicantId: "a1", booked: false,
       payload: { embeds: [{ fields: [{ name: "是否需要操作", value: "需要操作" }] }] },
     }));

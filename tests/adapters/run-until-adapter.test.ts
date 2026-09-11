@@ -267,9 +267,9 @@ describe("adapter run-until stop points", () => {
     const result = await adapter.run({ maxTransitions: 5 });
 
     expect(result).toMatchObject({
-      outcome: RunOutcome.SHADOW_BAN,
-      finalState: PageState.SHADOW_BAN,
-      reason: "SHADOW_BAN",
+      outcome: "FLAG_CODR",
+      finalState: PageState.FLAGGED,
+      reason: "FLAG_CODR",
       shadowBanEvidence: {
         operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
         occurredAt: "27/08/2026 11:32:49",
@@ -287,9 +287,9 @@ describe("adapter run-until stop points", () => {
     const result = await adapter.run({ maxTransitions: 5 });
 
     expect(result).toMatchObject({
-      outcome: RunOutcome.SHADOW_BAN,
-      finalState: PageState.SHADOW_BAN,
-      reason: "SHADOW_BAN",
+      outcome: "FLAG_CODR",
+      finalState: PageState.FLAGGED,
+      reason: "FLAG_CODR",
     });
     expect(result).not.toHaveProperty("shadowBanEvidence");
   });
@@ -304,9 +304,9 @@ describe("adapter run-until stop points", () => {
     const result = await adapter.run({ maxTransitions: 5 });
 
     expect(result).toMatchObject({
-      outcome: RunOutcome.SHADOW_BAN,
-      finalState: PageState.SHADOW_BAN,
-      reason: "SHADOW_BAN",
+      outcome: RunOutcome.FLAGGED,
+      finalState: PageState.FLAGGED,
+      reason: "FLAGGED",
     });
     expect(result).not.toHaveProperty("shadowBanEvidence");
   });
@@ -462,9 +462,9 @@ describe("adapter run-until stop points", () => {
     const result = await adapter.run({ maxTransitions: 5 });
 
     expect(result).toMatchObject({
-      outcome: RunOutcome.SHADOW_BAN,
-      finalState: PageState.SHADOW_BAN,
-      reason: "SHADOW_BAN",
+      outcome: RunOutcome.FLAG_CODR,
+      finalState: PageState.FLAGGED,
+      reason: "FLAG_CODR",
     });
     expect(result.shadowBanEvidence).toEqual({ operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1", occurredAt: "27/08/2026 11:32:49" });
     expect(dispatch).not.toHaveBeenCalled();
@@ -506,9 +506,9 @@ describe("adapter run-until stop points", () => {
 
     expect(verification).toHaveBeenCalledOnce();
     expect(result).toMatchObject({
-      outcome: RunOutcome.SHADOW_BAN,
-      finalState: PageState.SHADOW_BAN,
-      reason: "SHADOW_BAN",
+      outcome: RunOutcome.FLAG_CODR,
+      finalState: PageState.FLAGGED,
+      reason: "FLAG_CODR",
     });
     expect(result.shadowBanEvidence).toEqual({ operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1", occurredAt: "27/08/2026 11:32:49" });
     expect(dispatch).not.toHaveBeenCalled();

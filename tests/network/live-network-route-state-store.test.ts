@@ -285,7 +285,7 @@ describe("LiveNetworkRouteStateStore", () => {
       phase: "RESERVING",
     });
     await store.bindOwner(fingerprint, owner);
-    await pool.release(lease!, "SHADOW_BAN", { cleanupUncertain: true });
+    await pool.release(lease!, "FLAGGED", { cleanupUncertain: true });
 
     expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
       routes: [expect.objectContaining({

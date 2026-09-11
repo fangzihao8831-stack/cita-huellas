@@ -57,7 +57,7 @@ describe("createActiveApplicantDocument", () => {
     expect(applicant.documentNumber).toBe("X0000000T");
   });
 
-  it("rotates only for shadow bans and keeps the latest NIE after no slots", () => {
+  it.each(["FLAGGED", "FLAG_CODR"])("rotates for %s and keeps the latest NIE after no slots", (outcome) => {
     const generateNie = vi.fn()
       .mockReturnValueOnce("Y1234567X")
       .mockReturnValueOnce("Z7654321R");
@@ -66,11 +66,11 @@ describe("createActiveApplicantDocument", () => {
       .mockReturnValueOnce("612345679"));
 
     const sequence = [active.forAttempt(applicant).documentNumber];
-    active.recordAttemptOutcome("SHADOW_BAN");
+    active.recordAttemptOutcome(outcome);
     sequence.push(active.forAttempt(applicant).documentNumber);
     active.recordAttemptOutcome("NO_SLOTS");
     sequence.push(active.forAttempt(applicant).documentNumber);
-    active.recordAttemptOutcome("SHADOW_BAN");
+    active.recordAttemptOutcome(outcome);
     sequence.push(active.forAttempt(applicant).documentNumber);
 
     expect(sequence).toEqual([

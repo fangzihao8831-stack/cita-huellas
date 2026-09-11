@@ -1,3 +1,5 @@
+import { isFlaggedOutcome } from "../domain/enums.js";
+
 export interface ActiveApplicantDocument {
   readonly current: string;
   readonly currentPhone: string;
@@ -57,7 +59,7 @@ export function createActiveApplicantDocument(
       replacementCount += 1;
     },
     recordAttemptOutcome(outcome: string) {
-      if (outcome === "SHADOW_BAN") this.rotateAfterShadowBan();
+      if (isFlaggedOutcome(outcome)) this.rotateAfterShadowBan();
     },
     forAttempt<TApplicant extends { readonly documentNumber: string; readonly phone: string }>(
       applicant: TApplicant,

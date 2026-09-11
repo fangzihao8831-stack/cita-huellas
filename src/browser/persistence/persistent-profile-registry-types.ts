@@ -24,6 +24,9 @@ export interface AdsPowerProfileClient {
   getProfileStatus(profileId: string): Promise<AdsPowerProfileStatus>;
   stopProfile(profileId: string): Promise<void>;
   deleteProfile(profileId: string): Promise<void>;
+  /** Absence is authoritative only after a successful, complete trash query. */
+  findTrashedProfile?(profileId: string): Promise<{ profileId: string; groupId: string } | null>;
+  restoreProfile?(profileId: string, groupId: string): Promise<void>;
 }
 
 /** Local metadata paths. No browser data is stored below this root. */

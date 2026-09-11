@@ -13,7 +13,7 @@ export type UnifiedBrowserSystem = typeof C.browserSystems[number];
 
 export interface UnifiedSettingsSnapshot {
   readonly schemaVersion: 2;
-  readonly runtime: Readonly<{ concurrentBrowsers: number; caseLimit: number | null; attemptIntervalSeconds: number; noSlotsRetrySeconds?: number }>;
+  readonly runtime: Readonly<{ concurrentBrowsers: number; caseLimit: number | null; noSlotsRetrySeconds?: number }>;
   readonly network: Readonly<{ mode: UnifiedNetworkMode; routeCooldownSeconds: number }>;
   readonly profiles: Readonly<{
     headless?: boolean;
@@ -166,7 +166,7 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
   const root = objectAt(value, "settings", ["schemaVersion", "runtime", "network", "profiles", "autoVerification", "discordWebhook", "debug"]);
   if (root.schemaVersion === 1) return migrateV1Document(root);
   if (root.schemaVersion !== 2) invalid("schemaVersion");
-  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds", "noSlotsRetrySeconds"], ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
+  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds", "noSlotsRetrySeconds"], ["concurrentBrowsers", "caseLimit"]);
   const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
   const profiles = objectAt(
     root.profiles,
@@ -180,7 +180,6 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
     runtime: {
       concurrentBrowsers: leaf(runtime.concurrentBrowsers, "runtime.concurrentBrowsers"),
       caseLimit: leaf(runtime.caseLimit, "runtime.caseLimit"),
-      attemptIntervalSeconds: leaf(runtime.attemptIntervalSeconds, "runtime.attemptIntervalSeconds"),
       noSlotsRetrySeconds: runtime.noSlotsRetrySeconds === undefined ? D.runtime.noSlotsRetrySeconds : leaf(runtime.noSlotsRetrySeconds, "runtime.noSlotsRetrySeconds"),
     },
     network: {
@@ -201,7 +200,7 @@ function parseDocument(value: unknown): UnifiedSettingsSnapshot {
 }
 
 function migrateV1Document(root: Record<string, unknown>): UnifiedSettingsSnapshot {
-  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
+  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"], ["concurrentBrowsers", "caseLimit"]);
   const network = objectAt(root.network, "network", ["mode", "proxyType", "routeCooldownSeconds"]);
   const profiles = objectAt(root.profiles, "profiles", ["enabled", "maxProfiles"]);
   const verification = objectAt(root.autoVerification, "autoVerification", ["username", "apiKey"]);
@@ -210,7 +209,6 @@ function migrateV1Document(root: Record<string, unknown>): UnifiedSettingsSnapsh
     runtime: {
       concurrentBrowsers: leaf(runtime.concurrentBrowsers, "runtime.concurrentBrowsers"),
       caseLimit: leaf(runtime.caseLimit, "runtime.caseLimit"),
-      attemptIntervalSeconds: leaf(runtime.attemptIntervalSeconds, "runtime.attemptIntervalSeconds"),
     },
     network: {
       mode: leaf(network.mode, "network.mode"),
@@ -241,7 +239,7 @@ function migratedMaxProfiles(value: unknown): number {
 function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
   const root = objectAt(value, "settings", ["schemaVersion", "runtime", "network", "profiles", "autoVerification", "discordWebhook", "debug"]);
   if (root.schemaVersion !== 2) invalid("schemaVersion");
-  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds", "noSlotsRetrySeconds"], ["concurrentBrowsers", "caseLimit", "attemptIntervalSeconds"]);
+  const runtime = objectAt(root.runtime, "runtime", ["concurrentBrowsers", "caseLimit", "noSlotsRetrySeconds"], ["concurrentBrowsers", "caseLimit"]);
   const network = objectAt(root.network, "network", ["mode", "routeCooldownSeconds"]);
   const profiles = objectAt(
     root.profiles,
@@ -260,7 +258,6 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
     runtime: {
       concurrentBrowsers: integerAt(runtime.concurrentBrowsers, "runtime.concurrentBrowsers", C.concurrentBrowsers.minimum, C.concurrentBrowsers.maximum),
       caseLimit: runtime.caseLimit === null ? null : integerAt(runtime.caseLimit, "runtime.caseLimit", C.caseLimit.minimum, C.caseLimit.maximum),
-      attemptIntervalSeconds: integerAt(runtime.attemptIntervalSeconds, "runtime.attemptIntervalSeconds", C.attemptIntervalSeconds.minimum, C.attemptIntervalSeconds.maximum),
       noSlotsRetrySeconds: integerAt(runtime.noSlotsRetrySeconds === undefined ? D.runtime.noSlotsRetrySeconds : runtime.noSlotsRetrySeconds, "runtime.noSlotsRetrySeconds", C.noSlotsRetrySeconds.minimum, C.noSlotsRetrySeconds.maximum),
     },
     network: {
@@ -285,7 +282,7 @@ function validateSnapshot(value: unknown): UnifiedSettingsSnapshot {
 function toDocument(s: UnifiedSettingsSnapshot): unknown {
   const annotated = (value: unknown, annotation: string) => ({ value, annotation });
   return { schemaVersion: 2,
-    runtime: { concurrentBrowsers: annotated(s.runtime.concurrentBrowsers, A.runtime.concurrentBrowsers), caseLimit: annotated(s.runtime.caseLimit, A.runtime.caseLimit), attemptIntervalSeconds: annotated(s.runtime.attemptIntervalSeconds, A.runtime.attemptIntervalSeconds), noSlotsRetrySeconds: annotated(s.runtime.noSlotsRetrySeconds ?? D.runtime.noSlotsRetrySeconds, A.runtime.noSlotsRetrySeconds) },
+    runtime: { concurrentBrowsers: annotated(s.runtime.concurrentBrowsers, A.runtime.concurrentBrowsers), caseLimit: annotated(s.runtime.caseLimit, A.runtime.caseLimit), noSlotsRetrySeconds: annotated(s.runtime.noSlotsRetrySeconds ?? D.runtime.noSlotsRetrySeconds, A.runtime.noSlotsRetrySeconds) },
     network: { mode: annotated(s.network.mode, A.network.mode), routeCooldownSeconds: annotated(s.network.routeCooldownSeconds, A.network.routeCooldownSeconds) },
     profiles: {
       maxProfiles: annotated(s.profiles.maxProfiles, A.profiles.maxProfiles),

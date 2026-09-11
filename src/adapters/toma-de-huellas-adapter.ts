@@ -1013,11 +1013,11 @@ export class TomaDeHuellasAdapter {
     return shadowBanDetection === null
       ? null
       : {
-          outcome: RunOutcome.SHADOW_BAN,
-          finalState: PageState.SHADOW_BAN,
+          outcome: shadowBanDetection.hasOperationCode ? RunOutcome.FLAG_CODR : RunOutcome.FLAGGED,
+          finalState: PageState.FLAGGED,
           transitions,
           lastMarker,
-          reason: "SHADOW_BAN",
+          reason: shadowBanDetection.hasOperationCode ? "FLAG_CODR" : "FLAGGED",
           ...(shadowBanDetection.evidence === undefined
             ? {}
             : { shadowBanEvidence: shadowBanDetection.evidence }),
@@ -1037,11 +1037,11 @@ export class TomaDeHuellasAdapter {
     );
     if (shadowBanDetection !== null) {
       return {
-        outcome: RunOutcome.SHADOW_BAN,
-        finalState: PageState.SHADOW_BAN,
+        outcome: shadowBanDetection.hasOperationCode ? RunOutcome.FLAG_CODR : RunOutcome.FLAGGED,
+        finalState: PageState.FLAGGED,
         transitions,
         lastMarker,
-        reason: "SHADOW_BAN",
+        reason: shadowBanDetection.hasOperationCode ? "FLAG_CODR" : "FLAGGED",
         ...(shadowBanDetection.evidence === undefined
           ? {}
           : { shadowBanEvidence: shadowBanDetection.evidence }),

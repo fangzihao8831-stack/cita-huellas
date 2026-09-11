@@ -10,9 +10,15 @@ import type {
 
 export interface ProfileRecoveryOptions {
   readonly proxy: AdsPowerProxyInput;
+  readonly now?: () => number;
 }
 
+// A timed-out HTTP request may still finish remotely. Allow it to settle
+// before treating absence from a fresh, complete catalog as a failed create.
+const PENDING_CREATE_SETTLE_MS = 5 * 60_000;
+
 export interface ProfileRecoveryContext {
+  readonly supportsTrash?: boolean;
   readonly registry: RegistryData;
   readonly remoteProfiles: readonly AdsPowerProfile[];
   readonly secret: Uint8Array;
@@ -39,6 +45,16 @@ export async function reconcileRegistry(
   const remoteIds = new Set(context.remoteProfiles.map((profile) => profile.profileId));
   for (const record of [...context.registry.profiles]) {
     if (record.adsPowerProfileId !== null && !remoteIds.has(record.adsPowerProfileId)) {
+      if (context.supportsTrash) {
+        // Keep the binding even if this profile is not today's selected proxy.
+        // Query its trash entry on acquisition, never infer permanent deletion.
+        if (record.pendingOperation?.kind !== "restore") {
+          changed ||= record.state !== "trashed" || record.pendingOperation !== undefined;
+          record.state = "trashed";
+          delete record.pendingOperation;
+        }
+        continue;
+      }
       // A complete catalog is authoritative. A create still in flight has no
       // remote ID yet, so any record with an ID that is absent is stale.
       context.removeRecord(record);
@@ -47,6 +63,12 @@ export async function reconcileRegistry(
     }
     const result = await reconcilePendingRecord(context, record);
     changed ||= result;
+    if (record.state === "trashed" && record.pendingOperation === undefined) {
+      // The user may have restored it manually.
+      const status = await context.readActiveState(record.adsPowerProfileId!);
+      record.state = status === "inactive" ? "ready" : status;
+      changed = true;
+    }
     if (record.pendingOperation === undefined &&
       (record.state === "unknown" || record.state === "active") &&
       record.adsPowerProfileId !== null) {
@@ -88,8 +110,18 @@ async function reconcilePendingRecord(
         record.proxyFingerprint ?? context.proxyFingerprint(context.options.proxy, context.secret);
       return true;
     }
-    // Zero or multiple marker matches cannot prove ownership. Keep the
-    // placeholder/ambiguous ID so a later explicit recovery can decide.
+    if (matches.length === 0 && marker !== undefined &&
+      record.adsPowerProfileId === null &&
+      (context.options.now ?? Date.now)() - operation.startedAt >= PENDING_CREATE_SETTLE_MS) {
+      // The caller holds the registry's OS lease throughout create and this
+      // recovery, so no other local owner can still be issuing this create.
+      // Remove only the absent placeholder, never a remote browser. The next
+      // acquisition can then create normally instead of failing forever.
+      context.removeRecord(record);
+      return true;
+    }
+    // Recent requests and duplicate/missing markers remain uncertain. Never
+    // replace an environment while its creation may still be in flight.
     record.state = "unknown";
     return true;
   }
@@ -128,7 +160,7 @@ async function reconcilePendingRecord(
     return true;
   }
   const status = await context.readActiveState(remote.profileId);
-  if (operation.kind === "stop") {
+  if (operation.kind === "stop" || operation.kind === "restore") {
     if (status === "inactive") {
       record.state = "ready";
       delete record.pendingOperation;

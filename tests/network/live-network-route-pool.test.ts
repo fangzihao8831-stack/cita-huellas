@@ -215,7 +215,7 @@ describe("LiveNetworkRoutePool", () => {
     const lease = pool.acquire()!;
     changes.length = 0;
 
-    pool.release(lease, "SHADOW_BAN", { cleanupUncertain: true } as never);
+    pool.release(lease, "FLAGGED", { cleanupUncertain: true } as never);
 
     expect(changes).toHaveLength(1);
     expect(changes[0]).toEqual([

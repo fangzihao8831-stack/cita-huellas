@@ -26,7 +26,7 @@ export function isAdsPowerRateLimitSignal(
 }
 
 export function isAdsPowerTooManyRequests(message: string | undefined): boolean {
-  return message !== undefined && /too\s+many\s+requests|rate\s*limit/i.test(message);
+  return message !== undefined && /too\s+many\s+requests?\b|rate\s*limit/i.test(message);
 }
 
 export function parseAdsPowerEnvelope(

@@ -173,6 +173,10 @@ async function copyRuntimeAssets() {
   await mkdir(runtimeFixtures, { recursive: true });
   await mkdir(releaseScripts, { recursive: true });
   await copyFile(
+    resolve(workspace, "scripts", "start-adspower-reuse.ps1"),
+    join(runtimeScripts, "start-adspower-reuse.ps1"),
+  );
+  await copyFile(
     resolve(workspace, "scripts", "setup-captcha-runtime.mjs"),
     join(releaseScripts, "setup-captcha-runtime.mjs"),
   );

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AdsPowerTrashClient } from "./adspower-trash.js";
 
 import {
   discoverAdsPowerEndpoint,
@@ -132,6 +133,15 @@ export function getDefaultAdsPowerApiClient(): AdsPowerApiClient {
  * production spacing without adding a second concurrency mechanism.
  */
 export class AdsPowerApiClient {
+  readonly #trash = new AdsPowerTrashClient();
+
+  async findTrashedProfile(profileId: string): Promise<{ profileId: string; groupId: string } | null> {
+    return this.#enqueue("list", () => this.#trash.findTrashedProfile(profileId));
+  }
+
+  async restoreProfile(profileId: string, groupId: string): Promise<void> {
+    return this.#enqueue("update", () => this.#trash.restoreProfile(profileId, groupId));
+  }
   readonly #endpoint: string | undefined;
   readonly #endpointFile: string | undefined;
   readonly #env: NodeJS.ProcessEnv | undefined;

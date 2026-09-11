@@ -19,6 +19,8 @@ export type RegistryLifecycleState =
   | "active"
   | "stopping"
   | "deleting"
+  | "trashed"
+  | "restoring"
   | "unknown";
 
 export type RegistryProfileAction = "CREATED" | "REUSED";
@@ -28,6 +30,7 @@ export type RegistryOperationKind =
   | "update"
   | "start"
   | "stop"
+  | "restore"
   | "delete";
 
 export interface PendingProfileOperation {
@@ -314,12 +317,12 @@ function isRemoteId(value: unknown): value is string | null {
 function isLifecycleState(value: unknown): value is RegistryLifecycleState {
   return value === "creating" || value === "updating" || value === "ready" ||
     value === "starting" || value === "active" || value === "stopping" ||
-    value === "deleting" || value === "unknown";
+    value === "deleting" || value === "trashed" || value === "restoring" || value === "unknown";
 }
 
 function isOperationKind(value: unknown): value is RegistryOperationKind {
   return value === "create" || value === "update" || value === "start" ||
-    value === "stop" || value === "delete";
+    value === "stop" || value === "delete" || value === "restore";
 }
 
 function isNonNegativeSafeInteger(value: unknown): value is number {

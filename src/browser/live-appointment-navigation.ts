@@ -82,7 +82,8 @@ export type LiveNavigationErrorCode =
   | "BLOCKED"
   | "UNHEALTHY_PAGE"
   | "PROCEDURE_UNAVAILABLE"
-  | "SHADOW_BAN"
+  | "FLAGGED"
+  | "FLAG_CODR"
   | "NO_SLOTS";
 
 export interface ShadowBanEvidence {
@@ -93,6 +94,7 @@ export interface ShadowBanEvidence {
 }
 
 export interface ShadowBanDetection {
+  readonly hasOperationCode?: true;
   readonly evidence?: ShadowBanEvidence;
 }
 
@@ -211,7 +213,7 @@ const ICP_RESULT_PATH_PATTERN =
   /^\/(?:icpplus|icpplustieb|icpco)\/(?:accitar|acofertarcita|acverformulario)\/?$/i;
 const ICP_DOCUMENT_PATH_PATTERN =
   /^\/(?:icpplus|icpplustieb|icpco)\/(?:index(?:\.html)?|citar|accitar|acofertarcita|acverformulario|acvalidarentrada|acentrada|acinfo|acgrabar(?:cita)?|acconfirmar(?:cita)?|acfinalizar|acguardar|acsolicitar)\/?$/i;
-const SHADOW_BAN_EVIDENCE_PROOFS = new WeakSet<object>();
+const FLAGGED_EVIDENCE_PROOFS = new WeakSet<object>();
 const EXPLICIT_PROXY_REJECTION_PROOFS = new WeakSet<object>();
 
 interface ShadowBanDomExtraction {
@@ -250,7 +252,7 @@ function mintShadowBanEvidence(
     occurredAt: extraction.occurredAt,
     provenance: "OFFICIAL_STRUCTURED_DOM",
   });
-  SHADOW_BAN_EVIDENCE_PROOFS.add(evidence);
+  FLAGGED_EVIDENCE_PROOFS.add(evidence);
   return evidence;
 }
 
@@ -382,7 +384,7 @@ export function extractShadowBanDetection(
   return (async () => {
     if (!trustedShadowBanResultUrl(pageOrUrl.url())) return null;
     const evidence = await extractShadowBanEvidence(pageOrUrl);
-    if (evidence !== null) return { evidence };
+    if (evidence !== null) return { evidence, hasOperationCode: true };
     // Restore the committed detector's visible-text rules. Inline Cod. Oper.
     // text on the real result page is not necessarily a semantic label/value
     // pair. Classification does not itself authorize profile deletion.
@@ -408,9 +410,9 @@ function legacyShadowBanDetection(pageUrl: string, bodyText: string): ShadowBanD
     /Cod\.\s*Oper\.:\s*([A-F0-9]{32}mol[1-9]\d*)(?![A-Za-z0-9])\s+(\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}:\d{2})(?!\d)/i,
   );
   if (match !== null && validSpanishTimestamp(match[2]!)) {
-    return { evidence: { operationCode: match[1]!, occurredAt: match[2]! } };
+    return { evidence: { operationCode: match[1]!, occurredAt: match[2]! }, hasOperationCode: true };
   }
-  if (/\bcod oper\b/.test(normalizeText(bodyText))) return {};
+  if (/\bcod oper\b/.test(normalizeText(bodyText))) return { hasOperationCode: true };
   return bodyText.split(/[.!?;\r\n]+/).some((segment) =>
     normalizeText(segment) === "en breve la oficina pondra a su disposicion nuevas citas",
   ) ? {} : null;
@@ -425,7 +427,7 @@ export function isValidShadowBanEvidence(
   value: unknown,
 ): value is ShadowBanEvidence {
   if (value === null || typeof value !== "object" ||
-      !SHADOW_BAN_EVIDENCE_PROOFS.has(value)) return false;
+      !FLAGGED_EVIDENCE_PROOFS.has(value)) return false;
   const candidate = value as Record<string, unknown>;
   return candidate.provenance === "OFFICIAL_STRUCTURED_DOM" &&
     typeof candidate.operationCode === "string" &&
@@ -1765,7 +1767,10 @@ export class LiveAppointmentNavigator {
       const shadowBanDetection = await readShadowBanDetection(page);
       if (shadowBanDetection !== null) {
         await this.#observePageChange(page, observation, "AFTER", budget);
-        throw new LiveNavigationError("SHADOW_BAN", shadowBanDetection.evidence);
+        throw new LiveNavigationError(
+          shadowBanDetection.hasOperationCode ? "FLAG_CODR" : "FLAGGED",
+          shadowBanDetection.evidence,
+        );
       }
       if (observation.state === PageState.NO_SLOTS) {
         if (

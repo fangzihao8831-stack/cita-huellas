@@ -17,14 +17,15 @@ describe("统一设置菜单", () => {
     expect(rendered).toContain("=== 运行 ===");
     expect(rendered).toContain("当前：3；默认：1");
     expect(rendered).not.toContain("private-secret");
+    expect(rendered).not.toContain("浏览器启动间隔");
   });
 
   it.each([
     ["2", "null", "runtime.caseLimit"],
     ["1", "4", "runtime.concurrentBrowsers"],
-    ["4", "proxy-only", "network.mode"],
-    ["6", "15", "profiles.maxProfiles"],
-    ["7", "windows,macos", "profiles.browserSystems"],
+    ["3", "proxy-only", "network.mode"],
+    ["5", "15", "profiles.maxProfiles"],
+    ["6", "windows,macos", "profiles.browserSystems"],
   ])("校验并提交字段 %s 的值 %s", async (field, value, path) => {
     const answers = ["3", field, value, "0", "0"];
     const execute = vi.fn(async () => undefined);
@@ -42,7 +43,7 @@ describe("统一设置菜单", () => {
   });
 
   it("AutoVerification 用户名和 API Key 一次原子提交，避免半套凭据", async () => {
-    const answers = ["3", "9", "user", "api-secret", "0", "0"];
+    const answers = ["3", "8", "user", "api-secret", "0", "0"];
     const execute = vi.fn(async () => undefined);
     await runChineseCli({ ask: async () => answers.shift() ?? "0", write: () => undefined, execute, loadConfigurationSummary: async () => ({ settings: {} }) });
     expect(execute).toHaveBeenCalledWith("network:setup", [

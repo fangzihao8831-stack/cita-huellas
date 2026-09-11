@@ -22,7 +22,8 @@ export interface BatchApplicant {
 export type BatchAttemptOutcome =
   | "CONFIRMED"
   | "NO_SLOTS"
-  | "SHADOW_BAN"
+  | "FLAGGED"
+  | "FLAG_CODR"
   | "PROXY_NO_RESPONSE"
   | "PAGE_REJECTED"
   | "RATE_LIMITED"
@@ -202,8 +203,6 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
   readonly #checkpoint: (snapshot: LiveBatchCheckpoint) => Promise<void>;
   #eventWarningReported = false;
   #sequence = 0;
-  #nextAttemptStartAt = 0;
-  #attemptStartTail: Promise<void> = Promise.resolve();
 
   public constructor(options: LiveBatchCoordinatorOptions<TApplicant>) {
     this.#threads = positiveInteger(options.threads, "threads");
@@ -356,22 +355,7 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
         continue;
       }
 
-      // A worker that still owns a healthy route is also holding its resident
-      // browser slot. Rotating a due applicant through that slot must not pay
-      // the global new-browser start delay again; that gate only serializes
-      // starts that need a fresh route/browser slot.
-      let attemptTurnAcquired: boolean;
-      try {
-        attemptTurnAcquired = heldRouteLease !== null
-          ? !signal.aborted
-          : await this.#acquireAttemptTurn(signal);
-      } catch (error) {
-        if (heldRouteLease === null) {
-          await this.#releaseFreshRouteAfterStartFailure(workerId, routeLease, error);
-        }
-        throw error;
-      }
-      if (!attemptTurnAcquired) {
+      if (signal.aborted) {
         if (heldRouteLease === null) {
           await this.#releaseRouteAfterSlotClose(workerId, routeLease, signal);
         }
@@ -701,7 +685,7 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
   }
 
   /**
-   * A fresh lease has no resident browser yet. If start-gate or the initial
+   * A fresh lease has no resident browser yet. If the initial
    * ATTEMPT_STARTED notification fails, always retire its reservation before
    * propagating the original error. Cleanup is secondary to that primary
    * failure, but a failed cleanup is still attached for diagnosis.
@@ -779,35 +763,6 @@ export class LiveBatchCoordinator<TApplicant extends BatchApplicant> {
     const next = this.#routePool.nextCooldownExpiry();
     if (next === null) return this.#idlePollMs;
     return Math.max(1, Math.min(this.#idlePollMs, next - this.#now()));
-  }
-
-  async #acquireAttemptTurn(signal: AbortSignal): Promise<boolean> {
-    if (this.#cycleDelayMs === 0) return !signal.aborted;
-    let releaseTurn!: () => void;
-    const turn = new Promise<void>((resolve) => {
-      releaseTurn = resolve;
-    });
-    const previous = this.#attemptStartTail;
-    this.#attemptStartTail = previous.then(() => turn);
-    await previous;
-    try {
-      while (!signal.aborted) {
-        const wait = this.#nextAttemptStartAt - this.#now();
-        if (wait <= 0) {
-          this.#nextAttemptStartAt = this.#now() + this.#cycleDelayMs;
-          // The serialized gate protects only reservation of a start timestamp.
-          // Release it before runAttempt so already-started browsers may overlap.
-          releaseTurn();
-          return true;
-        }
-        await this.#sleep(Math.max(1, Math.min(this.#idlePollMs, wait)));
-      }
-    } catch (error) {
-      releaseTurn();
-      throw error;
-    }
-    releaseTurn();
-    return false;
   }
 
   async #waitForWorkerCooldown(milliseconds: number, signal: AbortSignal): Promise<void> {
@@ -900,7 +855,7 @@ function routeDisposition(outcome: BatchAttemptOutcome): LiveNetworkRouteDisposi
     outcome === "ACTION_REQUIRED" ||
     outcome === "EXISTING_APPOINTMENT"
   ) return "SUCCESS";
-  if (outcome === "SHADOW_BAN") return "SHADOW_BAN";
+  if (outcome === "FLAGGED" || outcome === "FLAG_CODR") return "FLAGGED";
   if (outcome === "STOPPED_AT_CHECKPOINT") return "NO_COOLDOWN";
   if (outcome === "PROFILE_IN_USE") return "PROFILE_IN_USE";
   return outcome;

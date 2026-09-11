@@ -392,7 +392,7 @@ describe("LiveBatchCoordinator", () => {
     });
   });
 
-  it("waits the global switch delay before another applicant starts on the next route", async () => {
+  it("starts another applicant immediately on the next route", async () => {
     const controller = new AbortController();
     let now = 0;
     const attemptTimes: number[] = [];
@@ -427,59 +427,7 @@ describe("LiveBatchCoordinator", () => {
       disableApplicant: async () => undefined,
     }).run([{ id: "A" }, { id: "B" }], controller.signal);
 
-    expect(attemptTimes).toEqual([0, 15_000]);
-  });
-
-  it("releases a fresh reservation when the start gate clock fails", async () => {
-    const primary = new Error("START_GATE_CLOCK_FAILED");
-    const cleanup = new Error("FRESH_RESERVATION_CLEANUP_FAILED");
-    let clockCalls = 0;
-    const routePool = pool(1);
-    const beforeRouteRelease = vi.fn(async () => { throw cleanup; });
-
-    await expect(new LiveBatchCoordinator({
-      threads: 1,
-      cycleDelayMs: 15_000,
-      routePool,
-      clock: () => {
-        clockCalls += 1;
-        if (clockCalls === 1) return new Date(0);
-        throw primary;
-      },
-      beforeRouteRelease,
-      runAttempt: vi.fn(async () => ({ outcome: "NO_SLOTS" as const })),
-      disableApplicant: async () => undefined,
-    }).run([{ id: "A" }])).rejects.toBe(primary);
-
-    expect(beforeRouteRelease).toHaveBeenCalledOnce();
-    expect(routePool.snapshot()[0]).toMatchObject({
-      state: "AVAILABLE",
-      cooldownUntil: null,
-    });
-    expect((primary as Error & { readonly cleanupCause?: unknown }).cleanupCause)
-      .toBe(cleanup);
-  });
-
-  it("releases a fresh reservation when the start gate sleep fails", async () => {
-    const primary = new Error("START_GATE_SLEEP_FAILED");
-    const routePool = pool(2);
-    const beforeRouteRelease = vi.fn(async () => undefined);
-    const sleep = vi.fn(async () => { throw primary; });
-    const controller = new AbortController();
-
-    await expect(new LiveBatchCoordinator({
-      threads: 2,
-      cycleDelayMs: 15_000,
-      routePool,
-      sleep,
-      beforeRouteRelease,
-      runAttempt: async () => ({ outcome: "STOPPED_AT_CHECKPOINT" as const }),
-      disableApplicant: async () => undefined,
-    }).run([{ id: "A" }, { id: "B" }], controller.signal)).rejects.toBe(primary);
-
-    expect(sleep).toHaveBeenCalled();
-    expect(beforeRouteRelease).toHaveBeenCalled();
-    expect(routePool.snapshot().every(({ state }) => state === "AVAILABLE")).toBe(true);
+    expect(attemptTimes).toEqual([0, 0]);
   });
 
   it("continues the attempt and releases its reservation when event logging throws", async () => {
@@ -774,7 +722,7 @@ describe("LiveBatchCoordinator", () => {
     const routePool = pool(1);
     const events: Array<{ readonly cleanupUncertain?: boolean; readonly cleanupFailure?: string }> = [];
     const failure = new BatchAttemptCleanupFailure(
-      { outcome: "SHADOW_BAN", cleanupFailure: "SMS_PENDING_CLEANUP_FAILED" },
+      { outcome: "FLAGGED", cleanupFailure: "SMS_PENDING_CLEANUP_FAILED" },
       new Error("SMS_PENDING_CLEANUP_FAILED"),
     );
     Object.defineProperty(failure, "routeCleanupUncertain", {
@@ -833,7 +781,7 @@ describe("LiveBatchCoordinator", () => {
     expect(routePool.snapshot()[0]?.state).toBe("IN_USE");
   });
 
-  it("staggers browser starts without waiting for active attempts to finish", async () => {
+  it("starts all workers together without a startup gate", async () => {
     vi.useFakeTimers();
     const controller = new AbortController();
     const attemptTimes: number[] = [];
@@ -872,9 +820,9 @@ describe("LiveBatchCoordinator", () => {
     }).run([{ id: "A" }, { id: "B" }, { id: "C" }, { id: "D" }], controller.signal);
 
     try {
-      await vi.advanceTimersByTimeAsync(45_000);
+      await vi.advanceTimersByTimeAsync(0);
       expect(attemptTimes.map((value) => value - attemptTimes[0]!)).toEqual([
-        0, 15_000, 30_000, 45_000,
+        0, 0, 0, 0,
       ]);
       expect(active.size).toBe(4);
       controller.abort();
@@ -1382,7 +1330,7 @@ describe("LiveBatchCoordinator", () => {
     });
   });
 
-  it("puts a shadow-banned route into ordinary cooldown instead of treating it as success", async () => {
+  it.each(["FLAGGED", "FLAG_CODR"] as const)("puts %s into ordinary cooldown instead of treating it as success", async (outcome) => {
     const now = Date.parse("2026-09-04T10:00:00.000Z");
     const controller = new AbortController();
     const routePool = new LiveNetworkRoutePool(
@@ -1400,7 +1348,7 @@ describe("LiveBatchCoordinator", () => {
       routePool,
       runAttempt: async () => {
         controller.abort();
-        return { outcome: "SHADOW_BAN" as const };
+        return { outcome };
       },
       disableApplicant: async () => undefined,
     }).run([{ id: "A" }], controller.signal);
@@ -1418,7 +1366,7 @@ describe("LiveBatchCoordinator", () => {
       attempts += 1;
       return attempts === 1
         ? {
-          outcome: "SHADOW_BAN" as const,
+          outcome: "FLAGGED" as const,
           shadowBanEvidence: {
             operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
             occurredAt: "26/08/2026 22:19:17",
@@ -1452,7 +1400,7 @@ describe("LiveBatchCoordinator", () => {
         attempts += 1;
         if (attempts === 2) controller.abort();
         return {
-          outcome: "SHADOW_BAN" as const,
+          outcome: "FLAGGED" as const,
           haltApplicant: true,
           shadowBanRotationFailed: true,
           shadowBanEvidence: {
@@ -1469,7 +1417,7 @@ describe("LiveBatchCoordinator", () => {
     expect(result.remainingApplicantIds).toEqual(["A"]);
     expect(events).toContainEqual(expect.objectContaining({
       type: "ATTEMPT_FINISHED",
-      outcome: "SHADOW_BAN",
+      outcome: "FLAGGED",
       shadowBanEvidence: {
         operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
         occurredAt: "26/08/2026 22:19:17",

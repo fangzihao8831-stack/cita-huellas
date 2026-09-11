@@ -383,7 +383,7 @@ describe("runTimelineEnabled", () => {
     }
   });
 
-  it("discards the resident AdsPower profile when navigation reports a shadow ban", async () => {
+  it.each(["FLAGGED", "FLAG_CODR"] as const)("discards the resident AdsPower profile when navigation reports %s", async (outcome) => {
     const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-shadow-ban-"));
     try {
       const discardForRejection = vi.fn(async () => undefined);
@@ -391,7 +391,7 @@ describe("runTimelineEnabled", () => {
       const openRuntime = vi.fn(async () => ({
         session: {
           page: vi.fn(async () => {
-            throw new LiveNavigationError("SHADOW_BAN", {
+            throw new LiveNavigationError(outcome, {
               operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
               occurredAt: "27/08/2026 11:32:49",
               provenance: "OFFICIAL_STRUCTURED_DOM",
@@ -414,7 +414,7 @@ describe("runTimelineEnabled", () => {
           residentBrowser: true,
           openLiveBrowserRuntime: openRuntime as never,
         },
-      )).resolves.toMatchObject({ outcome: "SHADOW_BAN" });
+      )).resolves.toMatchObject({ outcome });
 
       expect(discardForRejection).toHaveBeenCalledOnce();
       expect(close).toHaveBeenCalledOnce();
@@ -433,7 +433,7 @@ describe("runTimelineEnabled", () => {
           page: vi.fn(async () => {
             // The trusted page only exposed “Información Cod. Oper.”; no
             // operation code/time pair was extracted.
-            throw new LiveNavigationError("SHADOW_BAN");
+            throw new LiveNavigationError("FLAG_CODR");
           }),
         },
         runtime: { close, discardForRejection, rejectionCleanupComplete: true },
@@ -448,7 +448,7 @@ describe("runTimelineEnabled", () => {
           residentBrowser: true,
           openLiveBrowserRuntime: openRuntime as never,
         },
-      )).resolves.toEqual({ outcome: "SHADOW_BAN" });
+      )).resolves.toEqual({ outcome: "FLAG_CODR" });
 
       expect(discardForRejection).toHaveBeenCalledOnce();
       expect(close).toHaveBeenCalledOnce();
@@ -468,7 +468,7 @@ describe("runTimelineEnabled", () => {
       const openRuntime = vi.fn(async () => ({
         session: {
           page: vi.fn(async () => {
-            throw new LiveNavigationError("SHADOW_BAN", {
+            throw new LiveNavigationError("FLAGGED", {
               operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
               occurredAt: "27/08/2026 11:32:49",
               provenance: "OFFICIAL_STRUCTURED_DOM",
@@ -492,7 +492,7 @@ describe("runTimelineEnabled", () => {
           openLiveBrowserRuntime: openRuntime as never,
         },
       )).resolves.toEqual({
-        outcome: "SHADOW_BAN",
+        outcome: "FLAGGED",
         cleanupFailure: "PROFILE_DISCARD_TRANSIENT",
         shadowBanEvidence: {
           operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
@@ -508,7 +508,7 @@ describe("runTimelineEnabled", () => {
     }
   });
 
-  it("preserves the shadow-ban result when profile deletion remains uncertain", async () => {
+  it.each(["FLAGGED", "FLAG_CODR"] as const)("preserves %s when profile deletion remains uncertain", async (outcome) => {
     const workspaceRoot = await mkdtemp(join(tmpdir(), "attempt-resident-shadow-ban-uncertain-"));
     try {
       const discardFailure = new Error("PROFILE_DISCARD_UNCERTAIN");
@@ -518,7 +518,7 @@ describe("runTimelineEnabled", () => {
       const openRuntime = vi.fn(async () => ({
         session: {
           page: vi.fn(async () => {
-            throw new LiveNavigationError("SHADOW_BAN", {
+            throw new LiveNavigationError(outcome, {
               operationCode: "CD3BE8ED3E06585203A73CEC68A50819mol1",
               occurredAt: "27/08/2026 11:32:49",
               provenance: "OFFICIAL_STRUCTURED_DOM",
@@ -538,7 +538,7 @@ describe("runTimelineEnabled", () => {
           openLiveBrowserRuntime: openRuntime as never,
         },
       )).rejects.toMatchObject({
-        result: { outcome: RunOutcome.SHADOW_BAN },
+        result: { outcome },
         routeCleanupUncertain: true,
       });
 

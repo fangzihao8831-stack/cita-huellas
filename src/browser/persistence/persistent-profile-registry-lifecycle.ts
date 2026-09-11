@@ -240,8 +240,16 @@ export function createPublicLease(
       await context.client.stopProfile(remoteId);
     } catch (error) {
       if (!context.isRetryableMutationError(error)) {
-        lifecycle = "active";
-        await context.updatePersistedState(logicalId, "active", undefined);
+        // AdsPower rejects stop when CDP shutdown has already closed the
+        // browser. Confirm remote inactivity instead of retrying that error
+        // forever or assuming the profile is still active.
+        const observed = await context.readActiveState(remoteId);
+        lifecycle = observed === "inactive" ? "ready" : observed;
+        await context.updatePersistedState(logicalId, lifecycle, undefined);
+        if (observed === "inactive") {
+          startResult = undefined;
+          return;
+        }
         throw error;
       }
     }
@@ -441,8 +449,15 @@ export function createPublicLease(
             await context.client.stopProfile(remoteId);
           } catch (error) {
             if (!context.isRetryableMutationError(error)) {
-              lifecycle = "active";
-              await context.updatePersistedState(logicalId, "active", undefined);
+              // A rejected stop can mean the browser is already closed.
+              // Only an authoritative inactive status completes this step.
+              const observed = await context.readActiveState(remoteId);
+              lifecycle = observed === "inactive" ? "ready" : observed;
+              await context.updatePersistedState(logicalId, lifecycle, undefined);
+              if (observed === "inactive") {
+                startResult = undefined;
+                return;
+              }
               throw error;
             }
             // The status query below is authoritative for an ambiguous stop.

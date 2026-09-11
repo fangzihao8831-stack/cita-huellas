@@ -4,6 +4,7 @@ import { stdin, stdout } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { superviseChildShutdown } from "../src/cli/child-shutdown.js";
+import { prepareAdsPowerReuseStartup } from "../src/cli/adspower-reuse-startup.js";
 
 import {
   runChineseCli,
@@ -60,6 +61,15 @@ async function runExistingCommand(
   environment?: Readonly<Record<string, string>>,
 ): Promise<void> {
   shutdown.signal.throwIfAborted();
+  try {
+    await prepareAdsPowerReuseStartup({
+      command, platform: process.platform, scriptDirectory: dirname(currentScriptPath),
+      signal: shutdown.signal,
+    });
+  } catch (error) {
+    if (!shutdown.signal.aborted && error instanceof Error) console.error(error.message);
+    throw error;
+  }
   const invocation = resolveExistingCommandInvocation(
     command,
     commandArguments,

@@ -648,7 +648,7 @@ export async function advanceAfterVerification(
   const nextVisible = await visibleEnabled(next);
   const huecoSelection = nextVisible
     ? null
-    : await inspectEarliestHuecoSlot(page, options);
+    : await inspectEarliestHuecoSlot(page, options, false);
   const trigger = nextVisible ? next : huecoSelection?.locator ?? null;
   if (trigger === null) {
     throw new VerificationWorkflowError("VERIFICATION_ADVANCE_FAILED");
@@ -748,6 +748,7 @@ export async function inspectEarliestHuecoSlot(
     VerificationAdvanceOptions,
     "acceptableDates" | "acceptableTimeRanges" | "appointmentWindow"
   > = {},
+  rankByPreference = true,
 ): Promise<InspectedHuecoSlot | null> {
   const candidates = page.locator(HUECO_SLOT_SELECTOR);
   const observed: Array<{
@@ -763,7 +764,10 @@ export async function inspectEarliestHuecoSlot(
     if (description.date === null || description.time === null) {
       throw new VerificationWorkflowError("APPOINTMENT_SLOT_UNPARSEABLE");
     }
-    if (!legacyHuecoMatches(options, description.date, description.time)) continue;
+    if (
+      rankByPreference &&
+      !legacyHuecoMatches(options, description.date, description.time)
+    ) continue;
     observed.push({
       locator: candidate,
       date: description.date,
@@ -771,7 +775,10 @@ export async function inspectEarliestHuecoSlot(
       ...(description.slotId === null ? {} : { slotId: description.slotId }),
     });
   }
-  const ranked = rankAppointmentCandidates(observed, options.appointmentWindow);
+  const ranked = rankAppointmentCandidates(
+    observed,
+    rankByPreference ? options.appointmentWindow : undefined,
+  );
   const selected = ranked[0];
   if (selected === undefined) return null;
   const preferenceTier = appointmentPreferenceTier(
@@ -830,7 +837,7 @@ interface HuecoScanCandidate {
 async function prepareAppointmentCalendar(
   page: Page,
   options: VerificationOptions,
-  timeoutMs: number,
+  _timeoutMs: number,
 ): Promise<InspectedHuecoSlot | null> {
   // Asturias also renders a datepicker beside its radios and time select.
   // Only the HUECO/map surface supports the Barcelona table-date scan;
@@ -840,111 +847,10 @@ async function prepareAppointmentCalendar(
     '#VistaMapa_Datatable',
   ].join(",")).count() > 0;
   if (!hasBarcelonaSurface) return null;
-  // A Barcelona table can be rendered without a datepicker at all. There is
-  // no date to scan in that shape, so preserve its displayed candidate as the
-  // allowed outside-date fallback.
-  if (await page.locator('.ui-datepicker-calendar').count() === 0) {
-    return null;
-  }
-
-  const appointmentWindow = options.appointmentWindow ?? null;
-  if (appointmentWindow !== null) {
-    // A slot on an ideal date always outranks an outside-date slot. Keep the
-    // latter visible as a fallback, but inspect every configured ideal date
-    // that the calendar exposes before accepting that fallback.
-    const scannedCandidates: HuecoScanCandidate[] = [];
-    const examinedDates = new Set<string>();
-    const scanDisplayedSurface = async (): Promise<void> => {
-      const selected = await inspectEarliestHuecoSlot(page, options);
-      if (selected !== null) {
-        scannedCandidates.push({
-          date: selected.date,
-          time: selected.time,
-          ...(selected.slotId === undefined
-            ? {}
-            : { slotId: selected.slotId }),
-        });
-      }
-      for (const displayedDate of await displayedHuecoDates(page)) {
-        examinedDates.add(displayedDate);
-      }
-    };
-    await scanDisplayedSurface();
-    const deadlineAt = Date.now() + timeoutMs;
-    for (const date of appointmentWindowDates(appointmentWindow)) {
-      if (examinedDates.has(date)) continue;
-      const prepared = await prepareCalendarDate(
-        page,
-        date,
-        options.actionSequence,
-        deadlineAt,
-      );
-      if (prepared.kind === "INCOMPLETE") {
-        throw new VerificationWorkflowError("VERIFICATION_CALENDAR_DATE_INCOMPLETE");
-      }
-      if (prepared.kind === "UNAVAILABLE") continue;
-      await scanDisplayedSurface();
-    }
-    const ranked = rankAppointmentCandidates(
-      scannedCandidates,
-      appointmentWindow,
-    );
-    const winning = ranked[0];
-    if (winning === undefined) return null;
-
-    // Scanning changes the live table to the last examined date. Re-open the
-    // globally winning date so the subsequent advance cannot select a later
-    // or lower-tier candidate merely because it was scanned last.
-    if (!(await displayedHuecoDates(page)).includes(winning.date)) {
-      const prepared = await prepareCalendarDate(
-        page,
-        winning.date,
-        options.actionSequence,
-        deadlineAt,
-      );
-      if (prepared.kind !== "DISPLAYED") {
-        throw new VerificationWorkflowError("VERIFICATION_CALENDAR_RESTORE_FAILED");
-      }
-    }
-    const finalSelection = await inspectEarliestHuecoSlot(page, options);
-    if (
-      finalSelection === null ||
-      finalSelection.date !== winning.date ||
-      finalSelection.time !== winning.time ||
-      (winning.slotId !== undefined && finalSelection.slotId !== winning.slotId)
-    ) {
-      throw new VerificationWorkflowError("VERIFICATION_CALENDAR_SELECTION_CHANGED");
-    }
-    return finalSelection;
-  }
-
-  const acceptableDates = options.acceptableDates ?? [];
-  if (acceptableDates.length === 0) return null;
-  if (await findEarliestHuecoSlot(page, options) !== null) {
-    return await inspectEarliestHuecoSlot(page, options);
-  }
-
-  const examinedDates = new Set(await displayedHuecoDates(page));
-  const deadlineAt = Date.now() + timeoutMs;
-  for (const date of [...acceptableDates].sort()) {
-    if (examinedDates.has(date)) continue;
-    const prepared = await prepareCalendarDate(
-      page,
-      date,
-      options.actionSequence,
-      deadlineAt,
-    );
-    if (prepared.kind === "INCOMPLETE") {
-      throw new VerificationWorkflowError("VERIFICATION_CALENDAR_DATE_INCOMPLETE");
-    }
-    if (prepared.kind === "UNAVAILABLE") continue;
-    for (const displayedDate of prepared.displayedDates) examinedDates.add(displayedDate);
-    if (await findEarliestHuecoSlot(page, options) !== null) {
-      return await inspectEarliestHuecoSlot(page, options);
-    }
-  }
-
-  throw new VerificationWorkflowError("VERIFICATION_CALENDAR_NO_MATCH");
+  // The calendar is a search control, not the authoritative offer list.
+  // Use the earliest slot the website has already offered and leave preference
+  // dates to the post-confirmation continuation policy.
+  return inspectEarliestHuecoSlot(page, options, false);
 }
 
 type CalendarDatePreparation =

@@ -14,7 +14,7 @@ export type LiveNetworkRouteDisposition =
   | "NO_COOLDOWN"
   | "SUCCESS"
   | "NO_SLOTS"
-  | "SHADOW_BAN"
+  | "FLAGGED"
   | "PROXY_NO_RESPONSE"
   | "PAGE_REJECTED"
   | "RATE_LIMITED"

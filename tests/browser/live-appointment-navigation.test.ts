@@ -127,11 +127,29 @@ describe("shadow-ban evidence", () => {
   it("restores legacy marker detection without granting destructive evidence", () => {
     const url = "https://icp.administracionelectronica.gob.es/icpplus/acCitar";
 
-    expect(extractShadowBanDetection(url, "Información Cod. Oper.")).toEqual({});
+    expect(extractShadowBanDetection(url, "Información Cod. Oper.")).toEqual({ hasOperationCode: true });
     expect(extractShadowBanDetection(
       url,
       "EN\u00a0BREVE, LA OFICINA PONDRA\u0301 A SU DISPOSICIO\u0301N NUEVAS CITAS.",
     )).toEqual({});
+  });
+
+  it.each([
+    ["Información Cod. Oper.", "FLAG_CODR"],
+    ["En breve la oficina pondrá a su disposición nuevas citas", "FLAGGED"],
+  ])("propagates the visible navigation result %s as %s", async (text, code) => {
+    const context = await browser.newContext();
+    await context.route("https://icp.administracionelectronica.gob.es/**", route =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: `<!doctype html><main>${text}</main>` }));
+    const record = bookingCase(AppointmentIntent.CREATE_NEW);
+    const session = await bindFreshRunContext(context, { caseId: record.caseId, runId: "flag-classification" });
+    try {
+      await expect(navigator(canonicalUrl).navigateToOptions({
+        session, bookingCase: record, runId: "flag-classification",
+      })).rejects.toMatchObject({ code });
+    } finally {
+      await session.close();
+    }
   });
 
   it("detects the live result's inline operation code as the committed detector did", async () => {
@@ -141,7 +159,7 @@ describe("shadow-ban evidence", () => {
     </main>`, 200, "/icpplustieb/accitar");
     try {
       const detection = await extractShadowBanDetection(page);
-      expect(detection).toEqual({ evidence: { operationCode, occurredAt } });
+      expect(detection).toEqual({ evidence: { operationCode, occurredAt }, hasOperationCode: true });
       expect(isValidShadowBanEvidence(detection?.evidence)).toBe(false);
     } finally {
       await context.close();

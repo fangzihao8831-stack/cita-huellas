@@ -49,6 +49,18 @@ describe("unified settings schema v2", () => {
       ...settings, profiles: { ...settings.profiles, headless: "true" },
     } as never)).rejects.toThrow("INVALID_UNIFIED_SETTINGS:profiles.headless");
   });
+  it("removes the obsolete startup interval from existing settings", async () => {
+    const root = await workspace();
+    await loadUnifiedSettings(root);
+    const path = join(root, "settings.local.json");
+    const document = JSON.parse(await readFile(path, "utf8"));
+    document.runtime.attemptIntervalSeconds = { value: 15, annotation: "old" };
+    await writeFile(path, JSON.stringify(document));
+    const settings = await loadUnifiedSettings(root);
+    expect(settings.runtime).not.toHaveProperty("attemptIntervalSeconds");
+    expect(JSON.parse(await readFile(path, "utf8")).runtime).not.toHaveProperty("attemptIntervalSeconds");
+  });
+
   it("creates annotated v2 defaults and returns a deeply immutable snapshot", async () => {
     const root = await workspace();
     const settings = await loadUnifiedSettings(root);
@@ -58,7 +70,6 @@ describe("unified settings schema v2", () => {
       noSlotsRetrySeconds: 30,
       concurrentBrowsers: 1,
       caseLimit: null,
-      attemptIntervalSeconds: 15,
     });
     expect(settings.network).toEqual({
       mode: "direct-then-proxy",
@@ -137,8 +148,7 @@ describe("unified settings schema v2", () => {
       runtime: {
         concurrentBrowsers: 4,
         caseLimit: 9,
-        attemptIntervalSeconds: 27,
-      },
+        },
       network: { mode: "smart-proxy", routeCooldownSeconds: 840 },
       profiles: { maxProfiles: 12, protectedIds: ["k1578wth"] },
       autoVerification: { username: "v1-user", apiKey: "v1-key" },
@@ -269,8 +279,6 @@ describe("unified settings schema v2", () => {
     ["runtime.concurrentBrowsers", 11],
     ["runtime.caseLimit", 0],
     ["runtime.caseLimit", 101],
-    ["runtime.attemptIntervalSeconds", -1],
-    ["runtime.attemptIntervalSeconds", 86_401],
     ["network.routeCooldownSeconds", 59],
     ["network.routeCooldownSeconds", 86_401],
   ])("rejects an out-of-range %s without echoing its value", async (path, value) => {
@@ -507,7 +515,6 @@ describe("unified settings schema v2", () => {
       noSlotsRetrySeconds: 30,
       concurrentBrowsers: 1,
       caseLimit: null,
-      attemptIntervalSeconds: 15,
     });
     expect(settings.network).toEqual({ mode: "direct-then-proxy", routeCooldownSeconds: 300 });
     expect(settings.profiles).toEqual({

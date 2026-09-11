@@ -58,7 +58,7 @@ export async function ensureRemoteCapacity(
       const mapped = context.registry.profiles.find((record) =>
         record.adsPowerProfileId === candidate.profileId);
       if (mapped && [
-        "unknown", "active", "creating", "updating", "starting", "stopping", "deleting",
+        "unknown", "active", "creating", "updating", "starting", "stopping", "deleting", "restoring",
       ].includes(mapped.state)) continue;
 
       let candidateLease: FileLease;
@@ -129,7 +129,12 @@ export async function ensureRemoteCapacity(
           await context.writeRegistry();
           continue;
         }
-        if (mapped) context.removeRecord(mapped);
+        if (mapped) {
+          if (context.client.findTrashedProfile && context.client.restoreProfile) {
+            mapped.state = "trashed";
+            delete mapped.pendingOperation;
+          } else context.removeRecord(mapped);
+        }
         context.registry.unknownRemoteProfileIds = context.registry.unknownRemoteProfileIds.filter((id) =>
           id !== candidate.profileId);
         await context.writeRegistry();

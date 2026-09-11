@@ -681,9 +681,9 @@ describe("AdsPower Local API V2 client", () => {
     expect(starts).toEqual([0, 1_000, 2_000]);
   });
 
-  it("retries an HTTP-200 too-many-requests response through the shared queue", async () => {
+  it.each(["Too many requests", "Too many request per second, please check"])("retries an HTTP-200 rate limit: %s", async (message) => {
     const fake = fakeFetch([
-      jsonResponse({ code: -1, msg: "Too many requests", data: {} }),
+      jsonResponse({ code: -1, msg: message, data: {} }),
       jsonResponse({ code: 0, data: { list: [], page: 1, limit: 100 } }),
     ]);
     const client = new AdsPowerApiClient({

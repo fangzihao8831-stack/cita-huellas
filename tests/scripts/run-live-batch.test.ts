@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -43,7 +43,6 @@ import { applicantCaseFingerprint } from "../../src/security/applicant-case-fing
 import type { LocalApplicant } from "../../src/security/local-applicant-source.js";
 import { createLiveNetworkRoutes } from "../../src/network/live-network-route.js";
 import { LiveNetworkRoutePool } from "../../src/network/live-network-route-pool.js";
-import { LiveNetworkRouteStateStore } from "../../src/network/live-network-route-state-store.js";
 
 const fingerprint = `sha256:${"a".repeat(64)}`;
 const confirmation = {
@@ -61,6 +60,51 @@ function runtimeState(): DurableConfirmationRuntimeState {
 }
 
 describe("live batch active identity wiring", () => {
+  it.each([false, true])("starts fresh without reading or writing route state (old file: %s)", async (oldFile) => {
+    const directory = await mkdtemp(join(tmpdir(), "batch-memory-routes-"));
+    const statePath = join(directory, "cita-huellas-assistant", "network", "route-state.json");
+    const corrupt = Buffer.alloc(128);
+    const applicant = localApplicant("memory-routes", "X1234567L", true);
+    const attempts: string[] = [];
+    const runAttempt = vi.fn(async (...args: Parameters<typeof runOne>) => {
+      attempts.push(args[1].route.id);
+      return { outcome: "PROXY_NO_RESPONSE" as const };
+    });
+    try {
+      if (oldFile) {
+        await mkdir(join(directory, "cita-huellas-assistant", "network"), { recursive: true });
+        await writeFile(statePath, corrupt);
+      }
+      for (let run = 0; run < 2; run += 1) {
+        await runBatch(
+          new ApplicantStatusStore(join(directory, "applicants.json")),
+          new AppointmentStatusStore(join(directory, "appointments")),
+          null, directory, {
+            loadSettings: async () => ({
+              schemaVersion: 2,
+              runtime: { concurrentBrowsers: 1, caseLimit: null },
+              network: { mode: "proxy-only", routeCooldownSeconds: 900 },
+              profiles: { maxProfiles: 15, protectedIds: [] },
+              autoVerification: { username: "", apiKey: "" }, discordWebhook: "", debug: false,
+            }),
+            readApplicants: async () => ({ applicants: [applicant] }),
+            buildWork: async () => [{
+              id: applicant.id, applicant, applicantFingerprint: applicantCaseFingerprint(applicant),
+              appointmentStatus: null, documentNumber: applicant.documentNumber,
+              routing: { mode: "CREATE_NEW" as const }, confirmationPending: false, targetIndex: 0,
+            }],
+            readProxyEntries: async () => ["http://memory-routes.test:8080"],
+            createDiscord: () => null, runOne: runAttempt, writeComplete: vi.fn(),
+          },
+        );
+      }
+      expect(attempts).toEqual(["PROXY_1", "PROXY_1"]);
+      if (oldFile) expect(await readFile(statePath)).toEqual(corrupt);
+      else await expect(readFile(statePath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   it.each(["returned", "thrown", "cleanup"])("continues after a cleaned browser-open error (%s)", async (mode) => {
     const directory = await mkdtemp(join(tmpdir(), "batch-open-retry-"));
     const applicant = localApplicant("open-retry", "X1234567L", true);
@@ -96,7 +140,7 @@ describe("live batch active identity wiring", () => {
         null, directory, {
           loadSettings: async () => ({
             schemaVersion: 2,
-            runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+            runtime: { concurrentBrowsers: 1, caseLimit: null },
             network: { mode: "direct-then-proxy", routeCooldownSeconds: 300 },
             profiles: { maxProfiles: 15, protectedIds: [] },
             autoVerification: { username: "", apiKey: "" }, discordWebhook: "", debug: false,
@@ -306,7 +350,7 @@ describe("live batch active identity wiring", () => {
     }));
     const settings = {
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      runtime: { concurrentBrowsers: 1, caseLimit: null },
       network: { mode: "direct-only" as const, routeCooldownSeconds: 900 },
       profiles: { maxProfiles: 15, protectedIds: [] },
       autoVerification: { username: "", apiKey: "" },
@@ -499,7 +543,7 @@ describe("live batch active identity wiring", () => {
     });
     const settings = {
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 5, caseLimit: null, attemptIntervalSeconds: 0 },
+      runtime: { concurrentBrowsers: 5, caseLimit: null },
       network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
       profiles: { maxProfiles: 15, protectedIds: [] },
       autoVerification: { username: "", apiKey: "" },
@@ -588,7 +632,7 @@ describe("live batch active identity wiring", () => {
         {
           loadSettings: async () => ({
             schemaVersion: 2,
-            runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+            runtime: { concurrentBrowsers: 1, caseLimit: null },
             network: { mode: "direct-only", routeCooldownSeconds: 1 },
             profiles: { maxProfiles: 15, protectedIds: [] },
             autoVerification: { username: "", apiKey: "" },
@@ -638,7 +682,7 @@ describe("live batch active identity wiring", () => {
         {
           loadSettings: async () => ({
             schemaVersion: 2,
-            runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+            runtime: { concurrentBrowsers: 1, caseLimit: null },
             network: { mode: "direct-only", routeCooldownSeconds: 1 },
             profiles: { maxProfiles: 15, protectedIds: [] },
             autoVerification: { username: "", apiKey: "" },
@@ -826,7 +870,7 @@ describe("live batch active identity wiring", () => {
           {
             loadSettings: async () => ({
               schemaVersion: 2,
-              runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+              runtime: { concurrentBrowsers: 1, caseLimit: null },
               network: { mode: "direct-only", routeCooldownSeconds: 1 },
               profiles: { maxProfiles: 15, protectedIds: [] },
               autoVerification: { username: "", apiKey: "" },
@@ -863,8 +907,9 @@ describe("live batch active identity wiring", () => {
     }
   });
 
-  it("persists PROXY_NO_RESPONSE before a resident close failure can abort the batch", async () => {
+  it("keeps PROXY_NO_RESPONSE in memory when resident cleanup fails", async () => {
     const directory = await mkdtemp(join(tmpdir(), "run-live-batch-proxy-cleanup-"));
+    const acquire = vi.spyOn(LiveNetworkRoutePool.prototype, "acquire");
     const applicant = localApplicant("proxy-cleanup", "X1234567L", true);
     const fingerprintValue = applicantCaseFingerprint(applicant);
     const cleanup = new Error("PROXY_SLOT_CLOSE_UNPROVEN");
@@ -889,12 +934,7 @@ describe("live batch active identity wiring", () => {
         resetForReuse: vi.fn(async () => undefined),
         close: vi.fn(async () => {
           if (allowCleanup) return;
-          stateBeforeCleanup.current = JSON.parse(await readFile(join(
-            directory,
-            "cita-huellas-assistant",
-            "network",
-            "route-state.json",
-          ), "utf8")) as typeof stateBeforeCleanup.current;
+          stateBeforeCleanup.current = { routes: (acquire.mock.contexts.at(-1)! as LiveNetworkRoutePool).snapshot() as unknown as Record<string, unknown>[] };
           cleanupCalls += 1;
           if (cleanupCalls === 2) process.emit("SIGINT");
           throw cleanup;
@@ -908,7 +948,7 @@ describe("live batch active identity wiring", () => {
     });
     const settings = {
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      runtime: { concurrentBrowsers: 1, caseLimit: null },
       network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
       profiles: { maxProfiles: 15, protectedIds: [] },
       autoVerification: { username: "", apiKey: "" },
@@ -960,21 +1000,11 @@ describe("live batch active identity wiring", () => {
           cleanupUncertain: true,
         }),
       ]);
-      const route = createLiveNetworkRoutes(["http://proxy-cleanup.test:8080"], {
-        includeDirect: false,
-      })[0]!;
-      const store = new LiveNetworkRouteStateStore(join(
-        directory,
-        "cita-huellas-assistant",
-        "network",
-        "route-state.json",
-      ));
-      const restored = await store.restore([route], async () => "UNKNOWN");
-      expect(restored[0]).toMatchObject({ state: "DISABLED", cooldownUntil: null });
-      expect(new LiveNetworkRoutePool([route], {
-        initialState: restored,
-      }).acquire()).toBeNull();
+      const pool = (acquire.mock.contexts.at(-1)! as LiveNetworkRoutePool);
+      expect(pool.snapshot()[0]).toMatchObject({ state: "DISABLED", cleanupUncertain: true });
+      expect(pool.acquire()).toBeNull();
     } finally {
+      acquire.mockRestore();
       allowCleanup = true;
       await latestLiveBrowserRetention.closeAll();
       await rm(directory, { recursive: true, force: true });
@@ -983,6 +1013,7 @@ describe("live batch active identity wiring", () => {
 
   it("keeps an old uncertain route isolated when replacement-slot cleanup fails", async () => {
     const directory = await mkdtemp(join(tmpdir(), "run-live-batch-old-slot-cleanup-"));
+    const acquire = vi.spyOn(LiveNetworkRoutePool.prototype, "acquire");
     const applicant = localApplicant("old-slot-cleanup", "X1234567L", true);
     const fingerprintValue = applicantCaseFingerprint(applicant);
     const cleanup = new Error("OLD_SLOT_CLOSE_UNPROVEN");
@@ -1018,11 +1049,11 @@ describe("live batch active identity wiring", () => {
         { caseId: `case-old-slot-${attemptCount}`, runId: `run-old-slot-${attemptCount}` },
         async () => ({ session: {}, runtime }),
       );
-      return { outcome: "SHADOW_BAN" as const };
+      return { outcome: "FLAGGED" as const };
     });
     const settings = {
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      runtime: { concurrentBrowsers: 1, caseLimit: null },
       network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
       profiles: { maxProfiles: 15, protectedIds: [] },
       autoVerification: { username: "", apiKey: "" },
@@ -1059,43 +1090,13 @@ describe("live batch active identity wiring", () => {
       )).rejects.toBe(cleanup);
 
       expect(attempts).toEqual(["PROXY_1"]);
-      const routes = createLiveNetworkRoutes([
-        "http://old-slot-route.test:8080",
-        "http://replacement-route.test:8080",
-      ], { includeDirect: false });
-      const store = new LiveNetworkRouteStateStore(join(
-        directory,
-        "cita-huellas-assistant",
-        "network",
-        "route-state.json",
-      ));
-      const restored = await store.restore(routes, async () => "UNKNOWN");
-      expect(restored.find(({ id }) => id === "PROXY_1")).toMatchObject({
-        state: "COOLDOWN",
-        cleanupUncertain: true,
+      const snapshots = (acquire.mock.contexts.at(-1)! as LiveNetworkRoutePool).snapshot();
+      expect(snapshots.find(({ id }) => id === "PROXY_1")).toMatchObject({
+        state: "COOLDOWN", cleanupUncertain: true,
       });
-      const persisted = JSON.parse(await readFile(join(
-        directory,
-        "cita-huellas-assistant",
-        "network",
-        "route-state.json",
-      ), "utf8")) as {
-        readonly routes: readonly Record<string, unknown>[];
-      };
-      expect(persisted.routes.find(({ id }) => id === "PROXY_1"))
-        .toMatchObject({
-          cleanupUncertain: true,
-          owner: { adsPowerProfileId: "old-slot-profile" },
-        });
-      expect(restored.find(({ id }) => id === "PROXY_2")).toMatchObject({
-        state: "AVAILABLE",
-      });
-      expect(restored.find(({ id }) => id === "PROXY_2")?.cleanupUncertain)
-        .not.toBe(true);
-      expect(new LiveNetworkRoutePool(routes, {
-        initialState: restored,
-      }).acquire()?.route.id).toBe("PROXY_2");
+      expect(snapshots.find(({ id }) => id === "PROXY_2")).toMatchObject({ state: "AVAILABLE" });
     } finally {
+      acquire.mockRestore();
       allowCleanup = true;
       await latestLiveBrowserRetention.closeAll();
       await rm(directory, { recursive: true, force: true });
@@ -1104,6 +1105,7 @@ describe("live batch active identity wiring", () => {
 
   it("rotates applicant identity and preserves Shadow Ban evidence when profile cleanup fails", async () => {
     const directory = await mkdtemp(join(tmpdir(), "run-live-batch-shadow-cleanup-"));
+    const acquire = vi.spyOn(LiveNetworkRoutePool.prototype, "acquire");
     const applicant = localApplicant("shadow-cleanup", "X1234567L", true);
     const fingerprintValue = applicantCaseFingerprint(applicant);
     const cleanup = new Error("SHADOW_PROFILE_DELETE_UNPROVEN");
@@ -1148,7 +1150,7 @@ describe("live batch active identity wiring", () => {
           { caseId: "case-shadow-cleanup", runId: "run-shadow-cleanup" },
           async () => ({ session: {}, runtime }),
         );
-        return { outcome: "SHADOW_BAN" as const, shadowBanEvidence: evidence };
+        return { outcome: "FLAGGED" as const, shadowBanEvidence: evidence };
       }
       process.emit("SIGINT");
       return { outcome: "STOPPED_AT_CHECKPOINT" as const };
@@ -1172,7 +1174,7 @@ describe("live batch active identity wiring", () => {
     };
     const settings = {
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      runtime: { concurrentBrowsers: 1, caseLimit: null },
       network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
       profiles: { maxProfiles: 15, protectedIds: [] },
       autoVerification: { username: "", apiKey: "" },
@@ -1214,50 +1216,24 @@ describe("live batch active identity wiring", () => {
       ]);
       expect(attempts[1]!.document).not.toBe(applicant.documentNumber);
       expect(events).toContainEqual(expect.objectContaining({
-        outcome: "SHADOW_BAN",
+        outcome: "FLAGGED",
         shadowBanEvidence: evidence,
       }));
       expect(cleanupNotices).toContainEqual(expect.objectContaining({
         message: expect.stringContaining("清理待确认"),
       }));
-      const routes = createLiveNetworkRoutes([
-        "http://shadow-cleanup-a.test:8080",
-        "http://shadow-cleanup-b.test:8080",
-      ], { includeDirect: false });
-      const store = new LiveNetworkRouteStateStore(join(
-        directory,
-        "cita-huellas-assistant",
-        "network",
-        "route-state.json",
-      ));
-      const restored = await store.restore(routes, async () => "UNKNOWN");
-      expect(restored.find(({ id }) => id === "PROXY_1")).toMatchObject({
-        state: "AVAILABLE",
-        cooldownUntil: null,
-      });
-      expect(restored.find(({ id }) => id === "PROXY_1")?.cleanupUncertain)
-        .not.toBe(true);
-      const persisted = JSON.parse(await readFile(join(
-        directory,
-        "cita-huellas-assistant",
-        "network",
-        "route-state.json",
-      ), "utf8")) as {
-        readonly routes: readonly Record<string, unknown>[];
-      };
-      expect(persisted.routes.find(({ id }) => id === "PROXY_1"))
-        .not.toHaveProperty("owner");
-      const restarted = new LiveNetworkRoutePool(routes, {
-        initialState: restored,
-      });
-      expect(restarted.acquire()?.route.id).toBe("PROXY_1");
+      const firstRouteState = (acquire.mock.contexts.at(-1)! as LiveNetworkRoutePool).snapshot().find(({ id }) => id === "PROXY_1");
+      expect(firstRouteState).toMatchObject({ state: "COOLDOWN", cooldownUntil: expect.any(String) });
+      expect(firstRouteState).not.toHaveProperty("cleanupUncertain");
     } finally {
+      acquire.mockRestore();
       await rm(directory, { recursive: true, force: true });
     }
   });
 
-  it("clears route uncertainty after an outer destructive slot retry proves cleanup", async () => {
+  it.each(["FLAGGED", "FLAG_CODR"] as const)("clears route uncertainty after an outer %s slot retry proves cleanup", async (outcome) => {
     const directory = await mkdtemp(join(tmpdir(), "run-live-batch-recovered-cleanup-"));
+    const acquire = vi.spyOn(LiveNetworkRoutePool.prototype, "acquire");
     const applicant = localApplicant("recovered-cleanup", "X1234567L", true);
     const fingerprintValue = applicantCaseFingerprint(applicant);
     const firstDiscardFailure = new Error("PROFILE_DISCARD_TRANSIENT");
@@ -1315,7 +1291,7 @@ describe("live batch active identity wiring", () => {
         await expect(dependencies.slot.runtime?.discardForRejection?.())
           .rejects.toBe(secondDiscardFailure);
         return {
-          outcome: "SHADOW_BAN" as const,
+          outcome,
           cleanupUncertain: true,
           cleanupFailure: "PROFILE_DISCARD_RETRY_FAILED",
         };
@@ -1325,7 +1301,7 @@ describe("live batch active identity wiring", () => {
     });
     const settings = {
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 0 },
+      runtime: { concurrentBrowsers: 1, caseLimit: null },
       network: { mode: "proxy-only" as const, routeCooldownSeconds: 900 },
       profiles: { maxProfiles: 15, protectedIds: [] },
       autoVerification: { username: "", apiKey: "" },
@@ -1373,25 +1349,11 @@ describe("live batch active identity wiring", () => {
       expect(cleanupNotices).toContain("清理重试已恢复。");
       expect(cleanupNotices.join(" ")).not.toContain("PROFILE_DISCARD");
 
-      const routes = createLiveNetworkRoutes([
-        "http://recovered-cleanup-a.test:8080",
-        "http://recovered-cleanup-b.test:8080",
-      ], { includeDirect: false });
-      const store = new LiveNetworkRouteStateStore(join(
-        directory,
-        "cita-huellas-assistant",
-        "network",
-        "route-state.json",
-      ));
-      const restored = await store.restore(routes, async () => "UNKNOWN");
-      expect(restored.find(({ id }) => id === "PROXY_1")).not.toHaveProperty("cleanupUncertain");
-      expect(restored.find(({ id }) => id === "PROXY_1")).toMatchObject({
-        state: "AVAILABLE", cooldownUntil: null,
-      });
-      expect(new LiveNetworkRoutePool(routes, {
-        initialState: restored,
-      }).acquire()?.route.id).toBe("PROXY_1");
+      const firstRouteState = (acquire.mock.contexts.at(-1)! as LiveNetworkRoutePool).snapshot().find(({ id }) => id === "PROXY_1");
+      expect(firstRouteState).toMatchObject({ state: "COOLDOWN", cooldownUntil: expect.any(String) });
+      expect(firstRouteState).not.toHaveProperty("cleanupUncertain");
     } finally {
+      acquire.mockRestore();
       await rm(directory, { recursive: true, force: true });
     }
   });
@@ -1400,7 +1362,7 @@ describe("live batch active identity wiring", () => {
     const secret = "snapshot-secret";
     const integrations = integrationSettingsFromUnifiedSettings({
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
+      runtime: { concurrentBrowsers: 1, caseLimit: null },
       network: { mode: "direct-only", routeCooldownSeconds: 300 },
       profiles: { maxProfiles: 15, protectedIds: ["k1578wth"] },
       autoVerification: { username: "snapshot-user", apiKey: secret },
@@ -1427,7 +1389,6 @@ describe("live batch active identity wiring", () => {
       runtime: {
         concurrentBrowsers: 4,
         caseLimit: 2,
-        attemptIntervalSeconds: 15,
       },
       network: {
         mode: "direct-then-proxy",
@@ -1445,7 +1406,7 @@ describe("live batch active identity wiring", () => {
       proxyFile: "proxies.local.txt",
       threads: 4,
       routeCooldownSeconds: 420,
-      cycleDelaySeconds: 15,
+      cycleDelaySeconds: 0,
       protectedIds: ["k1578wth"],
       persistentProfiles: true,
       maxPersistentProfiles: 15,
@@ -1457,7 +1418,7 @@ describe("live batch active identity wiring", () => {
   it("maps the v2 Profile limit while keeping every configured protection ID", () => {
     const settings = liveNetworkSettingsFromUnifiedSettings({
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
+      runtime: { concurrentBrowsers: 1, caseLimit: null },
       network: { mode: "proxy-only", routeCooldownSeconds: 300 },
       profiles: { maxProfiles: 15, protectedIds: ["k1578wth", "custom-profile", "worker-owned_3"] },
       autoVerification: { username: "", apiKey: "" },
@@ -1477,7 +1438,7 @@ describe("live batch active identity wiring", () => {
   it("maps configured desktop systems into the live profile settings", () => {
     const settings = liveNetworkSettingsFromUnifiedSettings({
       schemaVersion: 2,
-      runtime: { concurrentBrowsers: 1, caseLimit: null, attemptIntervalSeconds: 15 },
+      runtime: { concurrentBrowsers: 1, caseLimit: null },
       network: { mode: "proxy-only", routeCooldownSeconds: 300 },
       profiles: {
         maxProfiles: 15,
@@ -1599,7 +1560,7 @@ describe("live batch active identity wiring", () => {
       () => "712345678",
     );
 
-    active.recordAttemptOutcome("SHADOW_BAN");
+    active.recordAttemptOutcome("FLAGGED");
 
     expect(active.forAttempt(applicant)).toMatchObject({
       documentNumber: "Y7654321G",
@@ -1611,7 +1572,7 @@ describe("live batch active identity wiring", () => {
     });
   });
 
-  it("preserves shadow-ban evidence and halts retries when atomic identity rotation fails", () => {
+  it.each(["FLAGGED", "FLAG_CODR"] as const)("preserves %s evidence and halts retries when atomic identity rotation fails", (outcome) => {
     const applicant = localApplicant("identity-failure", "X1234567L", true);
     const active = createActiveApplicantIdentity(
       { documentNumber: applicant.documentNumber, applicant } as never,
@@ -1619,7 +1580,7 @@ describe("live batch active identity wiring", () => {
       () => { throw new Error("phone unavailable"); },
     );
     const attempt = {
-      outcome: "SHADOW_BAN" as const,
+      outcome,
       shadowBanEvidence: {
         operationCode: "DB409224979CCEB4E5A7524F6AFC3CEFmol1",
         occurredAt: "26/08/2026 22:19:17",
@@ -1645,7 +1606,7 @@ describe("live batch active identity wiring", () => {
     const noSlots = { outcome: "NO_SLOTS" as const };
     expect(preserveShadowBanOnRotationFailure(active, noSlots)).toBe(noSlots);
     expect(calls).toEqual([]);
-    const shadowBan = { outcome: "SHADOW_BAN" as const };
+    const shadowBan = { outcome: "FLAGGED" as const };
     expect(preserveShadowBanOnRotationFailure(active, shadowBan)).toBe(shadowBan);
     expect(calls).toEqual(["nie", "phone"]);
     expect(active.forAttempt(applicant)).toMatchObject({

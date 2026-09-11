@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { describe, expect, test } from "vitest";
 
-import { AppointmentPreferenceTier } from "../../src/domain/index.js";
+import { AppointmentPreferenceTier, PageState } from "../../src/domain/index.js";
 import { JsonlPageChangeMonitor } from "../../src/observability/page-change-monitor.js";
 import { emptyCapabilities } from "../../src/recognition/capabilities.js";
 
@@ -59,6 +59,42 @@ async function readTimeline(directory: string): Promise<Record<string, unknown>[
 }
 
 describe("JsonlPageChangeMonitor diagnostics", () => {
+  test("adds stable numbered Chinese labels to page-state and outcome events", async () => {
+    const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
+    const page = new FakePage();
+    const monitor = new JsonlPageChangeMonitor({
+      outputDirectory,
+      caseId: "case",
+      runId: "run-step-label",
+    });
+    monitor.start(page as never, { routeId: "route", routeKind: "PROXY" });
+    await monitor.observe({
+      page: page as never,
+      phase: "AFTER",
+      transition: 1,
+      state: PageState.OFFICE,
+      capabilities: emptyCapabilities({ path: "/citar" }),
+    });
+    await monitor.recordOutcome({
+      outcome: "RETRY_SCHEDULED",
+      state: PageState.NO_SLOTS,
+      reason: "NO_SLOTS",
+    });
+    await monitor.close();
+
+    const timeline = await readTimeline(outputDirectory);
+    expect(timeline.find((entry) => entry.event === "PAGE_STATE")).toMatchObject({
+      state: "OFFICE",
+      stepId: "02B",
+      stepLabel: "选择警局",
+    });
+    expect(timeline.find((entry) => entry.event === "OUTCOME")).toMatchObject({
+      state: "NO_SLOTS",
+      stepId: "X01",
+      stepLabel: "暂无可预约时段",
+    });
+  });
+
   test("records selected appointment preference metadata in the run timeline", async () => {
     const outputDirectory = await mkdtemp(join(tmpdir(), "cita-timeline-"));
     const page = new FakePage();

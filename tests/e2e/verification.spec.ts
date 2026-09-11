@@ -268,7 +268,7 @@ test("allows an ideal-date ordinary slot when its horario is outside the preferr
   `);
 
   const slot = await findEarliestSlot(page.getByRole("radio"), {
-    acceptableDates: ["2026-10-06"],
+    acceptableDates: ["2026-10-07"],
     acceptableTimeRanges: [{ start: "09:00", end: "11:00" }],
     appointmentWindow: {
       dateFrom: "2026-10-06",
@@ -347,7 +347,7 @@ test("captures Asturias CAPTCHA without scanning its ordinary datepicker or chan
   discardVerification(captured);
 });
 
-test("captures visible slots before a Barcelona calendar preparation failure", async ({ page }) => {
+test("keeps the current Barcelona slots when preferred dates are unavailable", async ({ page }) => {
   await page.setContent(`
     <table class="ui-datepicker-calendar"><tbody><tr>
       <td data-year="2026" data-month="9"><a href="#">6</a></td>
@@ -356,12 +356,13 @@ test("captures visible slots before a Barcelona calendar preparation failure", a
     <tbody><tr><th>10:00</th><td class="colFecha0"><a id="HUECO1" role="button">LIBRE</a></td></tr></tbody></table>
   `);
   let screenshots = 0;
-  await expect(verification(page, {
+  const captured = await verification(page, {
     timeoutMs: 100,
     appointmentWindow: { dateFrom: "2026-10-06", dateTo: "2026-10-06", dailyTimeRanges: [{ start: "09:00", end: "11:00" }] },
     onSlotOptionsVisible: async () => { screenshots++; },
-  })).rejects.toMatchObject({ code: "VERIFICATION_CALENDAR_DATE_INCOMPLETE" });
-  expect(screenshots).toBe(1);
+  });
+  expect(captured).toBeNull();
+  expect(screenshots).toBe(2);
 });
 
 test("keeps the verification image in memory and zeroes it after use", async ({
@@ -804,7 +805,7 @@ test("clicks Siguiente and confirms the selected slot with Sí", async ({
   await expect(page.locator("#review")).toBeVisible();
 });
 
-test("submits the earliest matching HUECO table slot after CAPTCHA entry", async ({
+test("submits the earliest offered HUECO even when legacy preferences match none", async ({
   page,
 }) => {
   await page.setContent(`
@@ -850,18 +851,18 @@ test("submits the earliest matching HUECO table slot after CAPTCHA entry", async
 
   await advanceAfterVerification(page, {
     timeoutMs: 2_000,
-    acceptableDates: ["2026-10-06"],
+    acceptableDates: ["2026-10-07"],
     acceptableTimeRanges: [{ start: "09:00", end: "09:10" }],
   });
 
   expect(await page.evaluate(
     () => (window as unknown as { selectedSlot: string | null }).selectedSlot,
-  )).toBe("HUECO2");
-  await expect(page.locator("#txtIdCita")).toHaveValue("HUECO2");
+  )).toBe("HUECO1");
+  await expect(page.locator("#txtIdCita")).toHaveValue("HUECO1");
   await expect(page.locator("#review")).toBeVisible();
 });
 
-test("ranks Barcelona HUECO slots by the shared preference tier", async ({
+test("selects the earliest currently offered Barcelona HUECO slot", async ({
   page,
 }) => {
   await page.setContent(`
@@ -910,14 +911,14 @@ test("ranks Barcelona HUECO slots by the shared preference tier", async ({
 
   expect(await page.evaluate(
     () => (window as unknown as { selectedSlot: string | null }).selectedSlot,
-  )).toBe("HUECO4");
+  )).toBe("HUECO3");
   expect(selectedMetadata).toEqual({
-    date: "2026-10-06",
+    date: "2026-10-05",
     time: "10:00",
-    preferenceTier: "IDEAL_DATE_IDEAL_TIME",
-    idealDate: true,
+    preferenceTier: "OUTSIDE_DATE_IDEAL_TIME",
+    idealDate: false,
     idealTime: true,
-    slotId: "HUECO4",
+    slotId: "HUECO3",
   });
 });
 
@@ -1006,7 +1007,7 @@ test("allows an ideal-date Barcelona HUECO with another horario", async ({
 
   await advanceAfterVerification(page, {
     timeoutMs: 2_000,
-    acceptableDates: ["2026-10-06"],
+    acceptableDates: ["2026-10-07"],
     acceptableTimeRanges: [{ start: "09:00", end: "11:00" }],
     appointmentWindow: {
       dateFrom: "2026-10-06",
@@ -1047,7 +1048,7 @@ test("keeps a displayed outside Barcelona HUECO as fallback when no calendar is 
   discardVerification(captured);
 });
 
-test("selects the requested Barcelona calendar day before capturing CAPTCHA", async ({
+test("ignores legacy requested Barcelona dates and keeps current slots", async ({
   page,
 }) => {
   await page.setContent(`
@@ -1090,13 +1091,13 @@ test("selects the requested Barcelona calendar day before capturing CAPTCHA", as
 
   expect(await page.evaluate(
     () => (window as unknown as { calendarClicks: number }).calendarClicks,
-  )).toBe(1);
-  await expect(page.locator("th.colFecha0")).toHaveText("08/10/2026");
+  )).toBe(0);
+  await expect(page.locator("th.colFecha0")).toHaveText("05/10/2026");
   expect(captured).not.toBeNull();
   discardVerification(captured);
 });
 
-test("scans configured ideal Barcelona dates before falling back to a displayed outside date", async ({
+test("uses the earliest currently offered Barcelona date without scanning preferred dates", async ({
   page,
 }) => {
   await page.setContent(`
@@ -1132,12 +1133,12 @@ test("scans configured ideal Barcelona dates before falling back to a displayed 
 
   expect(await page.evaluate(
     () => (window as unknown as { calendarClicks: number }).calendarClicks,
-  )).toBe(1);
-  await expect(page.locator("th.colFecha0")).toHaveText("08/10/2026");
+  )).toBe(0);
+  await expect(page.locator("th.colFecha0")).toHaveText("05/10/2026");
   discardVerification(captured);
 });
 
-test("keeps scanning ideal Barcelona dates when the current ideal slot has another horario", async ({
+test("does not scan other Barcelona dates when the current time is outside preference", async ({
   page,
 }) => {
   await page.setContent(`
@@ -1174,12 +1175,12 @@ test("keeps scanning ideal Barcelona dates when the current ideal slot has anoth
 
   expect(await page.evaluate(
     () => (window as unknown as { calendarClicks: number }).calendarClicks,
-  )).toBe(1);
-  await expect(page.locator("th.colFecha0")).toHaveText("08/10/2026");
+  )).toBe(0);
+  await expect(page.locator("th.colFecha0")).toHaveText("06/10/2026");
   discardVerification(captured);
 });
 
-test("globally ranks every scanned Barcelona date and leaves the winning date displayed", async ({
+test("keeps the website's current Barcelona date without scanning the calendar", async ({
   page,
 }) => {
   await page.setContent(`
@@ -1227,17 +1228,17 @@ test("globally ranks every scanned Barcelona date and leaves the winning date di
 
   expect(await page.evaluate(
     () => (window as unknown as { selectedDays: string[] }).selectedDays,
-  )).toEqual(["6", "8", "6"]);
-  await expect(page.locator("th.colFecha0")).toHaveText("6/10/2026");
+  )).toEqual([]);
+  await expect(page.locator("th.colFecha0")).toHaveText("05/10/2026");
   expect(evidence).toEqual([
     { date: "05/10/2026", time: "10:00" },
-    { date: "6/10/2026", time: "14:00" },
+    { date: "05/10/2026", time: "10:00" },
   ]);
   expect(captured).not.toBeNull();
   discardVerification(captured);
 });
 
-test("navigates Barcelona calendar months while scanning the ideal date window", async ({
+test("does not navigate Barcelona calendar months for the preferred window", async ({
   page,
 }) => {
   await page.setContent(`
@@ -1280,8 +1281,8 @@ test("navigates Barcelona calendar months while scanning the ideal date window",
 
   expect(await page.evaluate(
     () => (window as unknown as { monthClicks: number }).monthClicks,
-  )).toBe(1);
-  await expect(page.locator("th.colFecha0")).toHaveText("01/09/2026");
+  )).toBe(0);
+  await expect(page.locator("th.colFecha0")).toHaveText("31/08/2026");
   discardVerification(captured);
 });
 
@@ -1419,7 +1420,7 @@ test("fails closed when the selected Barcelona HUECO is hidden after a CAPTCHA r
     .rejects.toMatchObject({ code: "VERIFICATION_RELOAD_FAILED" });
 });
 
-test("tries the next acceptable Barcelona day when the first has no matching time", async ({
+test("does not scan legacy acceptable Barcelona days for a preferred time", async ({
   page,
 }) => {
   await page.setContent(`
@@ -1460,7 +1461,7 @@ test("tries the next acceptable Barcelona day when the first has no matching tim
 
   expect(await page.evaluate(
     () => (window as unknown as { selectedDays: string[] }).selectedDays,
-  )).toEqual(["8", "10"]);
+  )).toEqual([]);
   expect(captured).not.toBeNull();
   discardVerification(captured);
 });

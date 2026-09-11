@@ -20,6 +20,7 @@ import {
   readBoundedRegularFile,
 } from "./persistent-profile-filesystem.js";
 import {
+  REGISTRY_MAX_RECORDS,
   type PendingProfileOperation,
   type ProfileRegistryRecord,
   type RegistryData,
@@ -155,6 +156,57 @@ export async function acquirePersistentProfile(
         existing.proxyFingerprint = requestedProxyFingerprint;
         await writeRegistry(store, registry, installationSecret);
       }
+    }
+
+    if (existing?.adsPowerProfileId && client.findTrashedProfile && client.restoreProfile &&
+      !remoteProfiles.some((profile) => profile.profileId === existing!.adsPowerProfileId)) {
+      const id = existing.adsPowerProfileId;
+      // A timed-out restore can still finish remotely. Keep its journal and
+      // mapping until it has settled; never create a duplicate in that window.
+      if (existing.pendingOperation?.kind === "restore" &&
+        (options.now ?? Date.now)() - existing.pendingOperation.startedAt < 300_000) {
+        throw new AdsPowerProfileUnknownStateError();
+      }
+      const trashed = await client.findTrashedProfile(id);
+      if (trashed === null) {
+        // A manual or delayed restore may have moved it between the two
+        // catalog reads. Prove normal-list absence again before replacing it.
+        remoteProfiles = [...await client.listAllProfiles()];
+        if (!remoteProfiles.some((profile) => profile.profileId === id)) {
+          removeRecord(registry, existing);
+          await writeRegistry(store, registry, installationSecret);
+          existing = undefined;
+        }
+      } else {
+        if (trashed.profileId !== id || protectedIds.has(id)) {
+          throw new AdsPowerProfileUnknownStateError();
+        }
+        const restoreLease = await acquireRemoteProfileLease(store, id, installationSecret);
+        try {
+          remoteProfiles = await ensureCapacity(store, registry, remoteProfiles,
+            maxProfiles, protectedIds, client, installationSecret, options.now, true,
+            new Set([id]));
+          existing.state = "restoring";
+          existing.pendingOperation = pending("restore", options.now);
+          await writeRegistry(store, registry, installationSecret);
+          let restoreError: unknown;
+          try { await client.restoreProfile(id, trashed.groupId); }
+          catch (error) { restoreError = error; }
+          remoteProfiles = [...await client.listAllProfiles()];
+          if (!remoteProfiles.some((profile) => profile.profileId === id)) {
+            throw restoreError ?? new AdsPowerProfileUnknownStateError();
+          }
+          existing.state = "ready";
+          delete existing.pendingOperation;
+          await writeRegistry(store, registry, installationSecret);
+        } finally { await restoreLease.release(); }
+      }
+    }
+
+    // Retained trash bindings also consume local metadata capacity. Reject a
+    // new identity before evicting anything when no mapping can be persisted.
+    if (existing === undefined && registry.profiles.length >= REGISTRY_MAX_RECORDS) {
+      throw new Error("PERSISTENT_PROFILE_MAPPING_CAPACITY_EXCEEDED");
     }
 
     // Even a reuse must bring an over-capacity remote catalog back under the
@@ -492,10 +544,11 @@ async function reconcileRegistry(
   options: AcquirePersistentProfileOptions,
 ): Promise<boolean> {
   return reconcileProfileRegistry({
+    supportsTrash: !!client.findTrashedProfile && !!client.restoreProfile,
     registry,
     remoteProfiles,
     secret,
-    options: { proxy: options.proxy },
+    options: { proxy: options.proxy, ...(options.now === undefined ? {} : { now: options.now }) },
     removeRecord: (recordToRemove) => removeRecord(registry, recordToRemove),
     proxyFingerprint,
     proxyFingerprintFromCatalog,
@@ -765,7 +818,10 @@ async function discardPersistedProfile(
   if (profiles.some((profile) => profile.profileId === remoteProfileId)) {
     throw new AdsPowerProfileUnknownStateError();
   }
-  removeRecord(registry, record);
+  if (client.findTrashedProfile && client.restoreProfile) {
+    record.state = "trashed";
+    delete record.pendingOperation;
+  } else removeRecord(registry, record);
   registry.unknownRemoteProfileIds = registry.unknownRemoteProfileIds.filter((id) =>
     id !== remoteProfileId);
   await writeRegistry(store, registry, secret);

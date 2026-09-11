@@ -18,7 +18,7 @@ export enum PageState {
   RECEIPT = "RECEIPT",
   NO_SLOTS = "NO_SLOTS",
   NO_AVAILABILITY = "NO_AVAILABILITY",
-  SHADOW_BAN = "SHADOW_BAN",
+  FLAGGED = "FLAGGED",
   INTERACTION_GATE = "INTERACTION_GATE",
   INTERACTION_REQUIRED = "INTERACTION_REQUIRED",
   BLOCKED = "BLOCKED",
@@ -91,8 +91,14 @@ export enum RunOutcome {
   CONFIRMED = "CONFIRMED",
   UNKNOWN_COMMIT_RESULT = "UNKNOWN_COMMIT_RESULT",
   NO_AVAILABILITY = "NO_AVAILABILITY",
-  SHADOW_BAN = "SHADOW_BAN",
+  FLAGGED = "FLAGGED",
+  FLAG_CODR = "FLAG_CODR",
   FAILED = "FAILED",
+}
+
+/** Both flag classifications retain the same scheduling and cleanup behavior. */
+export function isFlaggedOutcome(outcome: string | null | undefined): boolean {
+  return outcome === "FLAGGED" || outcome === "FLAG_CODR";
 }
 
 export enum ReceiptStatus {

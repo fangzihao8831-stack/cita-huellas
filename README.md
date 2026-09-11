@@ -64,6 +64,8 @@ The application reads these files from the repository root:
 
 These files are excluded by `.gitignore`. Do not commit them.
 
+Route availability, cooldowns, and disabled routes are kept in memory for the current run only. Each start begins with fresh route state; the application no longer reads or writes `route-state.json`. AdsPower Profile ownership checks still prevent reuse of an active browser.
+
 ### Applicant example
 
 Create `applicant.local.json`:
@@ -180,7 +182,7 @@ Configure networking from the application's settings menu. The old `network.loca
 
 The Chinese “集中设置” menu writes `settings.local.json`. Every value carries a Chinese explanation generated from the same definition registry used by the menu. `settings.local.json` is authoritative; `debug.local.json` and supported `.env` values are only first-run migration inputs. Applicant records and `proxies.local.txt` remain separate.
 
-`caseLimit: null` means all new applicants; a number limits only new bookings, never recovery/repair work that prevents duplicate submissions. `concurrentBrowsers` is the active-browser ceiling. `attemptIntervalSeconds: 15` means browser starts are spaced 15 seconds apart (0, 15, 30…), while already-started browsers continue concurrently.
+`caseLimit: null` means all new applicants; a number limits only new bookings, never recovery/repair work that prevents duplicate submissions. `concurrentBrowsers` is the active-browser ceiling. Workers start concurrently as routes become available; there is no startup-delay setting.
 
 Each new run resets route cooldowns and failed-proxy exclusions. In `direct-then-proxy` mode it starts with direct when available. The route journal still checks unfinished browser ownership after a crash; a route stays unavailable until its previous browser is confirmed closed. Detailed debug recording remains controlled by the saved `debug.value` setting.
 
@@ -213,6 +215,8 @@ The application verifies the real exit IP through Cloudflare `/cdn-cgi/trace` be
 All AdsPower profiles count toward `maxProfiles`, including profiles created manually outside this application. This installation uses 15. AdsPower Local API does not publish the account quota, so another account must set its own real limit in `settings.local.json`; the current profile count is not treated as the quota. When capacity is needed, the application may remove only an inactive, unprotected, unleased profile using LRU order. Protected IDs, active profiles, and leased profiles are never removed. If no profile can be removed, the whole batch stops after its owned resources are cleaned up.
 
 Normal completion stops the AdsPower browser and keeps the profile data. There is no `userDataDir`, physical browser slot, or local browser data directory. Keep `protectedIds` in `settings.local.json`; edit it there rather than through a separate legacy file.
+
+If a profile creation times out, the next acquisition first checks AdsPower's complete profile list. A unique matching creation marker is reused. If a record has no remote profile ID and its marker is still absent after five minutes, the application clears that unfinished local record and can create a replacement. The check runs under the registry lock; it does not delete a remote browser. Recent requests, duplicate markers, and failed catalog queries remain protected from replacement. The five-minute delay allows remote creation to settle; it is not a guarantee against an unusually delayed server response.
 
 The verified public exit IP is retained for validation and diagnostics; the proxy identity determines profile reuse.
 
